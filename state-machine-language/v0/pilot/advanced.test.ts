@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { autoVerifyContext, createContextBus, createFakeClock, createMachineGroup } from '../runtime/index.ts';
 import { createMachineReactHooks } from '../runtime/react.ts';
-import { createAgentRunsContext, defineAgentRunsIo } from './gen/agentRuns.gen.ts';
+import { AgentRunsSpec, createAgentRunsContext, defineAgentRunsIo } from './gen/agentRuns.gen.ts';
 import { agentRunsPure } from './gen/agentRuns.pure.ts';
 import { createDropdownContext, DropdownSpec } from './gen/dropdown.gen.ts';
 import { dropdownPure } from './gen/dropdown.pure.ts';
@@ -220,4 +220,54 @@ test('v0.2 MachineGroup + Live Inspector + createMachineReactHooks', () => {
   assert.equal(menu.inspect().disposed, true);
   assert.equal(menu.inspect().activeTimers.length, 0);
   assert.deepEqual(group.inspect(), {});
+});
+
+test('autoVerifyContext anti-vacuity mutates keyed machine instance states and empty maps', async () => {
+  const propName = 'hubClient/left always returns every threadRun instance to idle';
+  const specWithKeyedProp = {
+    ...AgentRunsSpec,
+    machines: AgentRunsSpec.machines.map((m) =>
+      m.name === 'threadRun' ? { ...m, properties: [propName] } : m,
+    ),
+  };
+  const pureWithKeyedProp = {
+    ...agentRunsPure,
+    threadRun: {
+      ...agentRunsPure.threadRun,
+      properties: {
+        [propName](
+          _before: Record<string, unknown>,
+          after: { threadRun: Record<string, { state: string }> },
+          ev: { type: string },
+        ) {
+          if (ev.type !== 'hubClient/left') return true;
+          return Object.values(after.threadRun).every((inst) => inst.state === 'idle');
+        },
+      },
+    },
+  };
+
+  const report = await autoVerifyContext(specWithKeyedProp, pureWithKeyedProp, {
+    steps: 400,
+    seed: 99,
+  });
+  assert.ok(
+    (report.propertyMutationCatches[propName] ?? 0) >= 1,
+    `expected keyed-machine mutation catches >= 1, got ${report.propertyMutationCatches[propName]}`,
+  );
+
+  // A genuinely vacuous keyed property must still be rejected
+  const vacuousPure = {
+    ...agentRunsPure,
+    threadRun: {
+      ...agentRunsPure.threadRun,
+      properties: {
+        [propName]: () => true,
+      },
+    },
+  };
+  await assert.rejects(
+    () => autoVerifyContext(specWithKeyedProp, vacuousPure, { steps: 100, seed: 99 }),
+    /Vacuous property detected/,
+  );
 });

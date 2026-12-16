@@ -1546,54 +1546,100 @@ function mulberry32(seed: number): () => number {
 function mutateSnapshotVariants(
   snap: Record<string, unknown>,
   ev: Record<string, unknown>,
+  spec?: RuntimeSpec,
 ): Array<Record<string, unknown>> {
   const variants: Array<Record<string, unknown>> = [];
   const evStrings = Object.entries(ev)
     .filter(([k, v]) => k !== 'type' && k !== '$id' && typeof v === 'string' && v.length > 0)
     .map(([, v]) => v as string);
+  const keyedNames = new Set(
+    (spec?.machines ?? []).filter((m) => m.eachKey).map((m) => m.name),
+  );
 
-  for (const [topKey, topVal] of Object.entries(snap)) {
-    if (!isPlainObject(topVal)) continue;
-    for (const [k, v] of Object.entries(topVal)) {
+  const pushFieldMutations = (
+    recordObj: Record<string, unknown>,
+    getTarget: (cloned: Record<string, unknown>) => Record<string, unknown>,
+  ) => {
+    for (const [k, v] of Object.entries(recordObj)) {
       if (k === 'state') {
         const vs = cloneSnapshot(snap);
-        (vs[topKey] as Record<string, unknown>).state = '__mutated_state__';
+        getTarget(vs).state = '__mutated_state__';
         variants.push(vs);
         continue;
       }
       if (Array.isArray(v)) {
         const v1 = cloneSnapshot(snap);
-        const rec1 = v1[topKey] as Record<string, unknown>;
-        rec1[k] = v.length > 0 ? v.slice(1) : ['__mutated_item__'];
+        getTarget(v1)[k] = v.length > 0 ? v.slice(1) : ['__mutated_item__'];
         variants.push(v1);
         const v2 = cloneSnapshot(snap);
-        const rec2 = v2[topKey] as Record<string, unknown>;
-        rec2[k] = [...v, evStrings[0] ?? '__mutated_extra__'];
+        getTarget(v2)[k] = [...v, evStrings[0] ?? '__mutated_extra__'];
         variants.push(v2);
         for (const s of evStrings.slice(1, 3)) {
           const vs = cloneSnapshot(snap);
-          (vs[topKey] as Record<string, unknown>)[k] = [...v, s];
+          getTarget(vs)[k] = [...v, s];
           variants.push(vs);
         }
       } else if (typeof v === 'boolean') {
         const v1 = cloneSnapshot(snap);
-        (v1[topKey] as Record<string, unknown>)[k] = !v;
+        getTarget(v1)[k] = !v;
         variants.push(v1);
       } else if (typeof v === 'string' || v === null) {
         const v1 = cloneSnapshot(snap);
-        (v1[topKey] as Record<string, unknown>)[k] = v === '__mutated__' ? '' : '__mutated__';
+        getTarget(v1)[k] = v === '__mutated__' ? '' : '__mutated__';
         variants.push(v1);
       } else if (typeof v === 'number') {
         const v1 = cloneSnapshot(snap);
-        (v1[topKey] as Record<string, unknown>)[k] = v + 999;
+        getTarget(v1)[k] = v + 999;
         variants.push(v1);
       } else if (isPlainObject(v)) {
         const v1 = cloneSnapshot(snap);
         const m = { ...(v as Record<string, unknown>), __mutated_key__: ['__mutated__'] };
-        (v1[topKey] as Record<string, unknown>)[k] = m;
+        getTarget(v1)[k] = m;
         variants.push(v1);
       }
     }
+  };
+
+  for (const [topKey, topVal] of Object.entries(snap)) {
+    if (!isPlainObject(topVal)) continue;
+    const isKeyedMap =
+      keyedNames.has(topKey) ||
+      (!('state' in topVal) &&
+        Object.values(topVal).some((v) => isPlainObject(v) && typeof v.state === 'string'));
+
+    if (isKeyedMap) {
+      const entries = Object.entries(topVal);
+      // Mutate up to 3 existing keyed instances' states & fields
+      for (const [instKey, instVal] of entries.slice(0, 3)) {
+        if (!isPlainObject(instVal)) continue;
+        pushFieldMutations(
+          instVal,
+          (cloned) => (cloned[topKey] as Record<string, Record<string, unknown>>)[instKey],
+        );
+      }
+      // Drop an existing entry when non-empty
+      if (entries.length > 0) {
+        const vDrop = cloneSnapshot(snap);
+        delete (vDrop[topKey] as Record<string, unknown>)[entries[0][0]];
+        variants.push(vDrop);
+      }
+      // Inject synthetic mutated-state instance(s) so empty or reset maps also test invariants
+      const vInject = cloneSnapshot(snap);
+      (vInject[topKey] as Record<string, unknown>).__mutated_instance__ = {
+        state: '__mutated_state__',
+      };
+      variants.push(vInject);
+      if (evStrings[0]) {
+        const vInjectEv = cloneSnapshot(snap);
+        (vInjectEv[topKey] as Record<string, unknown>)[evStrings[0]] = {
+          state: '__mutated_state__',
+        };
+        variants.push(vInjectEv);
+      }
+      continue;
+    }
+
+    pushFieldMutations(topVal, (cloned) => cloned[topKey] as Record<string, unknown>);
   }
   return variants;
 }
@@ -1686,7 +1732,7 @@ export async function verifyContext(
             if (!fn) continue;
             // Once a property has proven sensitive >= 5 times, skip extra mutation clones for speed
             if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
-            for (const mutated of mutateSnapshotVariants(after, ev)) {
+            for (const mutated of mutateSnapshotVariants(after, ev, spec)) {
               const res = callFn(fn, before, mutated, ev);
               if (res === false) {
                 propertyMutationCatches[propName] = (propertyMutationCatches[propName] ?? 0) + 1;
