@@ -2228,7 +2228,8 @@ export async function verifyContext(
           }
         }
         if (m.autoPrune && m.initialState) {
-          const prevVal = prevSnap && isPlainObject(prevSnap[m.name]) ? prevSnap[m.name] : null;
+          const prevRaw = prevSnap ? prevSnap[m.name] : null;
+          const prevVal = isPlainObject(prevRaw) ? prevRaw : null;
           const hadPruned =
             curKeys.length === 0 || (prevVal !== null && Object.keys(prevVal).some((k) => !(k in val)));
           if (hadPruned) {
