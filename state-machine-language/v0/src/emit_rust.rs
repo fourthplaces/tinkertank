@@ -90,7 +90,12 @@ fn emit_rust_type_decl(td: &TypeDecl, out: &mut String) {
             out.push_str("}\n\n");
         }
         TypeDecl::Enum { name, variants, .. } => {
-            out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+            let is_unit_only = variants.iter().all(|v| v.fields.is_empty());
+            if is_unit_only {
+                out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+            } else {
+                out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+            }
             out.push_str(&format!("pub enum {name} {{\n"));
             for v in variants {
                 let vp = to_pascal(&v.name);
@@ -129,9 +134,37 @@ pub fn emit_rust_context(
     }
     out.push('\n');
 
-    // 1. Local structs & enums
+    // 1. Local structs & enums + type registry for typed params & auto_verify fuzzing
+    let mut type_decls: BTreeMap<&str, &TypeDecl> = BTreeMap::new();
+    let mut unit_enums: BTreeSet<&str> = BTreeSet::new();
+    for tf in shared_types {
+        for td in &tf.types {
+            match td {
+                TypeDecl::Struct { name, .. } => {
+                    type_decls.insert(name.as_str(), td);
+                }
+                TypeDecl::Enum { name, variants, .. } => {
+                    type_decls.insert(name.as_str(), td);
+                    if variants.iter().all(|v| v.fields.is_empty()) {
+                        unit_enums.insert(name.as_str());
+                    }
+                }
+            }
+        }
+    }
     for td in &ctx.types {
         emit_rust_type_decl(td, &mut out);
+        match td {
+            TypeDecl::Struct { name, .. } => {
+                type_decls.insert(name.as_str(), td);
+            }
+            TypeDecl::Enum { name, variants, .. } => {
+                type_decls.insert(name.as_str(), td);
+                if variants.iter().all(|v| v.fields.is_empty()) {
+                    unit_enums.insert(name.as_str());
+                }
+            }
+        }
     }
 
     let Some(m) = ctx.machines.first() else {
@@ -426,7 +459,16 @@ pub fn emit_rust_context(
     out.push_str("    CancelTimer { activation_id: u64 },\n");
     for pf in &ctx.pub_facts {
         let pp = to_pascal(&pf.name);
-        out.push_str(&format!("    Publish{pp},\n"));
+        if pf.fields.is_empty() {
+            out.push_str(&format!("    Publish{pp},\n"));
+        } else {
+            let fs: Vec<String> = pf
+                .fields
+                .iter()
+                .map(|f| format!("{}: {}", to_snake(&f.name), rust_type(&f.ty)))
+                .collect();
+            out.push_str(&format!("    Publish{pp} {{ {} }},\n", fs.join(", ")));
+        }
     }
     out.push_str("}\n\n");
 
@@ -597,7 +639,7 @@ pub fn emit_rust_context(
                         .find(|ef| ef.name == f.name && rust_type(&ef.ty) == rust_type(&f.ty))
                     {
                         let p = safe_param_name(&ef.name);
-                        auto_inits.push(format!("{fname}: {}", rust_auto_bind_expr(&ef.ty, &p)));
+                        auto_inits.push(format!("{fname}: {}", rust_auto_bind_expr(&ef.ty, &p, &unit_enums)));
                     } else if f.default.is_some() {
                         auto_inits.push(format!("{fname}: {}", rust_default(&f.ty, &f.default)));
                     } else {
@@ -658,7 +700,7 @@ pub fn emit_rust_context(
         ];
         for ef in &edge.ev_fields {
             let p = safe_param_name(&ef.name);
-            params.push(format!("{p}: {}", rust_param_type(&ef.ty)));
+            params.push(format!("{p}: {}", rust_param_type(&ef.ty, &unit_enums)));
         }
         let ret_sig = match &edge_ret_types[idx] {
             Some(rt) => format!(" -> {rt}"),
@@ -719,6 +761,24 @@ pub fn emit_rust_context(
         let hfn = format!("hook_{}", to_snake(hname));
         out.push_str(&format!(
             "    /// Hook `{hname}`\n    fn {hfn}(&self, state: &mut {pascal}State, data: &mut {pascal}Data);\n"
+        ));
+    }
+    // Collect unique dynamic timer functions (`after fnName -> ...`)
+    let mut dynamic_timers: Vec<String> = Vec::new();
+    let mut seen_dyn_timers: BTreeSet<String> = BTreeSet::new();
+    for fs in &flat {
+        for tm in &fs.decl.timers {
+            if let TimerDelay::Dynamic { fn_name } = &tm.delay {
+                if seen_dyn_timers.insert(fn_name.clone()) {
+                    dynamic_timers.push(fn_name.clone());
+                }
+            }
+        }
+    }
+    for tname in &dynamic_timers {
+        let tfn = format!("timer_{}", to_snake(tname));
+        out.push_str(&format!(
+            "    /// Dynamic timer `{tname}` (returns delay in ms)\n    fn {tfn}(&self, state: &{pascal}State, data: &{pascal}Data) -> u64;\n"
         ));
     }
     for (idx, (prop, _)) in m.properties.iter().enumerate() {
@@ -893,7 +953,7 @@ pub fn emit_rust_context(
             let mut call_args = vec!["&mut self.state".to_string(), "&mut self.data".to_string()];
             for ef in ev_fields {
                 let p = safe_param_name(&ef.name);
-                call_args.push(rust_param_pass_expr(&ef.ty, &p));
+                call_args.push(rust_param_pass_expr(&ef.ty, &p, &unit_enums));
             }
             let call = format!("pure.{}({})", edge.method_name, call_args.join(", "));
             out.push_str(&format!("            ({:?}, {ev_pat}) => {{\n", leaf.full_path));
@@ -1120,6 +1180,18 @@ pub fn emit_rust_context(
                     TimerDelay::Dynamic { .. } => None,
                 })
                 .collect();
+            let dyn_timers: Vec<(String, String)> = if with_pure {
+                fs.decl
+                    .timers
+                    .iter()
+                    .filter_map(|tm| match &tm.delay {
+                        TimerDelay::Dynamic { fn_name } => Some((tm.delay.key(), fn_name.clone())),
+                        TimerDelay::Fixed { .. } => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let enter_effects: Vec<(&str, String)> = ctx
                 .effects
                 .iter()
@@ -1144,7 +1216,7 @@ pub fn emit_rust_context(
                     }
                 })
                 .collect();
-            if !enter_pubs.is_empty() || !enter_hooks.is_empty() || !fixed_timers.is_empty() || !enter_effects.is_empty() {
+            if !enter_pubs.is_empty() || !enter_hooks.is_empty() || !fixed_timers.is_empty() || !dyn_timers.is_empty() || !enter_effects.is_empty() {
                 out.push_str(&format!("            if path == {:?} {{\n", fs.full_path));
                 for hn in enter_hooks {
                     out.push_str(&format!(
@@ -1161,6 +1233,12 @@ pub fn emit_rust_context(
                 for (tk, ms) in fixed_timers {
                     out.push_str(&format!(
                         "                cmds.push({pascal}EffectCmd::ScheduleTimer {{ activation_id: aid, key: {tk:?}, delay_ms: {ms} }});\n"
+                    ));
+                }
+                for (tk, fn_name) in dyn_timers {
+                    let tfn = format!("timer_{}", to_snake(&fn_name));
+                    out.push_str(&format!(
+                        "                let delay_ms = pure.{tfn}(&self.state, &self.data);\n                cmds.push({pascal}EffectCmd::ScheduleTimer {{ activation_id: aid, key: {tk:?}, delay_ms }});\n"
                     ));
                 }
                 for (ename, scope) in &enter_effects {
@@ -1359,7 +1437,7 @@ pub fn emit_rust_context(
         } else {
             let finits: Vec<String> = fields
                 .iter()
-                .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty)))
+                .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, &type_decls)))
                 .collect();
             out.push_str(&format!("            {idx} => {pascal}Event::{vname} {{ {} }},\n", finits.join(", ")));
         }
@@ -1370,7 +1448,7 @@ pub fn emit_rust_context(
         } else {
             let finits: Vec<String> = first_fs
                 .iter()
-                .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty)))
+                .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, &type_decls)))
                 .collect();
             out.push_str(&format!("            _ => {pascal}Event::{first_vn} {{ {} }},\n", finits.join(", ")));
         }
@@ -1458,7 +1536,7 @@ pub fn emit_rust_context(
             let finits: Vec<String> = fs
                 .all_fields
                 .iter()
-                .map(|f| format!("{}: {}", to_snake(&f.name), rust_mutated_value(&f.ty)))
+                .map(|f| format!("{}: {}", to_snake(&f.name), rust_mutated_value(&f.ty, &type_decls)))
                 .collect();
             out.push_str(&format!(
                 "    out.push({pascal}State::{vp} {{ {} }});\n",
@@ -1545,38 +1623,41 @@ fn safe_param_name(name: &str) -> String {
     }
 }
 
-fn rust_param_type(ty: &TypeRef) -> String {
+fn rust_param_type(ty: &TypeRef, unit_enums: &BTreeSet<&str>) -> String {
     match ty {
         TypeRef::Primitive(p) if p == "string" => "&str".into(),
         TypeRef::Primitive(p) if matches!(p.as_str(), "bool" | "i64" | "u64" | "f64") => p.clone(),
+        TypeRef::Named { name, .. } if unit_enums.contains(name.as_str()) => name.clone(),
         TypeRef::StringLit(_) | TypeRef::Union(_) => "&str".into(),
         other => format!("&{}", rust_type(other)),
     }
 }
 
-fn rust_param_pass_expr(ty: &TypeRef, ident: &str) -> String {
+fn rust_param_pass_expr(ty: &TypeRef, ident: &str, unit_enums: &BTreeSet<&str>) -> String {
     match ty {
         TypeRef::Primitive(p) if p == "string" => format!("{ident}.as_str()"),
         TypeRef::Primitive(p) if matches!(p.as_str(), "bool" | "i64" | "u64" | "f64") => {
             format!("*{ident}")
         }
+        TypeRef::Named { name, .. } if unit_enums.contains(name.as_str()) => format!("*{ident}"),
         TypeRef::StringLit(_) | TypeRef::Union(_) => format!("{ident}.as_str()"),
         _ => ident.to_string(),
     }
 }
 
-fn rust_auto_bind_expr(ty: &TypeRef, ident: &str) -> String {
+fn rust_auto_bind_expr(ty: &TypeRef, ident: &str, unit_enums: &BTreeSet<&str>) -> String {
     match ty {
         TypeRef::Primitive(p) if p == "string" => format!("{ident}.to_string()"),
         TypeRef::Primitive(p) if matches!(p.as_str(), "bool" | "i64" | "u64" | "f64") => {
             ident.to_string()
         }
+        TypeRef::Named { name, .. } if unit_enums.contains(name.as_str()) => ident.to_string(),
         TypeRef::StringLit(_) | TypeRef::Union(_) => format!("{ident}.to_string()"),
         _ => format!("{ident}.clone()"),
     }
 }
 
-fn rust_fuzz_value(ty: &TypeRef) -> String {
+fn rust_fuzz_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>) -> String {
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
             "string" => "format!(\"s{}\", r % 4)".into(),
@@ -1587,14 +1668,58 @@ fn rust_fuzz_value(ty: &TypeRef) -> String {
             "bytes" => "vec![(r % 255) as u8]".into(),
             _ => "Default::default()".into(),
         },
-        TypeRef::Optional(inner) => format!("if r % 2 == 0 {{ None }} else {{ Some({}) }}", rust_fuzz_value(inner)),
-        TypeRef::List(inner) => format!("vec![{}]", rust_fuzz_value(inner)),
+        TypeRef::Optional(inner) => format!(
+            "if r % 2 == 0 {{ None }} else {{ Some({}) }}",
+            rust_fuzz_value(inner, type_decls)
+        ),
+        TypeRef::List(inner) => format!("vec![{}]", rust_fuzz_value(inner, type_decls)),
         TypeRef::Map(_, _) => "BTreeMap::new()".into(),
+        TypeRef::Named { name, .. } => match type_decls.get(name.as_str()) {
+            Some(TypeDecl::Enum { variants, .. }) if !variants.is_empty() => {
+                let n = variants.len();
+                let mut arms = Vec::with_capacity(n + 1);
+                for (i, v) in variants.iter().enumerate() {
+                    let vp = to_pascal(&v.name);
+                    let ctor = if v.fields.is_empty() {
+                        format!("{name}::{vp}")
+                    } else {
+                        let fs: Vec<String> = v
+                            .fields
+                            .iter()
+                            .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, type_decls)))
+                            .collect();
+                        format!("{name}::{vp} {{ {} }}", fs.join(", "))
+                    };
+                    arms.push(format!("{i} => {ctor}"));
+                }
+                let first_vp = to_pascal(&variants[0].name);
+                let fallback = if variants[0].fields.is_empty() {
+                    format!("{name}::{first_vp}")
+                } else {
+                    let fs: Vec<String> = variants[0]
+                        .fields
+                        .iter()
+                        .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, type_decls)))
+                        .collect();
+                    format!("{name}::{first_vp} {{ {} }}", fs.join(", "))
+                };
+                arms.push(format!("_ => {fallback}"));
+                format!("match (r as usize) % {n} {{ {} }}", arms.join(", "))
+            }
+            Some(TypeDecl::Struct { fields, .. }) => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, type_decls)))
+                    .collect();
+                format!("{name} {{ {} }}", fs.join(", "))
+            }
+            _ => "Default::default()".into(),
+        },
         _ => "String::from(\"s0\")".into(),
     }
 }
 
-fn rust_mutated_value(ty: &TypeRef) -> String {
+fn rust_mutated_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>) -> String {
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
             "string" => "String::from(\"__mutated__\")".into(),
@@ -1608,6 +1733,30 @@ fn rust_mutated_value(ty: &TypeRef) -> String {
         TypeRef::Optional(_) => "None".into(),
         TypeRef::List(_) => "Vec::new()".into(),
         TypeRef::Map(_, _) => "BTreeMap::new()".into(),
+        TypeRef::Named { name, .. } => match type_decls.get(name.as_str()) {
+            Some(TypeDecl::Enum { variants, .. }) if !variants.is_empty() => {
+                let v = variants.last().unwrap();
+                let vp = to_pascal(&v.name);
+                if v.fields.is_empty() {
+                    format!("{name}::{vp}")
+                } else {
+                    let fs: Vec<String> = v
+                        .fields
+                        .iter()
+                        .map(|f| format!("{}: {}", to_snake(&f.name), rust_mutated_value(&f.ty, type_decls)))
+                        .collect();
+                    format!("{name}::{vp} {{ {} }}", fs.join(", "))
+                }
+            }
+            Some(TypeDecl::Struct { fields, .. }) => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("{}: {}", to_snake(&f.name), rust_mutated_value(&f.ty, type_decls)))
+                    .collect();
+                format!("{name} {{ {} }}", fs.join(", "))
+            }
+            _ => "Default::default()".into(),
+        },
         _ => "String::from(\"__mutated__\")".into(),
     }
 }

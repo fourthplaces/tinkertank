@@ -748,6 +748,42 @@ fn check_transition(
     for br in &t.targets {
         check_target_branch(c, current_state, br, state_paths, pub_facts, diags);
     }
+
+    // Static rule 4: pointless self-transition on a stateless leaf with no timers, effects, resources, or hooks
+    if let (Some(cs), [TargetBranch::State { path, span, emit_pub: None, .. }]) =
+        (current_state, t.targets.as_slice())
+    {
+        if let Some(st) = state_paths.get(cs) {
+            let resolved = resolve_target_in_machine(current_state, path, state_paths);
+            if resolved.as_deref() == Some(cs)
+                && st.children.is_empty()
+                && st.fields.is_empty()
+                && st.timers.is_empty()
+                && st.on_enter.is_empty()
+                && st.on_exit.is_empty()
+            {
+                let has_effect_or_resource = effect_scope
+                    .values()
+                    .any(|(em, es)| em == machine_name && es == cs)
+                    || c.resources.iter().any(|r| {
+                        r.in_state.as_ref().is_some_and(|sp| {
+                            sp.join(".") == cs
+                                || sp.last().map(|s| s.as_str()) == Some(st.name.as_str())
+                        })
+                    });
+                if !has_effect_or_resource {
+                    diags.push(err(
+                        c,
+                        *span,
+                        format!(
+                            "pointless self-transition '{cs}' -> '{cs}' on a stateless leaf with no timers, effects, or hooks; use passive 'on {}' instead",
+                            t.events.iter().map(|e| e.display()).collect::<Vec<_>>().join(" | ")
+                        ),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn check_target_branch(

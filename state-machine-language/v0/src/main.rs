@@ -788,4 +788,53 @@ mod tests {
         let diags = checker::check_all(None, &[], &[ctx]);
         assert!(diags.is_empty(), "direct substate entry must mark ancestor compound reachable: {diags:?}");
     }
+
+    #[test]
+    fn rejects_pointless_self_transition_and_emits_rust_enums_and_dynamic_timers() {
+        let pointless_src = r#"
+            context ping (layer: domain) {
+              in tapped
+              machine p {
+                states initial idle {
+                  idle { on tapped -> idle }
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(bad) = parser::parse_file(pointless_src).unwrap() else { panic!() };
+        let bad_diags = checker::check_all(None, &[], &[bad]);
+        assert!(
+            bad_diags.iter().any(|d| d.message.contains("pointless self-transition")),
+            "expected pointless self-transition error, got: {bad_diags:?}"
+        );
+
+        let enum_and_dyn_src = r#"
+            context worker (layer: domain, reaches: [runtime]) {
+              enum Phase { building, draining, swapping }
+              in advance(phase: Phase)
+              in dropped
+              machine w {
+                states initial ready {
+                  ready {
+                    on advance
+                    on dropped -> backoff
+                  }
+                  backoff(attempt: u64 = 1) {
+                    after retryDelayMs -> ready
+                    on dropped -> backoff
+                  }
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(good) = parser::parse_file(enum_and_dyn_src).unwrap() else { panic!() };
+        let good_diags = checker::check_all(None, &[], &[good.clone()]);
+        assert!(good_diags.is_empty(), "valid enum + dynamic timer should pass check: {good_diags:?}");
+        let rs = emit_rust::emit_rust_context(&good, &[good.clone()], &[]);
+        assert!(rs.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub enum Phase"), "unit enum must derive Copy:\n{rs}");
+        assert!(rs.contains("phase: Phase"), "unit enum must pass by value:\n{rs}");
+        assert!(rs.contains("fn timer_retry_delay_ms(&self, state: &WorkerState, data: &WorkerData) -> u64;"), "missing dynamic timer trait method:\n{rs}");
+        assert!(rs.contains("pure.timer_retry_delay_ms(&self.state, &self.data)"), "missing dynamic timer call in enter_chain:\n{rs}");
+        assert!(rs.contains("match (r as usize) % 3"), "auto_verify must synthesize all enum variants:\n{rs}");
+    }
 }
