@@ -391,7 +391,8 @@ pub fn emit_rust_context(
     out.push_str("}\n\n");
 
     out.push_str(&format!("impl {pascal}Machine {{\n"));
-    out.push_str(&format!("    #[must_use]\n    pub fn new() -> (Self, Vec<{pascal}EffectCmd>) {{\n"));
+    out.push_str(&format!("    #[must_use]\n    pub fn new() -> (Self, Vec<{pascal}EffectCmd>) {{\n        Self::new_with_counters(1, 1)\n    }}\n\n"));
+    out.push_str(&format!("    #[must_use]\n    fn new_with_counters(next_activation_id: u64, next_launch_id: u64) -> (Self, Vec<{pascal}EffectCmd>) {{\n"));
     if let Some(ifs) = init_fs {
         let vp = path_to_pascal(&ifs.full_path);
         if ifs.all_fields.is_empty() {
@@ -411,8 +412,8 @@ pub fn emit_rust_context(
     out.push_str("        let mut m = Self {\n");
     out.push_str("            state,\n");
     out.push_str(&format!("            data: {pascal}Data::default(),\n"));
-    out.push_str("            next_activation_id: 1,\n");
-    out.push_str("            next_launch_id: 1,\n");
+    out.push_str("            next_activation_id,\n");
+    out.push_str("            next_launch_id,\n");
     out.push_str("            active_stack: Vec::new(),\n");
     out.push_str("            active_launches: BTreeMap::new(),\n");
     out.push_str("        };\n");
@@ -706,35 +707,43 @@ pub fn emit_rust_context(
             "/// Keyed multi-instance container for `machine {} (each {each_name}: {})`.\n",
             m.name, kty
         ));
-        out.push_str("#[derive(Debug, Clone, Default)]\n");
+        out.push_str("#[derive(Debug, Clone)]\n");
         out.push_str(&format!("pub struct {pascal}KeyedMachine {{\n"));
         out.push_str(&format!("    pub instances: BTreeMap<{kty}, {pascal}Machine>,\n"));
+        out.push_str("    next_activation_id: u64,\n");
+        out.push_str("    next_launch_id: u64,\n");
         out.push_str("}\n\n");
+        out.push_str(&format!("impl Default for {pascal}KeyedMachine {{\n    fn default() -> Self {{ Self::new() }}\n}}\n\n"));
         out.push_str(&format!("impl {pascal}KeyedMachine {{\n"));
-        out.push_str("    pub fn new() -> Self { Self { instances: BTreeMap::new() } }\n\n");
+        out.push_str("    pub fn new() -> Self { Self { instances: BTreeMap::new(), next_activation_id: 1, next_launch_id: 1 } }\n\n");
         out.push_str(&format!(
             "    pub fn get(&self, key: {key_ref}) -> Option<&{pascal}Machine> {{\n        self.instances.get(key)\n    }}\n\n"
         ));
         out.push_str(&format!(
-            "    pub fn remove(&mut self, key: {key_ref}) -> Option<{pascal}Machine> {{\n        self.instances.remove(key)\n    }}\n\n"
+            "    pub fn remove(&mut self, key: {key_ref}) -> Option<{pascal}Machine> {{\n        let removed = self.instances.remove(key);\n        if let Some(ref m) = removed {{\n            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n        }}\n        removed\n    }}\n\n"
         ));
         out.push_str(&format!(
-            "    /// Removes instances resting in the initial state `{init_leaf_path}` with zero active launches.\n"
+            "    /// Removes instances resting in the initial state `{init_leaf_path}` with zero active launches,\n"
         ));
+        out.push_str("    /// while preserving monotonic launch/activation counters to prevent ABA collisions.\n");
         out.push_str(&format!(
-            "    pub fn prune_idle(&mut self) -> usize {{\n        let before = self.instances.len();\n        self.instances.retain(|_, m| m.state.path() != {init_leaf_path:?} || !m.active_launches.is_empty());\n        before - self.instances.len()\n    }}\n\n"
+            "    pub fn prune_idle(&mut self) -> usize {{\n        let before = self.instances.len();\n        let mut max_aid = self.next_activation_id;\n        let mut max_lid = self.next_launch_id;\n        self.instances.retain(|_, m| {{\n            max_aid = max_aid.max(m.next_activation_id);\n            max_lid = max_lid.max(m.next_launch_id);\n            m.state.path() != {init_leaf_path:?} || !m.active_launches.is_empty()\n        }});\n        self.next_activation_id = max_aid;\n        self.next_launch_id = max_lid;\n        before - self.instances.len()\n    }}\n\n"
         ));
         out.push_str(&format!(
             "    #[must_use]\n    pub fn step_keyed(&mut self, key: {kty}, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
         ));
         out.push_str("        let mut out = Vec::new();\n");
         out.push_str("        if !self.instances.contains_key(&key) {\n");
-        out.push_str(&format!("            let (m, init_cmds) = {pascal}Machine::new();\n"));
+        out.push_str(&format!("            let (m, init_cmds) = {pascal}Machine::new_with_counters(self.next_activation_id.max(1), self.next_launch_id.max(1));\n"));
+        out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
+        out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("            for c in init_cmds { out.push((key.clone(), c)); }\n");
         out.push_str("            self.instances.insert(key.clone(), m);\n");
         out.push_str("        }\n");
         out.push_str("        if let Some(m) = self.instances.get_mut(&key) {\n");
         out.push_str("            for c in m.step(event, pure) { out.push((key.clone(), c)); }\n");
+        out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
+        out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("        }\n");
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
@@ -745,6 +754,8 @@ pub fn emit_rust_context(
         out.push_str("        for k in keys {\n");
         out.push_str("            if let Some(m) = self.instances.get_mut(&k) {\n");
         out.push_str("                for c in m.step(event.clone(), pure) { out.push((k.clone(), c)); }\n");
+        out.push_str("                self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
+        out.push_str("                self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("            }\n");
         out.push_str("        }\n");
         out.push_str("        out\n    }\n\n");
@@ -754,6 +765,8 @@ pub fn emit_rust_context(
         out.push_str("        let mut out = Vec::new();\n");
         out.push_str("        if let Some(m) = self.instances.get_mut(key) {\n");
         out.push_str(&format!("            for c in m.step_fenced(launch_id, event, pure) {{ out.push(({key_owned}, c)); }}\n"));
+        out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
+        out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("        }\n");
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
@@ -762,6 +775,8 @@ pub fn emit_rust_context(
         out.push_str("        let mut out = Vec::new();\n");
         out.push_str("        if let Some(m) = self.instances.get_mut(key) {\n");
         out.push_str(&format!("            for c in m.step_timer(activation_id, event, pure) {{ out.push(({key_owned}, c)); }}\n"));
+        out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
+        out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("        }\n");
         out.push_str("        out\n    }\n");
         out.push_str("}\n\n");
