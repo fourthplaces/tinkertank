@@ -361,10 +361,112 @@ function descendToLeaf(mspec: SpecMachine, path: string): string[] {
   return chain;
 }
 
+export interface InspectionEventEntry {
+  readonly at: number;
+  readonly type: string;
+}
+
+export interface ContextInspection {
+  readonly context: string;
+  readonly disposed: boolean;
+  readonly snapshot: Record<string, unknown>;
+  readonly activeTimers: ReadonlyArray<{
+    readonly machine: string;
+    readonly instanceKey: string;
+    readonly statePath: string;
+    readonly activationId: number;
+  }>;
+  readonly activeEffects: ReadonlyArray<{
+    readonly launchId: number;
+    readonly effect: string;
+    readonly scopeState: string | null;
+    readonly instanceKey: string;
+  }>;
+  readonly activeResources: ReadonlyArray<{
+    readonly handleId: number;
+    readonly resource: string;
+    readonly key: string;
+    readonly scopeState: string | null;
+  }>;
+  readonly recentEvents: readonly InspectionEventEntry[];
+}
+
+export interface MachineGroup {
+  readonly clock: ClockPort;
+  readonly bus: ContextBus;
+  /** Internal registration hook called by `createContextRuntime` when `group` is passed. */
+  readonly register: (name: string, rt: RuntimeInstance) => () => void;
+  /** Snapshot inspection across every live machine registered in this group. */
+  readonly inspect: () => Record<string, ContextInspection>;
+  /** Subscribe to any committed transition across any machine in this group (DevTools / Inspector). */
+  readonly subscribe: (listener: () => void) => () => void;
+  /** Dispose every registered machine cleanly in reverse registration order. */
+  readonly dispose: () => void;
+}
+
+export function createMachineGroup(opts?: {
+  readonly clock?: ClockPort;
+  readonly bus?: ContextBus;
+}): MachineGroup {
+  const clock = opts?.clock ?? realClock;
+  const bus = opts?.bus ?? createContextBus();
+  const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const fn of listeners) fn();
+  };
+
+  return {
+    clock,
+    bus,
+    register(name, rt) {
+      let key = name;
+      let idx = 2;
+      while (members.has(key)) {
+        key = `${name}#${idx++}`;
+      }
+      const unsub = rt.subscribe(notify);
+      members.set(key, { rt, unsub });
+      notify();
+      return () => {
+        const entry = members.get(key);
+        if (entry && entry.rt === rt) {
+          entry.unsub();
+          members.delete(key);
+          notify();
+        }
+      };
+    },
+    inspect() {
+      const out: Record<string, ContextInspection> = {};
+      for (const [k, { rt }] of members.entries()) {
+        out[k] = rt.inspect();
+      }
+      return out;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    dispose() {
+      const entries = Array.from(members.values()).reverse();
+      members.clear();
+      for (const { rt, unsub } of entries) {
+        unsub();
+        rt.dispose();
+      }
+      listeners.clear();
+    },
+  };
+}
+
 export interface RuntimeOptions {
   readonly pure: object;
   readonly io?: object;
   readonly ports?: Readonly<Record<string, unknown>>;
+  readonly group?: MachineGroup;
   readonly bus?: ContextBus;
   readonly clock?: ClockPort;
   readonly enforceProperties?: boolean;
@@ -379,18 +481,21 @@ export interface RuntimeInstance {
   subscribe(listener: () => void): () => void;
   dispatch(name: string, payload?: Record<string, unknown>): void;
   evalView(name: string): unknown;
+  inspect(): ContextInspection;
   propertyStats(): Record<string, number>;
   dispose(): void;
 }
 
 export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): RuntimeInstance {
-  const clock = opts.clock ?? realClock;
+  const clock = opts.clock ?? opts.group?.clock ?? realClock;
   const ports: Readonly<Record<string, unknown>> = opts.ports ?? {};
-  const bus = opts.bus ?? createContextBus();
+  const bus = opts.bus ?? opts.group?.bus ?? createContextBus();
   const pure = asRecord(opts.pure);
   const io = asRecord(opts.io);
   const enforceProperties = opts.enforceProperties ?? true;
   const multiMachine = spec.machines.length > 1;
+  const recentEvents: InspectionEventEntry[] = [];
+  const MAX_RECENT_EVENTS = 50;
 
   let disposed = false;
   let seq = 0;
@@ -1264,6 +1369,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
     const before = snapshot();
     const stamped: Record<string, unknown> = { type, ...payload, $id: `${spec.name}-${++seq}`, $at: clock.now() };
+    recentEvents.push({ at: stamped.$at as number, type });
+    if (recentEvents.length > MAX_RECENT_EVENTS) recentEvents.shift();
 
     for (const mspec of spec.machines) {
       if (fence?.machineName && fence.machineName !== mspec.name) continue;
@@ -1315,7 +1422,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   const allowedIn = new Set(spec.inFacts);
 
-  return {
+  let unregisterFromGroup: (() => void) | null = null;
+
+  const rtInstance: RuntimeInstance = {
     getState: () => snapshot(),
     getSnapshot: () => cachedSnapshot,
     subscribe(listener: () => void) {
@@ -1331,9 +1440,53 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       enqueue(name, payload);
     },
     evalView,
+    inspect(): ContextInspection {
+      const timers: Array<{
+        readonly machine: string;
+        readonly instanceKey: string;
+        readonly statePath: string;
+        readonly activationId: number;
+      }> = [];
+      for (const [mName, mInsts] of instances.entries()) {
+        for (const [iKey, inst] of mInsts.entries()) {
+          for (const tm of inst.timers) {
+            timers.push({
+              machine: mName,
+              instanceKey: iKey,
+              statePath: tm.statePath,
+              activationId: tm.activationId,
+            });
+          }
+        }
+      }
+      const effects = Array.from(activeEffects.values()).map((fx) => ({
+        launchId: fx.launchId,
+        effect: fx.effectName,
+        scopeState: fx.scopeState,
+        instanceKey: fx.instanceKey,
+      }));
+      const resources = Array.from(activeResources.values()).map((r) => ({
+        handleId: r.handleId,
+        resource: r.resourceName,
+        key: r.key,
+        scopeState: r.scopeState,
+      }));
+      return {
+        context: spec.name,
+        disposed,
+        snapshot: cachedSnapshot,
+        activeTimers: timers,
+        activeEffects: effects,
+        activeResources: resources,
+        recentEvents: recentEvents.slice(),
+      };
+    },
     propertyStats: () => Object.fromEntries(propertyTriggerCount.entries()),
     dispose() {
+      if (disposed) return;
       disposed = true;
+      unregisterFromGroup?.();
+      unregisterFromGroup = null;
       subscribers.clear();
       unsubBus();
       for (const mInsts of instances.values()) {
@@ -1348,6 +1501,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       activeResources.clear();
     },
   };
+
+  if (opts.group) {
+    unregisterFromGroup = opts.group.register(spec.name, rtInstance);
+  }
+
+  return rtInstance;
 }
 
 // ---------------------------------------------------------------------------

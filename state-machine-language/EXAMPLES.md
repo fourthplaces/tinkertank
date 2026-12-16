@@ -455,9 +455,6 @@ context dropdown (layer: base) {
 import { defineDropdownPure } from './dropdown.gen';
 
 export const dropdownPure = defineDropdownPure({
-  closed: {
-    triggerClicked: (_s, ev, next) => next.open({ itemCount: ev.itemCount }),
-  },
   open: {
     arrowMoved: (s, ev) => {
       if (s.itemCount === 0) {

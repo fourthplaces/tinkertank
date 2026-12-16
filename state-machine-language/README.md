@@ -13,7 +13,7 @@ AI coding agents are great at writing small, local functions and I/O calls, and 
 
 `.machine` turns that connective tissue into a small (~30–80 line), compiled, launch-fenced contract: open one `.machine` file and **know** — enforced by compiler, runtime fencing, and anti-vacuity chaos fuzzing — every legal state, timer, concurrency rule, cancellation scope, and cross-domain wire.
 
-> **Status:** Working v0 compiler & runtime in [`./v0`](./v0) — TypeScript + Rust emitters, closed-world static guard (`machine check --dir`), and zero-boilerplate anti-vacuity chaos fuzzer. Proven end-to-end on Mothership (14 FE contexts + 1 zero-I/O Rust BE HSM).  
+> **Status:** Working v0.2 compiler & runtime in [`./v0`](./v0) — TypeScript + Rust emitters (keyed + orthogonal + parent-carrying sibling builders + Rust `auto_verify` chaos fuzzer), closed-world static guard (`machine check --dir` + top-level mutable-state ban), `machine dev` file watcher, `MachineGroup` + live `inspect()`, 1-line React hooks, and zero-boilerplate anti-vacuity chaos fuzzer. Proven end-to-end on Mothership (14 FE contexts + 1 zero-I/O Rust BE HSM).  
 > **Companion to:** Paperclip (`.pc`) — `.pc` is the compiled visual blueprint; `.machine` is the compiled state, timing, and async-wiring blueprint.
 
 ---
@@ -158,6 +158,9 @@ cargo build --release
 ./target/release/machine check pilot/*.machine
 ./target/release/machine build --emit ts --out /tmp/out-ts pilot/*.machine
 ./target/release/machine build --emit rust --out /tmp/out-rs pilot/airail.machine
+
+# 4. Watch mode (auto-rebuild + closed-world check on save)
+./target/release/machine dev --emit ts --out pilot/gen --runtime ../../runtime/index.ts --check-dir pilot/gen pilot/*.machine
 ```
 
 ---
@@ -169,12 +172,9 @@ Tested end-to-end on Mothership (`experiment/machine-dsl-migration`):
 - **1 live Rust BE HSM context** (`turnLifecycle.machine` compiled with `--emit rust` into `mothership-core`), `#![forbid(unsafe_code)]`, zero-I/O, **798/798** Rust workspace tests passing.
 - Caught a real pre-existing copy-paste bug in Mothership's `roles/reducer.ts` during migration and caught weak/unexercised invariants via the anti-vacuity fuzzer.
 
-### Sharp Edges to Seal in `v0.2` Before Broad Adoption
-1. **Required `ports` in `.gen.ts`:** Make declared `reaches: [...]` ports non-optional at compile time (eliminating `if (!net)` runtime checks).
-2. **Seal host-side fat port closures & hidden module state:** Wire one shared dumb infrastructure port bundle (`http`, `storage`, `clock`) at boot, ban ad-hoc host closures / raw `fetch` outside `*.io.ts`, and ban top-level mutable bindings (`let`/`var`/`new Map`/`new Set`) in `*.pure.ts` & `*.io.ts`.
-3. **Centralized `ClockPort` + `dispose()` group:** Inject one clock and one disposal registry at the kernel root.
-4. **Full Rust emitter parity:** Add keyed `each`, orthogonal multi-machine regions, per-edge parent-preserving builders, and emitted `#[cfg(test)] auto_verify` Rust chaos fuzzing.
-5. **Package as a shared tool:** Publish the CLI + TS runtime as a reusable workspace package instead of vendoring `runtime.ts` per repo.
+### Shipped in `v0.2` (and Remaining Packaging Step)
+- **Shipped:** Required compile-time `ports`, `autoBind` for nested parent targets, top-level mutable-state ban in `ts_guard`, centralized `createMachineGroup({ clock, bus })` + live `inspect()` + `createMachineReactHooks`, `machine dev` watcher, and Rust emitter parity (`KeyedMachine`, orthogonal regions, parent-carrying sibling builders, and zero-dependency `auto_verify()` Rust chaos fuzzer).
+- **Next:** Package `./v0` CLI + TS runtime as a reusable shared tool/package across Mothership, Dotwork, Omono, and RootSignal, and wire a repo-level wall banning raw `fetch` / fat host port closures outside `*.io.ts`.
 
 ---
 

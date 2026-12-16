@@ -284,10 +284,56 @@ pub fn check_ts_source(file_label: &str, ctx_name: &str, role: FileRole, src: &s
 
     // 2. Token-level checks (pure & io)
     let len = toks.len();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     for i in 0..len {
         let tok = &toks[i];
         let prev = if i > 0 { Some(&toks[i - 1].kind) } else { None };
         let next = if i + 1 < len { Some(&toks[i + 1].kind) } else { None };
+        let at_top_level = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+
+        match tok.kind {
+            TokKind::Punct('{') => brace_depth += 1,
+            TokKind::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            TokKind::Punct('(') => paren_depth += 1,
+            TokKind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            TokKind::Punct('[') => bracket_depth += 1,
+            TokKind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+
+        // Zero hidden module-level state: ban `var` everywhere and top-level `let` / `new Map|Set|WeakMap|WeakSet`
+        if matches!(&tok.kind, TokKind::Ident(s) if s == "var") && !matches!(prev, Some(TokKind::Punct('.'))) {
+            violations.push(TsViolation {
+                file: file_label.to_string(),
+                line: tok.line,
+                message: "forbidden `var` declaration inside pure/io file".into(),
+            });
+        }
+        if at_top_level && matches!(&tok.kind, TokKind::Ident(s) if s == "let") && !matches!(prev, Some(TokKind::Punct('.'))) {
+            violations.push(TsViolation {
+                file: file_label.to_string(),
+                line: tok.line,
+                message: "forbidden top-level mutable `let` binding (no hidden module state allowed; keep state in `.machine`)".into(),
+            });
+        }
+        if at_top_level
+            && matches!(&tok.kind, TokKind::Ident(s) if s == "new")
+            && matches!(next, Some(TokKind::Ident(c)) if matches!(c.as_str(), "Map" | "Set" | "WeakMap" | "WeakSet"))
+        {
+            let cname = match next {
+                Some(TokKind::Ident(c)) => c.as_str(),
+                _ => "",
+            };
+            violations.push(TsViolation {
+                file: file_label.to_string(),
+                line: tok.line,
+                message: format!(
+                    "forbidden top-level mutable collection `new {cname}` (no hidden module state allowed; keep state in `.machine`)"
+                ),
+            });
+        }
 
         // Type escapes: `: any`, `as any`, `<any>`, `| any`, `& any`, `, any`
         if is_type_any(&toks, i) {

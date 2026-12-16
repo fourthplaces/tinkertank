@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { autoVerifyContext, createContextBus, createFakeClock } from '../runtime/index.ts';
+import { autoVerifyContext, createContextBus, createFakeClock, createMachineGroup } from '../runtime/index.ts';
+import { createMachineReactHooks } from '../runtime/react.ts';
 import { createAgentRunsContext, defineAgentRunsIo } from './gen/agentRuns.gen.ts';
 import { agentRunsPure } from './gen/agentRuns.pure.ts';
 import { createDropdownContext, DropdownSpec } from './gen/dropdown.gen.ts';
@@ -177,4 +178,37 @@ test('UI Kit Dropdown: keyboard wrap, 500ms typeahead reset, Escape auto-cancel,
   for (const [prop, catches] of Object.entries(report.propertyMutationCatches)) {
     assert.ok(catches >= 1, `dropdown property "${prop}" had 0 mutation catches`);
   }
+});
+
+test('v0.2 MachineGroup + Live Inspector + createMachineReactHooks', () => {
+  const clock = createFakeClock(1000);
+  const group = createMachineGroup({ clock });
+  let groupChanges = 0;
+  const unsubGroup = group.subscribe(() => {
+    groupChanges += 1;
+  });
+
+  const menu = createDropdownContext({ pure: dropdownPure, group });
+  menu.in.triggerClicked({ itemCount: 4 });
+  menu.in.charTyped({ ch: 'a' });
+
+  const inspected = group.inspect();
+  assert.ok(inspected.dropdown);
+  assert.equal(inspected.dropdown.disposed, false);
+  assert.equal(inspected.dropdown.activeTimers.length, 1);
+  assert.equal(inspected.dropdown.activeTimers[0].statePath, 'open.typing');
+  assert.equal(inspected.dropdown.recentEvents.length, 2);
+  assert.ok(groupChanges >= 2);
+
+  // Verify 1-line React hook factory binds cleanly to useSyncExternalStore shape
+  const hooks = createMachineReactHooks((_sub, getSnap) => getSnap());
+  const ui = hooks.useMachineView(menu, 'ui');
+  assert.deepEqual(ui, { open: true, highlighted: 0, query: 'a' });
+
+  // Single group.dispose() tears down every registered machine & timer
+  group.dispose();
+  unsubGroup();
+  assert.equal(menu.inspect().disposed, true);
+  assert.equal(menu.inspect().activeTimers.length, 0);
+  assert.deepEqual(group.inspect(), {});
 });

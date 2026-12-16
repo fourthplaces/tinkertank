@@ -7,17 +7,20 @@ mod parser;
 mod ts_guard;
 mod view;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use ast::{Context, FileAst, TypesFile, Workspace};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage:\n  machine check [--dir <contexts_dir>] <file.machine...>\n  machine view <file.machine>\n  machine build --emit ts --runtime <import> --out <dir> <file.machine...>");
+        eprintln!("Usage:\n  machine check [--dir <contexts_dir>] <file.machine...>\n  machine view <file.machine>\n  machine build --emit ts|rust [--runtime <import>] --out <dir> <file.machine...>\n  machine dev --emit ts|rust [--runtime <import>] --out <dir> [--check-dir <dir>] [--interval-ms <ms>] <file.machine...>");
         process::exit(2);
     }
 
@@ -105,44 +108,73 @@ fn main() {
                     }
                 }
             }
-            let (ws, shared_types, ctxs) = load_files(&files);
-            let diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
-            if !diags.is_empty() {
-                for d in &diags {
-                    eprintln!("ERROR {d}");
-                }
+            if let Err(msg) = run_build(&emit_lang, &runtime_import, &out_dir, &files) {
+                eprintln!("{msg}");
                 process::exit(1);
             }
-            fs::create_dir_all(&out_dir).expect("create out dir");
-            match emit_lang.as_str() {
-                "rust" | "rs" => {
-                    if !shared_types.is_empty() {
-                        let types_rs = emit_rust::emit_rust_types(&shared_types);
-                        let types_file = out_dir.join("types_gen.rs");
-                        fs::write(&types_file, types_rs).expect("write types_gen.rs");
-                        println!("emitted {}", types_file.display());
+        }
+        "dev" => {
+            let mut emit_lang = "ts".to_string();
+            let mut runtime_import = "../runtime/index.mjs".to_string();
+            let mut out_dir = PathBuf::from(".");
+            let mut check_dir: Option<PathBuf> = None;
+            let mut interval_ms: u64 = 150;
+            let mut files = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--emit" => {
+                        emit_lang = args.get(i + 1).cloned().unwrap_or_else(|| "ts".into());
+                        i += 2;
                     }
-                    for c in &ctxs {
-                        let rs = emit_rust::emit_rust_context(c, &ctxs, &shared_types);
-                        let out_file = out_dir.join(format!("{}_gen.rs", emit_rust::to_snake(&c.name)));
-                        fs::write(&out_file, rs).expect("write _gen.rs");
-                        println!("emitted {}", out_file.display());
+                    "--runtime" => {
+                        runtime_import = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    "--out" => {
+                        out_dir = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default());
+                        i += 2;
+                    }
+                    "--check-dir" => {
+                        check_dir = Some(PathBuf::from(args.get(i + 1).cloned().unwrap_or_default()));
+                        i += 2;
+                    }
+                    "--interval-ms" => {
+                        interval_ms = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(150);
+                        i += 2;
+                    }
+                    other => {
+                        files.push(other.to_string());
+                        i += 1;
                     }
                 }
-                _ => {
-                    if !shared_types.is_empty() {
-                        let types_ts = emit_ts::emit_ts_types(&shared_types);
-                        let types_file = out_dir.join("types.gen.ts");
-                        fs::write(&types_file, types_ts).expect("write types.gen.ts");
-                        println!("emitted {}", types_file.display());
+            }
+            println!(
+                "[machine dev] watching {} .machine file(s){} (poll {}ms)...",
+                files.len(),
+                check_dir
+                    .as_ref()
+                    .map(|d| format!(" + '{}'", d.display()))
+                    .unwrap_or_default(),
+                interval_ms
+            );
+            let mut last_stamp = BTreeMap::new();
+            loop {
+                let stamp = snapshot_watch_mtimes(&files, check_dir.as_deref());
+                if stamp != last_stamp {
+                    let t0 = Instant::now();
+                    match run_build_and_check(&emit_lang, &runtime_import, &out_dir, check_dir.as_deref(), &files) {
+                        Ok(summary) => {
+                            println!("[machine dev] OK in {}ms — {summary}", t0.elapsed().as_millis());
+                        }
+                        Err(err) => {
+                            eprintln!("[machine dev] FAIL ({}ms):\n{err}", t0.elapsed().as_millis());
+                        }
                     }
-                    for c in &ctxs {
-                        let ts = emit_ts::emit_ts_context(c, &ctxs, &shared_types, &runtime_import);
-                        let out_file = out_dir.join(format!("{}.gen.ts", c.name));
-                        fs::write(&out_file, ts).expect("write gen.ts");
-                        println!("emitted {}", out_file.display());
-                    }
+                    // Re-snapshot AFTER emit so generated files don't trigger a duplicate loop!
+                    last_stamp = snapshot_watch_mtimes(&files, check_dir.as_deref());
                 }
+                thread::sleep(Duration::from_millis(interval_ms));
             }
         }
         other => {
@@ -150,6 +182,127 @@ fn main() {
             process::exit(2);
         }
     }
+}
+
+fn run_build(emit_lang: &str, runtime_import: &str, out_dir: &Path, files: &[String]) -> Result<String, String> {
+    run_build_and_check(emit_lang, runtime_import, out_dir, None, files)
+}
+
+fn run_build_and_check(
+    emit_lang: &str,
+    runtime_import: &str,
+    out_dir: &Path,
+    check_dir: Option<&Path>,
+    files: &[String],
+) -> Result<String, String> {
+    let (ws, shared_types, ctxs) = try_load_files(files)?;
+    let diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
+    if !diags.is_empty() {
+        return Err(diags.iter().map(|d| format!("ERROR {d}")).collect::<Vec<_>>().join("\n"));
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("create out dir failed: {e}"))?;
+    let mut emitted = 0usize;
+    match emit_lang {
+        "rust" | "rs" => {
+            if !shared_types.is_empty() {
+                let types_rs = emit_rust::emit_rust_types(&shared_types);
+                let types_file = out_dir.join("types_gen.rs");
+                write_if_changed(&types_file, &types_rs)?;
+                println!("emitted {}", types_file.display());
+                emitted += 1;
+            }
+            for c in &ctxs {
+                let rs = emit_rust::emit_rust_context(c, &ctxs, &shared_types);
+                let out_file = out_dir.join(format!("{}_gen.rs", emit_rust::to_snake(&c.name)));
+                write_if_changed(&out_file, &rs)?;
+                println!("emitted {}", out_file.display());
+                emitted += 1;
+            }
+        }
+        _ => {
+            if !shared_types.is_empty() {
+                let types_ts = emit_ts::emit_ts_types(&shared_types);
+                let types_file = out_dir.join("types.gen.ts");
+                write_if_changed(&types_file, &types_ts)?;
+                println!("emitted {}", types_file.display());
+                emitted += 1;
+            }
+            for c in &ctxs {
+                let ts = emit_ts::emit_ts_context(c, &ctxs, &shared_types, runtime_import);
+                let out_file = out_dir.join(format!("{}.gen.ts", c.name));
+                write_if_changed(&out_file, &ts)?;
+                println!("emitted {}", out_file.display());
+                emitted += 1;
+            }
+        }
+    }
+    if let Some(dir) = check_dir {
+        let viols = ts_guard::check_context_dir(dir, &ctxs);
+        if !viols.is_empty() {
+            return Err(viols.iter().map(|v| format!("ERROR {v}")).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    Ok(format!("{} context(s), {} file(s) synced", ctxs.len(), emitted))
+}
+
+fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == content {
+            return Ok(());
+        }
+    }
+    fs::write(path, content).map_err(|e| format!("write {} failed: {e}", path.display()))
+}
+
+fn snapshot_watch_mtimes(files: &[String], check_dir: Option<&Path>) -> BTreeMap<PathBuf, (u64, u128)> {
+    let mut out = BTreeMap::new();
+    for f in files {
+        let p = PathBuf::from(f);
+        if let Ok(meta) = fs::metadata(&p) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.insert(p, (meta.len(), mtime));
+        }
+    }
+    if let Some(dir) = check_dir {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Ok(meta) = ent.metadata() {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        out.insert(p, (meta.len(), mtime));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn try_load_files(paths: &[String]) -> Result<(Option<Workspace>, Vec<TypesFile>, Vec<Context>), String> {
+    let mut ws = None;
+    let mut shared_types = Vec::new();
+    let mut ctxs = Vec::new();
+    for p in paths {
+        let src = fs::read_to_string(Path::new(p)).map_err(|e| format!("failed to read {p}: {e}"))?;
+        match parser::parse_file(&src) {
+            Ok(FileAst::Workspace(w)) => ws = Some(w),
+            Ok(FileAst::Types(tf)) => shared_types.push(tf),
+            Ok(FileAst::Context(c)) => ctxs.push(c),
+            Err(e) => return Err(format!("parse error in {p}: {e}")),
+        }
+    }
+    Ok((ws, shared_types, ctxs))
 }
 
 fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Context>) {
@@ -502,5 +655,90 @@ mod tests {
         assert!(cgen.contains("import type { Hold } from './types.gen.ts';"));
         assert!(ts_guard::check_ts_source("types.gen.ts", "types", ts_guard::FileRole::Gen, &tgen).is_empty());
         assert!(ts_guard::check_ts_source("guard.gen.ts", "guard", ts_guard::FileRole::Gen, &cgen).is_empty());
+    }
+
+    #[test]
+    fn ts_guard_blocks_top_level_mutable_state_but_allows_local_let() {
+        let bad = r#"
+            import { defineDropdownPure } from './dropdown.gen.ts';
+            let hiddenCounter = 0;
+            const secretCache = new Map<string, number>();
+            export const p = defineDropdownPure;
+        "#;
+        let viols = ts_guard::check_ts_source("dropdown.pure.ts", "dropdown", ts_guard::FileRole::Pure, bad);
+        let joined = viols.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("forbidden top-level mutable `let` binding"), "got:\n{joined}");
+        assert!(joined.contains("forbidden top-level mutable collection `new Map`"), "got:\n{joined}");
+
+        let ok = r#"
+            import { defineDropdownPure } from './dropdown.gen.ts';
+            const LIMIT = 10;
+            export const p = defineDropdownPure({
+              open: {
+                arrowMoved: (s, ev) => {
+                  let idx = s.highlighted + ev.delta;
+                  if (idx < 0) idx = LIMIT;
+                  s.highlighted = idx;
+                },
+              },
+            });
+        "#;
+        let ok_viols = ts_guard::check_ts_source("dropdown.pure.ts", "dropdown", ts_guard::FileRole::Pure, ok);
+        assert!(ok_viols.is_empty(), "expected local `let` inside fn to be allowed, got: {ok_viols:?}");
+    }
+
+    #[test]
+    fn emit_ts_requires_declared_ports_and_auto_binds_parent_fields() {
+        let dropdown_src = include_str!("../pilot/dropdown.machine");
+        let FileAst::Context(dd) = parser::parse_file(dropdown_src).unwrap() else { panic!() };
+        let dd_ts = emit_ts::emit_ts_context(&dd, &[dd.clone()], &[], "../../runtime/index.ts");
+        // `closed -> open(itemCount)` should be auto-bound from `triggerClicked(itemCount)`!
+        assert!(dd_ts.contains("readonly 'closed'?:"), "expected closed to be auto-bound optional in:\n{dd_ts}");
+        assert!(dd_ts.contains("readonly inspect: () => ContextInspection;"));
+        assert!(dd_ts.contains("readonly group?: MachineGroup;"));
+
+        let airail_src = include_str!("../pilot/airail.machine");
+        let FileAst::Context(ar) = parser::parse_file(airail_src).unwrap() else { panic!() };
+        let ar_ts = emit_ts::emit_ts_context(&ar, &[ar.clone()], &[], "../../runtime/index.ts");
+        // Declared `reaches: [host]` must be non-optional in both Ports and createAirailContext!
+        assert!(ar_ts.contains("readonly host: unknown;"), "expected required host port in:\n{ar_ts}");
+        assert!(ar_ts.contains("readonly ports: TPorts;"), "expected required ports arg in:\n{ar_ts}");
+    }
+
+    #[test]
+    fn emit_rust_generates_sibling_builders_keyed_machine_and_auto_verify() {
+        let keyed_src = r#"
+            context runs (layer: domain, reaches: [runtime]) {
+              in started(runId: string)
+              in paused(reason: string)
+              in resumed
+              in cancelled
+              machine run (each threadId: string) {
+                states initial idle {
+                  idle {
+                    on started -> active
+                  }
+                  active(runId: string) {
+                    initial streaming
+                    on cancelled -> idle
+                    streaming {
+                      on paused -> waiting
+                    }
+                    waiting(reason: string) {
+                      on resumed -> streaming
+                    }
+                  }
+                }
+                property "cancelled always returns to idle"
+              }
+            }
+        "#;
+        let FileAst::Context(c) = parser::parse_file(keyed_src).unwrap() else { panic!() };
+        let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[]);
+        assert!(rs.contains("pub fn to_active_waiting(&self, reason: String) -> Option<Self>"), "missing sibling builder:\n{rs}");
+        assert!(rs.contains("pub fn to_active_streaming(&self) -> Option<Self>"), "missing sibling builder:\n{rs}");
+        assert!(rs.contains("pub struct RunsKeyedMachine"), "missing KeyedMachine:\n{rs}");
+        assert!(rs.contains("pub fn auto_verify("), "missing Rust auto_verify chaos fuzzer:\n{rs}");
+        assert!(!rs.contains("unsafe"), "generated Rust must never contain unsafe!");
     }
 }
