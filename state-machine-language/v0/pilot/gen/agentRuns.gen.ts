@@ -179,7 +179,7 @@ export const AgentRunsSpec: RuntimeSpec = {
           onExitPub: [],
           timers: [{ key: 'after:retryDelayMs', delay: { kind: 'dynamic', fnName: 'retryDelayMs' }, targets: ['ready'], autoBind: { target: 'ready', args: [] } }],
           transitions: [
-            { events: ['workerDropped'], targets: ['backoff'], emitPubs: [], autoBind: { target: 'backoff', args: [] } },
+            { events: ['workerDropped'], targets: ['backoff'], emitPubs: [] },
           ],
         },
       },
@@ -310,9 +310,9 @@ export interface AgentRunsPureContract {
     readonly 'ready'?: {
       readonly 'workerDropped'?: (state: AgentRunsWorkerReadyState, ev: { readonly type: 'workerDropped'; readonly $id: string; readonly $at: number; readonly reason: string }, next: { readonly backoff: (fields?: { readonly attempt?: number; readonly lastReason?: string }) => AgentRunsWorkerGoBackoff }, data: AgentRunsWorkerData) => AgentRunsWorkerGoBackoff;
     };
-    readonly 'backoff'?: {
+    readonly 'backoff': {
       readonly 'after:retryDelayMs'?: (state: AgentRunsWorkerBackoffState, ev: { readonly type: 'after:retryDelayMs'; readonly $id: string; readonly $at: number }, next: { readonly ready: (fields?: Record<string, never>) => AgentRunsWorkerGoReady }, data: AgentRunsWorkerData) => AgentRunsWorkerGoReady;
-      readonly 'workerDropped'?: (state: AgentRunsWorkerBackoffState, ev: { readonly type: 'workerDropped'; readonly $id: string; readonly $at: number; readonly reason: string }, next: { readonly backoff: (fields?: { readonly attempt?: number; readonly lastReason?: string }) => AgentRunsWorkerGoBackoff }, data: AgentRunsWorkerData) => AgentRunsWorkerGoBackoff;
+      readonly 'workerDropped': (state: AgentRunsWorkerBackoffState, ev: { readonly type: 'workerDropped'; readonly $id: string; readonly $at: number; readonly reason: string }, next: { readonly backoff: (fields?: { readonly attempt?: number; readonly lastReason?: string }) => AgentRunsWorkerGoBackoff }, data: AgentRunsWorkerData) => AgentRunsWorkerGoBackoff;
     };
     readonly timers: {
       readonly retryDelayMs: (state: AgentRunsWorkerBackoffState, data: AgentRunsWorkerData) => number | null;

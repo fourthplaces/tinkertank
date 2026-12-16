@@ -815,6 +815,126 @@ test('autoVerifyContext synthesizes typed valueSamples for named opaque schemas'
   assert.ok(seenUrls.every((u) => u === 'http://127.0.0.1:7777' || u === 'http://localhost:8888'));
 });
 
+test('concurrency: queue_by preserves strict FIFO and mutual exclusion when ok synchronously re-triggers', async () => {
+  const clock = createFakeClock();
+  const started: string[] = [];
+  const resolvers: Array<() => void> = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+
+  const rt = createContextRuntime(
+    {
+      name: 'queueByFifo',
+      inFacts: ['req'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'm',
+          eachKey: null,
+          initialState: 'ready',
+          dataDefaults: () => ({ retriggered: false }),
+          states: {
+            ready: {
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                { events: ['req'], targets: [], emitPubs: [] },
+                { events: ['work.ok'], targets: [], emitPubs: [] },
+                { events: ['work.fail'], targets: [], emitPubs: [] },
+              ],
+            },
+          },
+          rootTransitions: [],
+          properties: [],
+        },
+      ],
+      effects: [
+        {
+          name: 'work',
+          inMachine: null,
+          inState: null,
+          concurrency: { kind: 'queue_by', field: 'k' },
+          uses: [],
+          triggers: ['req'],
+          okFields: ['label'],
+          failFields: ['msg'],
+          emits: [],
+        },
+      ],
+      resources: [],
+      views: [{ name: 'v', reads: [{ kind: 'local', machine: 'm' }] }],
+    },
+    {
+      pure: {
+        m: {
+          ready: {
+            req: () => {},
+            'work.ok': (_s, ev, data) => {
+              if (ev.label === 'A' && !data.retriggered) {
+                data.retriggered = true;
+                rt.dispatch('req', { k: 'same', label: 'C' });
+              }
+            },
+            'work.fail': () => {},
+          },
+        },
+        views: { v: () => 1 },
+      },
+      io: {
+        effects: {
+          work: (ev: { k: string; label: string }) =>
+            new Promise((resolve) => {
+              started.push(ev.label);
+              inFlight += 1;
+              if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+              resolvers.push(() => {
+                inFlight -= 1;
+                resolve({ __effect: 'work', __kind: 'ok', args: [ev.label] });
+              });
+            }),
+        },
+        resources: {},
+      },
+      clock,
+    },
+  );
+
+  // Also ensure subscribeView eager map clears cleanly on dispose
+  let eagerCalls = 0;
+  rt.subscribeView('v', () => {
+    eagerCalls += 1;
+  });
+
+  rt.dispatch('req', { k: 'same', label: 'A' });
+  rt.dispatch('req', { k: 'same', label: 'B' });
+  assert.deepEqual(started, ['A']);
+
+  // Finish A -> synchronously enqueues C while B is already queued!
+  resolvers.shift()!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(started, ['A', 'B'], 'C must wait behind B (strict FIFO)');
+  assert.equal(maxConcurrent, 1, 'queue_by must never run B and C concurrently');
+
+  resolvers.shift()!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(started, ['A', 'B', 'C']);
+  assert.equal(maxConcurrent, 1);
+
+  resolvers.shift()!();
+  await new Promise((r) => setTimeout(r, 0));
+  const callsBeforeDispose = eagerCalls;
+  rt.dispose();
+  rt.dispatch('req', { k: 'same', label: 'D' });
+  assert.equal(eagerCalls, callsBeforeDispose);
+});
+
 test('pilot/gen/*.gen.ts matches current release machine compiler output byte-for-byte', async () => {
   const { execFileSync } = await import('node:child_process');
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');

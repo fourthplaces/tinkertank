@@ -186,7 +186,7 @@ fn compute_auto_bind(
             let all_events_resolved = !events.is_empty() && ev_field_sets.len() == events.len();
 
             let mut bound_args = args.clone();
-            for f in entered.iter().filter(|f| f.default.is_none()) {
+            for f in &entered {
                 if bound_args.iter().any(|a| a == &f.name) || set.iter().any(|sa| sa.field == f.name) {
                     continue;
                 }
@@ -197,9 +197,16 @@ fn compute_auto_bind(
                     && ev_field_sets
                         .iter()
                         .all(|fs| fs.iter().any(|ef| ef.name == f.name && ef.ty == f.ty));
-                if in_all_events || in_cur_state {
-                    bound_args.push(f.name.clone());
-                } else {
+                if f.default.is_none() {
+                    if in_all_events || in_cur_state {
+                        bound_args.push(f.name.clone());
+                    } else {
+                        return None;
+                    }
+                } else if in_all_events || in_cur_state {
+                    // Decline implicit auto-bind when a defaulted target field collides
+                    // with a same-named/same-typed event or source-state field so we never
+                    // silently reset it to its default.
                     return None;
                 }
             }

@@ -1481,4 +1481,39 @@ mod tests {
         let dup_diags = checker::check_all(None, &[], &[dup_ctx]);
         assert!(dup_diags.iter().any(|d| d.message.contains("duplicate kernel 'math'")), "got: {dup_diags:?}");
     }
+
+    #[test]
+    fn auto_bind_declines_when_defaulted_target_field_collides_with_source_or_event() {
+        let src = r#"
+            context collide (layer: core) {
+              in go(callId: string)
+              in advance
+              machine m {
+                states initial idle {
+                  idle {
+                    on go -> running
+                  }
+                  running(callId: string = "") {
+                    on advance -> done
+                  }
+                  done(callId: string = "") {}
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(ctx) = parser::parse_file(src).unwrap() else { panic!() };
+        let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "../runtime");
+        // Neither `on go -> running` nor `on advance -> done` may silently auto-bind and reset `callId` to "".
+        assert!(!ts.contains("autoBind: { target: 'running'"), "must not auto-bind colliding defaulted event field:\n{ts}");
+        assert!(!ts.contains("autoBind: { target: 'done'"), "must not auto-bind colliding defaulted source field:\n{ts}");
+
+        // Explicit binding (`running(callId)` / `done(callId)`) DOES auto-bind cleanly.
+        let explicit = src
+            .replace("on go -> running", "on go -> running(callId)")
+            .replace("on advance -> done", "on advance -> done(callId)");
+        let FileAst::Context(ectx) = parser::parse_file(&explicit).unwrap() else { panic!() };
+        let ets = emit_ts::emit_ts_context(&ectx, &[ectx.clone()], &[], "../runtime");
+        assert!(ets.contains("autoBind: { target: 'running', args: [\"callId\"] }"), "explicit arg must auto-bind:\n{ets}");
+        assert!(ets.contains("autoBind: { target: 'done', args: [\"callId\"] }"), "explicit state arg must auto-bind:\n{ets}");
+    }
 }

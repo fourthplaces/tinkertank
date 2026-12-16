@@ -221,7 +221,7 @@ export const HubClientSpec: RuntimeSpec = {
           onEnterHooks: [],
           onEnterPub: [],
           onExitPub: [],
-          timers: [{ key: 'after:2s', delay: { kind: 'fixed', ms: 2000 }, targets: ['connecting'], autoBind: { target: 'connecting', args: ["url", "token"] } }],
+          timers: [{ key: 'after:2s', delay: { kind: 'fixed', ms: 2000 }, targets: ['connecting'] }],
           transitions: [
           ],
         },
@@ -242,7 +242,7 @@ export const HubClientSpec: RuntimeSpec = {
           onExitPub: [{ fact: 'hubClient/left', args: [] }],
           timers: [],
           transitions: [
-            { events: ['transcriptStream.authRevoked'], targets: ['disconnected'], emitPubs: [], autoBind: { target: 'disconnected', args: [] } },
+            { events: ['transcriptStream.authRevoked'], targets: ['disconnected'], emitPubs: [] },
             { events: ['threadSelected'], targets: [], emitPubs: [] },
             { events: ['messageSubmitted', 'sendMessage.ok', 'sendMessage.fail'], targets: [], emitPubs: [] },
             { events: ['transcriptStream.snapshot', 'transcriptStream.patch', 'transcriptStream.transport'], targets: [], emitPubs: [] },
@@ -295,11 +295,11 @@ export interface HubClientPureContract {
       readonly 'connect.ok'?: (state: HubClientSessionConnectingState, ev: { readonly type: 'connect.ok'; readonly $id: string; readonly $at: number; readonly graph: GraphSnapshot }, next: { readonly active: (fields: { readonly url: string; readonly token: string; readonly graph: GraphSnapshot; readonly transport?: 'live' | 'reconnecting'; readonly activeThreadId?: (string | null); readonly transcripts?: Readonly<Record<string, ReadonlyArray<ChatMessage>>>; readonly pending?: Readonly<Record<string, ReadonlyArray<ChatMessage>>>; readonly relayUrls?: Readonly<Record<string, string>> }) => HubClientSessionGoActive }, data: HubClientSessionData) => HubClientSessionGoActive;
       readonly 'connect.fail': (state: HubClientSessionConnectingState, ev: { readonly type: 'connect.fail'; readonly $id: string; readonly $at: number; readonly reason: string }, next: { readonly retrying: (fields: { readonly url: string; readonly token: string; readonly attempt: number }) => HubClientSessionGoRetrying; readonly disconnected: (fields?: { readonly url?: string; readonly reason?: (string | null) }) => HubClientSessionGoDisconnected }, data: HubClientSessionData) => HubClientSessionGoRetrying | HubClientSessionGoDisconnected;
     };
-    readonly 'retrying'?: {
-      readonly 'after:2s'?: (state: HubClientSessionRetryingState, ev: { readonly type: 'after:2s'; readonly $id: string; readonly $at: number }, next: { readonly connecting: (fields: { readonly url: string; readonly token: string; readonly attempt?: number }) => HubClientSessionGoConnecting }, data: HubClientSessionData) => HubClientSessionGoConnecting;
+    readonly 'retrying': {
+      readonly 'after:2s': (state: HubClientSessionRetryingState, ev: { readonly type: 'after:2s'; readonly $id: string; readonly $at: number }, next: { readonly connecting: (fields: { readonly url: string; readonly token: string; readonly attempt?: number }) => HubClientSessionGoConnecting }, data: HubClientSessionData) => HubClientSessionGoConnecting;
     };
     readonly 'active': {
-      readonly 'transcriptStream.authRevoked'?: (state: HubClientSessionActiveState, ev: { readonly type: 'transcriptStream.authRevoked'; readonly $id: string; readonly $at: number; readonly key: string; readonly reason: string }, next: { readonly disconnected: (fields?: { readonly url?: string; readonly reason?: (string | null) }) => HubClientSessionGoDisconnected }, data: HubClientSessionData) => HubClientSessionGoDisconnected;
+      readonly 'transcriptStream.authRevoked': (state: HubClientSessionActiveState, ev: { readonly type: 'transcriptStream.authRevoked'; readonly $id: string; readonly $at: number; readonly key: string; readonly reason: string }, next: { readonly disconnected: (fields?: { readonly url?: string; readonly reason?: (string | null) }) => HubClientSessionGoDisconnected }, data: HubClientSessionData) => HubClientSessionGoDisconnected;
       readonly 'threadSelected': (state: HubClientSessionActiveState, ev: { readonly type: 'threadSelected'; readonly $id: string; readonly $at: number; readonly threadId: (string | null) }, data: HubClientSessionData) => void;
       readonly 'messageSubmitted': (state: HubClientSessionActiveState, ev: { readonly type: 'messageSubmitted'; readonly $id: string; readonly $at: number; readonly nodeId: string; readonly threadId: string; readonly clientMsgId: string; readonly text: string }, data: HubClientSessionData) => void;
       readonly 'sendMessage.ok': (state: HubClientSessionActiveState, ev: { readonly type: 'sendMessage.ok'; readonly $id: string; readonly $at: number; readonly clientMsgId: string; readonly runId: string; readonly rev: number }, data: HubClientSessionData) => void;

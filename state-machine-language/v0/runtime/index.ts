@@ -1264,15 +1264,17 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
     } else if (conc.kind === 'queue_by') {
       const qKey = JSON.stringify([machineName, instKey, scopeState ?? '', actId, emeta.name, concKey]);
-      const busy = Array.from(activeEffects.values()).some(
-        (fx) =>
-          !fx.settled &&
-          fx.effectName === emeta.name &&
-          fx.machineName === machineName &&
-          fx.instanceKey === instKey &&
-          fx.activationId === actId &&
-          fx.concKey === concKey,
-      );
+      const busy =
+        (effectQueues.get(qKey)?.length ?? 0) > 0 ||
+        Array.from(activeEffects.values()).some(
+          (fx) =>
+            !fx.settled &&
+            fx.effectName === emeta.name &&
+            fx.machineName === machineName &&
+            fx.instanceKey === instKey &&
+            fx.activationId === actId &&
+            fx.concKey === concKey,
+        );
       if (busy) {
         const q = effectQueues.get(qKey) ?? [];
         q.push(() => {
@@ -1392,11 +1394,22 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       .finally(() => {
         activeEffects.delete(launchId);
         if (qKey) {
-          const q = effectQueues.get(qKey);
-          if (q && q.length > 0) {
-            const nextRun = q.shift()!;
-            if (q.length === 0) effectQueues.delete(qKey);
-            nextRun();
+          const stillBusy = Array.from(activeEffects.values()).some(
+            (fx) =>
+              !fx.settled &&
+              fx.effectName === emeta.name &&
+              fx.machineName === machineName &&
+              fx.instanceKey === instKey &&
+              fx.activationId === actId &&
+              fx.concKey === concKey,
+          );
+          if (!stillBusy) {
+            const q = effectQueues.get(qKey);
+            if (q && q.length > 0) {
+              const nextRun = q.shift()!;
+              if (q.length === 0) effectQueues.delete(qKey);
+              nextRun();
+            }
           }
         }
       });
@@ -2131,6 +2144,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       attachedCrossContexts.clear();
       subscribers.clear();
       viewSubscribers.clear();
+      eagerViewSubscribers.clear();
       viewCache.clear();
       effectQueues.clear();
       queue.length = 0;
