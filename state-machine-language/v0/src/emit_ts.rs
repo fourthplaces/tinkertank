@@ -172,7 +172,7 @@ fn compute_auto_bind(
     }
     match &targets[0] {
         TargetBranch::Stay { .. } => Some(("stay".into(), Vec::new())),
-        TargetBranch::State { path, args, .. } => {
+        TargetBranch::State { path, args, set, .. } => {
             let resolved = resolve_target_in_machine(current_state, path, decl_map)?;
             let entered = entered_fields_for(current_state, &resolved, flat, idx_map);
             let cur_fields: &[&Field] = current_state
@@ -187,7 +187,7 @@ fn compute_auto_bind(
 
             let mut bound_args = args.clone();
             for f in entered.iter().filter(|f| f.default.is_none()) {
-                if bound_args.iter().any(|a| a == &f.name) {
+                if bound_args.iter().any(|a| a == &f.name) || set.iter().any(|sa| sa.field == f.name) {
                     continue;
                 }
                 let in_cur_state = cur_fields
@@ -694,7 +694,7 @@ pub fn emit_ts_context(
         out.push_str("      }),\n");
         out.push_str("      rootTransitions: [\n");
         for t in &m.root_transitions {
-            emit_transition_meta(t, None, flat, idx_map, decl_map, ctx, &ctx_map, "        ", &mut out);
+            emit_transition_meta(t, m, None, flat, idx_map, decl_map, ctx, &ctx_map, "        ", &mut out);
         }
         out.push_str("      ],\n");
         out.push_str("      states: {\n");
@@ -762,8 +762,9 @@ pub fn emit_ts_context(
                         Some((tgt, args)) => format!(", autoBind: {{ target: '{tgt}', args: {args:?} }}"),
                         None => String::new(),
                     };
+                    let set_str = emit_ts_set_field_for_targets(&tm.targets, Some(&fs.full_path), m, flat, idx_map, decl_map);
                     format!(
-                        "{{ key: '{}', delay: {delay_obj}, targets: [{}]{auto_str} }}",
+                        "{{ key: '{}', delay: {delay_obj}, targets: [{}]{auto_str}{set_str} }}",
                         tm.delay.key(),
                         tgts.join(", ")
                     )
@@ -790,7 +791,7 @@ pub fn emit_ts_context(
             out.push_str(&format!("          timers: [{}],\n", timers.join(", ")));
             out.push_str("          transitions: [\n");
             for t in &st.transitions {
-                emit_transition_meta(t, Some(&fs.full_path), flat, idx_map, decl_map, ctx, &ctx_map, "            ", &mut out);
+                emit_transition_meta(t, m, Some(&fs.full_path), flat, idx_map, decl_map, ctx, &ctx_map, "            ", &mut out);
             }
             out.push_str("          ],\n");
             out.push_str("        },\n");
@@ -1269,20 +1270,27 @@ fn emit_machine_pure_fields(
     let m_extra: Vec<String> = m.each_key.iter().map(|(k, _)| k.clone()).collect();
 
     if !m.root_transitions.is_empty() {
-        let all_root_auto = m
-            .root_transitions
-            .iter()
-            .all(|t| compute_auto_bind(None, &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some());
+        let all_root_auto = m.root_transitions.iter().all(|t| {
+            if t.targets.is_empty() {
+                !t.set.is_empty()
+            } else {
+                compute_auto_bind(None, &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some()
+            }
+        });
         let root_opt = if all_root_auto { "?" } else { "" };
         out.push_str(&format!("{indent}readonly root{root_opt}: {{\n"));
         for t in &m.root_transitions {
-            let is_auto = compute_auto_bind(None, &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some();
+            let is_auto = if t.targets.is_empty() {
+                !t.set.is_empty()
+            } else {
+                compute_auto_bind(None, &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some()
+            };
             let opt = if is_auto { "?" } else { "" };
             for ev in &t.events {
                 let ev_ty = ts_event_type(ev, ctx, ctx_map, effect_scopes, resource_scopes, machine_by_name);
                 if t.targets.is_empty() {
                     out.push_str(&format!(
-                        "{indent}  readonly '{}': (state: {pascal}{mp}State, ev: {ev_ty}, data: {pascal}{mp}Data) => void;\n",
+                        "{indent}  readonly '{}'{opt}: (state: {pascal}{mp}State, ev: {ev_ty}, data: {pascal}{mp}Data) => void;\n",
                         ev.display()
                     ));
                 } else {
@@ -1330,10 +1338,13 @@ fn emit_machine_pure_fields(
             .timers
             .iter()
             .all(|tm| compute_auto_bind(Some(&fs.full_path), &[], &tm.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some())
-            && st
-                .transitions
-                .iter()
-                .all(|t| compute_auto_bind(Some(&fs.full_path), &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some());
+            && st.transitions.iter().all(|t| {
+                if t.targets.is_empty() {
+                    !t.set.is_empty()
+                } else {
+                    compute_auto_bind(Some(&fs.full_path), &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some()
+                }
+            });
         let st_opt = if all_st_auto { "?" } else { "" };
         out.push_str(&format!("{indent}readonly '{}'{st_opt}: {{\n", fs.full_path));
         for tm in &st.timers {
@@ -1348,13 +1359,17 @@ fn emit_machine_pure_fields(
             ));
         }
         for t in &st.transitions {
-            let is_auto = compute_auto_bind(Some(&fs.full_path), &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some();
+            let is_auto = if t.targets.is_empty() {
+                !t.set.is_empty()
+            } else {
+                compute_auto_bind(Some(&fs.full_path), &t.events, &t.targets, flat, idx_map, decl_map, ctx, ctx_map).is_some()
+            };
             let opt = if is_auto { "?" } else { "" };
             for ev in &t.events {
                 let ev_ty = ts_event_type(ev, ctx, ctx_map, effect_scopes, resource_scopes, machine_by_name);
                 if t.targets.is_empty() {
                     out.push_str(&format!(
-                        "{indent}  readonly '{}': (state: {st_ty}, ev: {ev_ty}, data: {pascal}{mp}Data) => void;\n",
+                        "{indent}  readonly '{}'{opt}: (state: {st_ty}, ev: {ev_ty}, data: {pascal}{mp}Data) => void;\n",
                         ev.display()
                     ));
                 } else {
@@ -1836,9 +1851,87 @@ fn ts_stamped_event(ev_type: &str, fields: &[Field], extra_string_keys: &[String
     format!("{{ {} }}", parts.join("; "))
 }
 
+fn emit_ts_set_assigns(
+    assigns: &[SetAssign],
+    target_state_path: Option<&str>,
+    m: &Machine,
+    flat: &[FlatState<'_>],
+    idx_map: &BTreeMap<String, usize>,
+) -> String {
+    if assigns.is_empty() {
+        return String::new();
+    }
+    let state_field_names: BTreeSet<&str> = target_state_path
+        .and_then(|tp| {
+            let mut full = tp.to_string();
+            while let Some(&i) = idx_map.get(&full) {
+                if let Some(ch) = &flat[i].decl.initial_child {
+                    full = format!("{full}.{ch}");
+                } else {
+                    break;
+                }
+            }
+            idx_map.get(&full).map(|&i| &flat[i])
+        })
+        .map(|fs| fs.all_fields.iter().map(|f| f.name.as_str()).collect())
+        .unwrap_or_default();
+    let _ = m;
+    let items: Vec<String> = assigns
+        .iter()
+        .map(|sa| {
+            let target_kind = if state_field_names.contains(sa.field.as_str()) {
+                "state"
+            } else {
+                "data"
+            };
+            match &sa.value {
+                SetValue::Literal(lit) => format!(
+                    "{{ field: '{}', target: '{target_kind}', kind: 'lit', value: () => {} }}",
+                    sa.field,
+                    ts_literal(lit)
+                ),
+                SetValue::EventField(ef) => format!(
+                    "{{ field: '{}', target: '{target_kind}', kind: 'ev', source: '{}' }}",
+                    sa.field, ef
+                ),
+                SetValue::StateField(sf) => format!(
+                    "{{ field: '{}', target: '{target_kind}', kind: 'state', source: '{}' }}",
+                    sa.field, sf
+                ),
+                SetValue::DataField(df) => format!(
+                    "{{ field: '{}', target: '{target_kind}', kind: 'data', source: '{}' }}",
+                    sa.field, df
+                ),
+            }
+        })
+        .collect();
+    format!(", set: [{}]", items.join(", "))
+}
+
+fn emit_ts_set_field_for_targets(
+    targets: &[TargetBranch],
+    current_state: Option<&str>,
+    m: &Machine,
+    flat: &[FlatState<'_>],
+    idx_map: &BTreeMap<String, usize>,
+    decl_map: &BTreeMap<String, &StateDecl>,
+) -> String {
+    if targets.len() == 1 {
+        if let TargetBranch::State { path, set, .. } = &targets[0] {
+            if !set.is_empty() {
+                let resolved = resolve_target_in_machine(current_state, path, decl_map)
+                    .unwrap_or_else(|| path.join("."));
+                return emit_ts_set_assigns(set, Some(&resolved), m, flat, idx_map);
+            }
+        }
+    }
+    String::new()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_transition_meta(
     t: &Transition,
+    m: &Machine,
     current_state: Option<&str>,
     flat: &[FlatState<'_>],
     idx_map: &BTreeMap<String, usize>,
@@ -1874,8 +1967,13 @@ fn emit_transition_meta(
         Some((tgt, args)) => format!(", autoBind: {{ target: '{tgt}', args: {args:?} }}"),
         None => String::new(),
     };
+    let set_str = if t.targets.is_empty() {
+        emit_ts_set_assigns(&t.set, current_state, m, flat, idx_map)
+    } else {
+        emit_ts_set_field_for_targets(&t.targets, current_state, m, flat, idx_map, decl_map)
+    };
     out.push_str(&format!(
-        "{indent}{{ events: [{}], targets: [{}], emitPubs: [{}]{auto_str} }},\n",
+        "{indent}{{ events: [{}], targets: [{}], emitPubs: [{}]{auto_str}{set_str} }},\n",
         evs.join(", "),
         tgts.join(", "),
         emit_pubs.join(", ")

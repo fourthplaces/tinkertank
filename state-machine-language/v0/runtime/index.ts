@@ -103,11 +103,16 @@ export interface SpecAutoBind {
   readonly args: readonly string[];
 }
 
+export type SpecSetAssign =
+  | { readonly field: string; readonly target: 'state' | 'data'; readonly kind: 'lit'; readonly value: () => unknown }
+  | { readonly field: string; readonly target: 'state' | 'data'; readonly kind: 'ev' | 'state' | 'data'; readonly source: string };
+
 export interface SpecTransition {
   readonly events: readonly string[];
   readonly targets: readonly string[];
   readonly emitPubs: readonly SpecTransitionEmitPub[];
   readonly autoBind?: SpecAutoBind;
+  readonly set?: readonly SpecSetAssign[];
 }
 
 export type SpecTimerDelay =
@@ -119,6 +124,7 @@ export interface SpecTimer {
   readonly delay: SpecTimerDelay;
   readonly targets: readonly string[];
   readonly autoBind?: SpecAutoBind;
+  readonly set?: readonly SpecSetAssign[];
 }
 
 export interface SpecState {
@@ -1595,6 +1601,42 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     return { __target: autoBind.target, fields };
   }
 
+  function evalSetAssignValue(
+    a: SpecSetAssign,
+    payload: Record<string, unknown>,
+    prevProjected: Record<string, unknown>,
+    data: Record<string, unknown>,
+  ): unknown {
+    if (a.kind === 'lit') return a.value();
+    if (a.kind === 'ev') return payload[a.source];
+    if (a.kind === 'state') return prevProjected[a.source];
+    return data[a.source];
+  }
+
+  function applySetToDecision(
+    dec: TransitionDecision,
+    assigns: readonly SpecSetAssign[] | undefined,
+    payload: Record<string, unknown>,
+    prevProjected: Record<string, unknown>,
+    data: Record<string, unknown>,
+  ): TransitionDecision {
+    if (!assigns || assigns.length === 0) return dec;
+    const fields: Record<string, unknown> = { ...(dec.fields ?? {}) };
+    const dataUpdates: Array<[string, unknown]> = [];
+    for (const a of assigns) {
+      const val = evalSetAssignValue(a, payload, prevProjected, data);
+      if (a.target === 'state') {
+        fields[a.field] = val;
+      } else {
+        dataUpdates.push([a.field, val]);
+      }
+    }
+    for (const [k, v] of dataUpdates) {
+      data[k] = v;
+    }
+    return { __target: dec.__target, fields };
+  }
+
   function stepMachineInstance(
     mspec: SpecMachine,
     inst: MachineInstance,
@@ -1618,7 +1660,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const projected = projectState(inst);
         const raw = handler
           ? callFn(handler, projected, stamped, next, data)
-          : resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected);
+          : applySetToDecision(
+              resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected),
+              timer.set,
+              payload,
+              prevProjected,
+              data,
+            );
         const res = parseDecision(raw, timer.targets);
         if (res && res.__target !== 'stay') {
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
@@ -1657,6 +1705,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         if (handler) {
           callFn(handler, projected, stamped, data);
           writeBackState(mspec, inst, projected);
+        } else if (matched.set && matched.set.length > 0) {
+          const dataUpdates: Array<[string, unknown]> = [];
+          for (const a of matched.set) {
+            const val = evalSetAssignValue(a, payload, prevProjected, data);
+            if (a.target === 'state') {
+              projected[a.field] = val;
+            } else {
+              dataUpdates.push([a.field, val]);
+            }
+          }
+          for (const [k, v] of dataUpdates) {
+            data[k] = v;
+          }
+          writeBackState(mspec, inst, projected);
         }
         invalidateMachineViews(mspec.name);
         reconcileResources();
@@ -1665,7 +1727,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const projected = projectState(inst);
         const raw = handler
           ? callFn(handler, projected, stamped, next, data)
-          : resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected);
+          : applySetToDecision(
+              resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected),
+              matched.set,
+              payload,
+              prevProjected,
+              data,
+            );
         const res = parseDecision(raw, matched.targets);
         if (res && res.__target !== 'stay') {
           const ep = matched.emitPubs.find((x) => x.target === res.__target);

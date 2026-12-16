@@ -542,4 +542,95 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
   ephRt.dispatch('finish', { id: 'j1' });
   assert.deepEqual(Object.keys((ephRt.getState().task as Record<string, unknown>) ?? {}), []);
   ephRt.dispose();
+
+  // 7. Expression-free `set` bindings execute passive & active state+data updates with ZERO pure handlers!
+  const setRt = createContextRuntime(
+    {
+      name: 'setDemo',
+      inFacts: ['got', 'fail', 'clear'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'm',
+          eachKey: null,
+          initialState: 'attached',
+          dataDefaults: () => ({ lastError: null as string | null }),
+          states: {
+            attached: {
+              parent: null,
+              initialChild: null,
+              ownFields: ['holds', 'error'],
+              defaults: () => ({ holds: [] as string[], error: null as string | null }),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                {
+                  events: ['got'],
+                  targets: [],
+                  emitPubs: [],
+                  set: [
+                    { field: 'holds', target: 'state', kind: 'ev', source: 'holds' },
+                    { field: 'error', target: 'state', kind: 'lit', value: () => null },
+                  ],
+                },
+                {
+                  events: ['fail'],
+                  targets: [],
+                  emitPubs: [],
+                  set: [
+                    { field: 'error', target: 'state', kind: 'ev', source: 'message' },
+                    { field: 'lastError', target: 'data', kind: 'ev', source: 'message' },
+                  ],
+                },
+                {
+                  events: ['clear'],
+                  targets: ['cleared'],
+                  emitPubs: [],
+                  autoBind: { target: 'cleared', args: [] },
+                  set: [
+                    { field: 'lastError', target: 'data', kind: 'lit', value: () => null },
+                    { field: 'note', target: 'state', kind: 'lit', value: () => 'wiped' },
+                  ],
+                },
+              ],
+            },
+            cleared: {
+              parent: null,
+              initialChild: null,
+              ownFields: ['note'],
+              defaults: () => ({ note: '' }),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [],
+            },
+          },
+          rootTransitions: [],
+          properties: [],
+        },
+      ],
+      effects: [],
+      resources: [],
+      views: [],
+    },
+    { pure: {} },
+  );
+  setRt.dispatch('fail', { message: 'boom' });
+  assert.equal((setRt.getState().m as { error: string | null }).error, 'boom');
+  assert.equal((setRt.getState().data as { lastError: string | null }).lastError, 'boom');
+  setRt.dispatch('got', { holds: ['h1', 'h2'] });
+  assert.deepEqual((setRt.getState().m as { holds: string[]; error: string | null }), {
+    state: 'attached',
+    holds: ['h1', 'h2'],
+    error: null,
+  });
+  setRt.dispatch('clear');
+  assert.deepEqual(setRt.getState().m, { state: 'cleared', note: 'wiped' });
+  assert.equal((setRt.getState().data as { lastError: string | null }).lastError, null);
+  setRt.dispose();
 });

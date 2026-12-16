@@ -493,6 +493,7 @@ pub fn emit_rust_context(
         method_name: String,
         targets: Vec<String>, // resolved leaf paths (empty => in-place)
         allows_stay: bool,
+        set: Vec<SetAssign>,
         _marker: std::marker::PhantomData<&'a ()>,
     }
 
@@ -504,7 +505,7 @@ pub fn emit_rust_context(
     let mut edges: Vec<RustEdge<'_>> = Vec::new();
     let mut seen_edges: BTreeSet<(String, String)> = BTreeSet::new();
 
-    let mut add_edge = |scope: &str, ev_key: &str, raw_targets: &[TargetBranch]| {
+    let mut add_edge = |scope: &str, ev_key: &str, raw_targets: &[TargetBranch], passive_set: &[SetAssign]| {
         if !seen_edges.insert((scope.to_string(), ev_key.to_string())) {
             return;
         }
@@ -538,6 +539,17 @@ pub fn emit_rust_context(
                 }
             }
         }
+        let edge_set: Vec<SetAssign> = if raw_targets.is_empty() {
+            passive_set.to_vec()
+        } else if raw_targets.len() == 1 {
+            if let TargetBranch::State { set, .. } = &raw_targets[0] {
+                set.clone()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         edges.push(RustEdge {
             scope: scope.to_string(),
             ev_key: ev_key.to_string(),
@@ -546,23 +558,24 @@ pub fn emit_rust_context(
             method_name,
             targets: resolved,
             allows_stay,
+            set: edge_set,
             _marker: std::marker::PhantomData,
         });
     };
 
     for t in &m.root_transitions {
         for ev in &t.events {
-            add_edge("", &ev.display(), &t.targets);
+            add_edge("", &ev.display(), &t.targets, &t.set);
         }
     }
     for fs in &flat {
         for t in &fs.decl.transitions {
             for ev in &t.events {
-                add_edge(&fs.full_path, &ev.display(), &t.targets);
+                add_edge(&fs.full_path, &ev.display(), &t.targets, &t.set);
             }
         }
         for tm in &fs.decl.timers {
-            add_edge(&fs.full_path, &tm.delay.key(), &tm.targets);
+            add_edge(&fs.full_path, &tm.delay.key(), &tm.targets, &[]);
         }
     }
 
@@ -596,10 +609,88 @@ pub fn emit_rust_context(
         }
     };
 
+    let eval_rust_set_rhs = |sa: &SetAssign, dst_ty: &TypeRef, ev_fields: &[Field]| -> Option<String> {
+        let wrap_opt = |expr: String, src_ty: &TypeRef| -> String {
+            if matches!(dst_ty, TypeRef::Optional(_)) && !matches!(src_ty, TypeRef::Optional(_)) {
+                format!("Some({expr})")
+            } else {
+                expr
+            }
+        };
+        match &sa.value {
+            SetValue::Literal(lit) => Some(rust_default(dst_ty, &Some(lit.clone()))),
+            SetValue::EventField(ef) => {
+                let ef_decl = ev_fields.iter().find(|f| &f.name == ef)?;
+                let p = safe_param_name(&ef_decl.name);
+                let expr = rust_auto_bind_expr(&ef_decl.ty, &p, &unit_enums);
+                Some(wrap_opt(expr, &ef_decl.ty))
+            }
+            SetValue::DataField(df) => {
+                let df_decl = m.data.iter().find(|f| &f.name == df)?;
+                let sn = to_snake(&df_decl.name);
+                let expr = format!("_data.{sn}.clone()");
+                Some(wrap_opt(expr, &df_decl.ty))
+            }
+            SetValue::StateField(sf) => {
+                let sn = to_snake(sf);
+                let mut src_ty: Option<&TypeRef> = None;
+                let mut arms: Vec<String> = Vec::new();
+                for lf in &leaves {
+                    if let Some(f) = lf.all_fields.iter().find(|f| &f.name == sf) {
+                        src_ty = Some(&f.ty);
+                        arms.push(format!(
+                            "{pascal}State::{} {{ {sn}, .. }} => {sn}.clone()",
+                            path_to_pascal(&lf.full_path)
+                        ));
+                    }
+                }
+                let src_ty = src_ty?;
+                arms.push("_ => Default::default()".to_string());
+                let expr = format!("match _state {{ {} }}", arms.join(", "));
+                Some(wrap_opt(expr, src_ty))
+            }
+        }
+    };
+
     for edge in &edges {
         if edge.targets.is_empty() {
             edge_ret_types.push(None);
-            edge_auto_bind_bodies.push(Some(String::new()));
+            if edge.set.is_empty() {
+                edge_auto_bind_bodies.push(Some(String::new()));
+            } else {
+                let mut stmts: Vec<String> = Vec::new();
+                let scope_fields: Vec<&Field> = if edge.scope.is_empty() {
+                    Vec::new()
+                } else {
+                    idx_map.get(&edge.scope).map(|&i| flat[i].all_fields.clone()).unwrap_or_default()
+                };
+                for sa in &edge.set {
+                    if let Some(sf) = scope_fields.iter().find(|f| f.name == sa.field) {
+                        if let Some(rhs) = eval_rust_set_rhs(sa, &sf.ty, &edge.ev_fields) {
+                            let sn = to_snake(&sf.name);
+                            if let Some(&si) = idx_map.get(&edge.scope) {
+                                if flat[si].decl.children.is_empty() {
+                                    let vp = path_to_pascal(&edge.scope);
+                                    stmts.push(format!(
+                                        "let __v = {rhs}; if let {pascal}State::{vp} {{ {sn}, .. }} = _state {{ *{sn} = __v; }}"
+                                    ));
+                                } else {
+                                    let scope_sn = to_snake(&edge.scope.replace('.', "_"));
+                                    stmts.push(format!(
+                                        "let __v = {rhs}; if let Some(mut __f) = _state.{scope_sn}_fields_mut() {{ *__f.{sn} = __v; }}"
+                                    ));
+                                }
+                            }
+                        }
+                    } else if let Some(df) = m.data.iter().find(|f| f.name == sa.field) {
+                        if let Some(rhs) = eval_rust_set_rhs(sa, &df.ty, &edge.ev_fields) {
+                            let sn = to_snake(&df.name);
+                            stmts.push(format!("_data.{sn} = {rhs};"));
+                        }
+                    }
+                }
+                edge_auto_bind_bodies.push(Some(stmts.join("\n        ")));
+            }
             continue;
         }
         if edge.targets.len() == 1 && !edge.allows_stay {
@@ -607,9 +698,19 @@ pub fn emit_rust_context(
             let tfs = &flat[idx_map[tleaf]];
             let anc_n = shared_anc_count(&edge.scope, tleaf);
             let new_fields = &tfs.all_fields[anc_n..];
+            let mut data_stmts: Vec<String> = Vec::new();
+            for sa in &edge.set {
+                if !tfs.all_fields.iter().any(|f| f.name == sa.field) {
+                    if let Some(df) = m.data.iter().find(|f| f.name == sa.field) {
+                        if let Some(rhs) = eval_rust_set_rhs(sa, &df.ty, &edge.ev_fields) {
+                            data_stmts.push(format!("_data.{} = {rhs};", to_snake(&df.name)));
+                        }
+                    }
+                }
+            }
             if new_fields.is_empty() {
                 edge_ret_types.push(None);
-                edge_auto_bind_bodies.push(Some(String::new()));
+                edge_auto_bind_bodies.push(Some(data_stmts.join("\n        ")));
             } else {
                 let struct_name = if anc_n == 0 {
                     let sname = format!("{pascal}{}Fields", path_to_pascal(tleaf));
@@ -640,12 +741,19 @@ pub fn emit_rust_context(
                     out.push_str("}\n\n");
                     sname
                 };
-                // Check if EVERY field in `new_fields` can be auto-bound from event fields or defaults
+                // Check if EVERY field in `new_fields` can be bound from `set`, event fields, or defaults
                 let mut auto_inits = Vec::new();
                 let mut all_auto = true;
                 for f in new_fields {
                     let fname = to_snake(&f.name);
-                    if let Some(ef) = edge
+                    if let Some(sa) = edge.set.iter().find(|s| s.field == f.name) {
+                        if let Some(rhs) = eval_rust_set_rhs(sa, &f.ty, &edge.ev_fields) {
+                            auto_inits.push(format!("{fname}: {rhs}"));
+                        } else {
+                            all_auto = false;
+                            break;
+                        }
+                    } else if let Some(ef) = edge
                         .ev_fields
                         .iter()
                         .find(|ef| ef.name == f.name && rust_type(&ef.ty) == rust_type(&f.ty))
@@ -661,10 +769,13 @@ pub fn emit_rust_context(
                 }
                 edge_ret_types.push(Some(struct_name.clone()));
                 if all_auto {
-                    edge_auto_bind_bodies.push(Some(format!(
-                        "{struct_name} {{ {} }}",
-                        auto_inits.join(", ")
-                    )));
+                    let ctor = format!("{struct_name} {{ {} }}", auto_inits.join(", "));
+                    let body = if data_stmts.is_empty() {
+                        ctor
+                    } else {
+                        format!("{}\n        {ctor}", data_stmts.join("\n        "))
+                    };
+                    edge_auto_bind_bodies.push(Some(body));
                 } else {
                     edge_auto_bind_bodies.push(None);
                 }

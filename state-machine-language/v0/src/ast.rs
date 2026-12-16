@@ -189,9 +189,25 @@ pub struct TimerDecl {
 }
 
 #[derive(Debug, Clone)]
+pub enum SetValue {
+    Literal(Literal),
+    EventField(String),
+    StateField(String),
+    DataField(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SetAssign {
+    pub field: String,
+    pub value: SetValue,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Transition {
     pub events: Vec<EventRef>,
     pub targets: Vec<TargetBranch>, // empty = passive in-state listener
+    pub set: Vec<SetAssign>,        // passive `on ev set { ... }`
     pub span: Span,
 }
 
@@ -201,6 +217,7 @@ pub enum TargetBranch {
     State {
         path: Vec<String>,
         args: Vec<String>,
+        set: Vec<SetAssign>,
         emit_pub: Option<(String, Vec<String>)>,
         span: Span,
     },

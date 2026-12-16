@@ -438,12 +438,52 @@ impl Parser {
         while self.eat_kind(TokenKind::Pipe) {
             events.push(self.parse_event_ref()?);
         }
-        let targets = if self.eat_kind(TokenKind::Arrow) {
-            self.parse_target_union()?
+        let (targets, set) = if self.eat_kind(TokenKind::Arrow) {
+            (self.parse_target_union()?, Vec::new())
         } else {
-            Vec::new()
+            (Vec::new(), self.parse_set_clause()?)
         };
-        Ok(Transition { events, targets, span })
+        Ok(Transition { events, targets, set, span })
+    }
+
+    fn parse_set_clause(&mut self) -> Result<Vec<SetAssign>, String> {
+        if !self.eat_kw("set") {
+            return Ok(Vec::new());
+        }
+        self.expect_kind(TokenKind::LBrace)?;
+        let mut assigns = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let (field, fspan) = self.expect_ident()?;
+            self.expect_kind(TokenKind::Colon)?;
+            let value = self.parse_set_value()?;
+            assigns.push(SetAssign {
+                field,
+                value,
+                span: fspan,
+            });
+            self.eat_kind(TokenKind::Comma);
+        }
+        self.expect_kind(TokenKind::RBrace)?;
+        Ok(assigns)
+    }
+
+    fn parse_set_value(&mut self) -> Result<SetValue, String> {
+        if let TokenKind::Ident(ref root) = self.peek().kind {
+            if matches!(root.as_str(), "ev" | "state" | "data")
+                && self.peek_at(1).kind == TokenKind::Dot
+            {
+                let root_owned = root.clone();
+                self.next();
+                self.next(); // '.'
+                let (member, _) = self.expect_ident()?;
+                return Ok(match root_owned.as_str() {
+                    "ev" => SetValue::EventField(member),
+                    "state" => SetValue::StateField(member),
+                    _ => SetValue::DataField(member),
+                });
+            }
+        }
+        Ok(SetValue::Literal(self.parse_literal()?))
     }
 
     fn parse_target_union(&mut self) -> Result<Vec<TargetBranch>, String> {
@@ -466,6 +506,7 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let mut set = self.parse_set_clause()?;
         let emit_pub = if self.eat_kw("emit") {
             self.expect_kw("pub")?;
             let (fact, _) = self.expect_ident()?;
@@ -478,7 +519,10 @@ impl Parser {
         } else {
             None
         };
-        Ok(TargetBranch::State { path, args, emit_pub, span })
+        if set.is_empty() && self.is_kw("set") {
+            set = self.parse_set_clause()?;
+        }
+        Ok(TargetBranch::State { path, args, set, emit_pub, span })
     }
 
     fn parse_view(&mut self, is_pub: bool, span: Span) -> Result<ViewDecl, String> {

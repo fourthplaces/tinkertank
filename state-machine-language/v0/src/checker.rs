@@ -679,6 +679,9 @@ fn check_context(
             );
         }
 
+        // Validate declarative `set { ... }` bindings across transitions & timers
+        check_machine_sets(c, m, state_paths, &structs, &enums, ctx_map, diags);
+
         // Reachability BFS from initial state
         if let Some(init) = &m.initial_state {
             let reachable = compute_reachable(m, init, state_paths);
@@ -1218,6 +1221,239 @@ fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, 
         }
     }
     visited
+}
+
+fn collect_state_chain_fields<'a>(
+    state_path: &str,
+    state_paths: &BTreeMap<String, &'a StateDecl>,
+    descend_initial: bool,
+) -> Vec<&'a Field> {
+    let mut full = state_path.to_string();
+    if descend_initial {
+        while let Some(st) = state_paths.get(&full) {
+            if let Some(ch) = &st.initial_child {
+                full = format!("{full}.{ch}");
+            } else {
+                break;
+            }
+        }
+    }
+    let parts: Vec<&str> = full.split('.').collect();
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    for p in parts {
+        if !cur.is_empty() {
+            cur.push('.');
+        }
+        cur.push_str(p);
+        if let Some(st) = state_paths.get(&cur) {
+            for f in &st.fields {
+                fields.push(f);
+            }
+        }
+    }
+    fields
+}
+
+fn lookup_event_fields_for_check<'a>(
+    c: &'a Context,
+    ctx_map: &'a BTreeMap<&str, &'a Context>,
+    ev: &EventRef,
+) -> Option<&'a [Field]> {
+    match ev {
+        EventRef::Local(name) => c.in_facts.iter().find(|f| &f.name == name).map(|f| f.fields.as_slice()),
+        EventRef::CrossContext { context, fact } => ctx_map
+            .get(context.as_str())
+            .and_then(|tc| tc.pub_facts.iter().find(|f| &f.name == fact))
+            .map(|f| f.fields.as_slice()),
+        EventRef::Member { owner, variant } => {
+            if let Some(eff) = c.effects.iter().find(|e| &e.name == owner) {
+                if variant == "ok" {
+                    return Some(&eff.ok_fields);
+                }
+                if variant == "fail" {
+                    return Some(&eff.fail_fields);
+                }
+                return eff.emits.iter().find(|em| &em.name == variant).map(|em| em.fields.as_slice());
+            }
+            if let Some(res) = c.resources.iter().find(|r| &r.name == owner) {
+                return res.emits.iter().find(|em| &em.name == variant).map(|em| em.fields.as_slice());
+            }
+            None
+        }
+    }
+}
+
+fn set_types_compatible(src: &TypeRef, dst: &TypeRef) -> bool {
+    if src == dst {
+        return true;
+    }
+    if let TypeRef::Optional(inner) = dst {
+        if src == inner.as_ref() {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_set_assigns(
+    c: &Context,
+    m: &Machine,
+    current_state: Option<&str>,
+    target_state: Option<&str>,
+    events: &[EventRef],
+    assigns: &[SetAssign],
+    state_paths: &BTreeMap<String, &StateDecl>,
+    structs: &BTreeMap<&str, &Vec<Field>>,
+    enums: &BTreeMap<&str, &Vec<EnumVariant>>,
+    ctx_map: &BTreeMap<&str, &Context>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if assigns.is_empty() {
+        return;
+    }
+    let cur_fields: Vec<&Field> = current_state
+        .map(|cs| collect_state_chain_fields(cs, state_paths, false))
+        .unwrap_or_default();
+    let tgt_fields: Vec<&Field> = target_state
+        .map(|ts| collect_state_chain_fields(ts, state_paths, true))
+        .unwrap_or_default();
+
+    let mut seen_targets: BTreeSet<&str> = BTreeSet::new();
+    for sa in assigns {
+        if !seen_targets.insert(sa.field.as_str()) {
+            diags.push(err(
+                c,
+                sa.span,
+                format!("duplicate field '{}' in `set {{ ... }}` clause", sa.field),
+            ));
+        }
+        let target_field = tgt_fields
+            .iter()
+            .copied()
+            .find(|f| f.name == sa.field)
+            .or_else(|| m.data.iter().find(|f| f.name == sa.field));
+        let Some(tf) = target_field else {
+            diags.push(err(
+                c,
+                sa.span,
+                format!(
+                    "`set` target field '{}' does not exist on target state '{}' or machine '{}' data",
+                    sa.field,
+                    target_state.unwrap_or("root"),
+                    m.name
+                ),
+            ));
+            continue;
+        };
+        match &sa.value {
+            SetValue::Literal(lit) => {
+                check_field_default(c, &sa.field, &tf.ty, lit, sa.span, structs, enums, diags);
+            }
+            SetValue::EventField(ef) => {
+                if events.is_empty() {
+                    diags.push(err(
+                        c,
+                        sa.span,
+                        format!("`set` cannot read `ev.{ef}` on a timer transition (timers carry no event payload)"),
+                    ));
+                    continue;
+                }
+                for ev in events {
+                    if let Some(ev_fields) = lookup_event_fields_for_check(c, ctx_map, ev) {
+                        match ev_fields.iter().find(|f| &f.name == ef) {
+                            None => diags.push(err(
+                                c,
+                                sa.span,
+                                format!("`set` references unknown event field `ev.{ef}` on '{}'", ev.display()),
+                            )),
+                            Some(src_f) if !set_types_compatible(&src_f.ty, &tf.ty) => diags.push(err(
+                                c,
+                                sa.span,
+                                format!(
+                                    "`set` type mismatch: `ev.{ef}` is not assignable to '{}' on '{}'",
+                                    sa.field,
+                                    ev.display()
+                                ),
+                            )),
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            SetValue::StateField(sf) => match cur_fields.iter().find(|f| &f.name == sf) {
+                None => diags.push(err(
+                    c,
+                    sa.span,
+                    format!(
+                        "`set` references unknown state field `state.{sf}` in '{}'",
+                        current_state.unwrap_or("root")
+                    ),
+                )),
+                Some(src_f) if !set_types_compatible(&src_f.ty, &tf.ty) => diags.push(err(
+                    c,
+                    sa.span,
+                    format!("`set` type mismatch: `state.{sf}` is not assignable to '{}'", sa.field),
+                )),
+                Some(_) => {}
+            },
+            SetValue::DataField(df) => match m.data.iter().find(|f| &f.name == df) {
+                None => diags.push(err(
+                    c,
+                    sa.span,
+                    format!("`set` references unknown data field `data.{df}` on machine '{}'", m.name),
+                )),
+                Some(src_f) if !set_types_compatible(&src_f.ty, &tf.ty) => diags.push(err(
+                    c,
+                    sa.span,
+                    format!("`set` type mismatch: `data.{df}` is not assignable to '{}'", sa.field),
+                )),
+                Some(_) => {}
+            },
+        }
+    }
+}
+
+fn check_machine_sets(
+    c: &Context,
+    m: &Machine,
+    state_paths: &BTreeMap<String, &StateDecl>,
+    structs: &BTreeMap<&str, &Vec<Field>>,
+    enums: &BTreeMap<&str, &Vec<EnumVariant>>,
+    ctx_map: &BTreeMap<&str, &Context>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let check_trans = |cur: Option<&str>, t: &Transition, diags: &mut Vec<Diagnostic>| {
+        if t.targets.is_empty() {
+            check_set_assigns(c, m, cur, cur, &t.events, &t.set, state_paths, structs, enums, ctx_map, diags);
+        } else {
+            for br in &t.targets {
+                if let TargetBranch::State { path, set, .. } = br {
+                    if let Some(resolved) = resolve_target_in_machine(cur, path, state_paths) {
+                        check_set_assigns(c, m, cur, Some(&resolved), &t.events, set, state_paths, structs, enums, ctx_map, diags);
+                    }
+                }
+            }
+        }
+    };
+    for t in &m.root_transitions {
+        check_trans(None, t, diags);
+    }
+    for (sp, st) in state_paths {
+        for t in &st.transitions {
+            check_trans(Some(sp.as_str()), t, diags);
+        }
+        for tm in &st.timers {
+            for br in &tm.targets {
+                if let TargetBranch::State { path, set, .. } = br {
+                    if let Some(resolved) = resolve_target_in_machine(Some(sp.as_str()), path, state_paths) {
+                        check_set_assigns(c, m, Some(sp.as_str()), Some(&resolved), &[], set, state_paths, structs, enums, ctx_map, diags);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn check_reserved_event_field(c: &Context, owner: &str, fld: &Field, diags: &mut Vec<Diagnostic>) {

@@ -11,10 +11,21 @@ AI coding agents are great at writing small, local functions and I/O calls, and 
 - Silent `as any`, `catch {}`, or ambient `fetch`/`setTimeout` leaks that bypass architectural boundaries.
 - Weak or tautological tests (`() => true`, or timeout/retry paths never actually exercised).
 
-`.machine` turns that connective tissue into a small (~30–80 line), compiled, launch-fenced contract: open one `.machine` file and **know** — enforced by compiler, runtime fencing, and anti-vacuity chaos fuzzing — every legal state, timer, concurrency rule, cancellation scope, and cross-domain wire.
+`.machine` turns that connective tissue into a small (~30–80 line), compiled, launch-fenced contract: open one `.machine` file and **know** — enforced by compiler, runtime fencing, exhaustive Rust BFS model checking, and anti-vacuity chaos fuzzing — every legal state, timer, concurrency rule, cancellation scope, and cross-domain wire.
 
-> **Status:** Working v0.2 compiler & runtime in [`./v0`](./v0) — TypeScript + Rust emitters (keyed ABA-proof `&str` `KeyedMachine` + `prune_idle()`, orthogonal regions, direct substate reachability, parent-carrying sibling builders, typed `pub view` projections in both TS & Rust, and zero-dependency TS + Rust `auto_verify` chaos fuzzers), closed-world static guard (`machine check --dir` + top-level mutable-state ban), `machine dev` file watcher, React 19 `useSyncExternalStore`-safe memoized `MachineGroup` + `inspect()`, and 1-line React hooks (`createMachineReactHooks`, `useOptionalMachineView`, `bindContextHooks`). Battle-tested end-to-end across **26 live contexts in Mothership** (16 FE + 10 zero-I/O Rust BE spanning `mothership-core`, `mothership-server`, and `mothership-host`).  
+> **Status:** Working v0.2 compiler & runtime in [`./v0`](./v0) — TypeScript + `#![forbid(unsafe_code)]` Rust emitters (compile-time graph-enforced Rust traits, `Copy` enums, dynamic timers, keyed ABA-proof `&str` `KeyedMachine` + `ephemeral` auto-pruning, orthogonal regions, `value type` organ payloads, acyclic cross-context `reads`, shallow COW zero-clone snapshots + selective `subscribeView`, compile-time `readonly` TS collections/structs, **exhaustive Rust `bfs_verify` model checker**, **200-event deterministic flight recorder**, and zero-dependency TS + Rust `auto_verify` chaos fuzzers), red-team hardened closed-world static guard (`machine check --dir`), `machine dev` file watcher, React 19 `useSyncExternalStore`-safe memoized `MachineGroup` + `inspect()`, and 1-line React hooks. Battle-tested end-to-end across **26 live contexts in Mothership** (16 FE + 10 zero-I/O Rust BE, 47/47 Rust leaf states BFS-proven in 40ms).  
 > **Companion to:** Paperclip (`.pc`) — `.pc` is the compiled visual blueprint; `.machine` is the compiled state, timing, and async-wiring blueprint.
+
+---
+
+## What `.machine` Is — And What It Is Not
+
+| `.machine` **IS** | `.machine` **IS NOT** |
+| --- | --- |
+| **Connective tissue** for discrete state, timers, debouncers, pollers, streams, concurrency (`latest`/`leading`/`queue_by`), cancellation, and launch-fencing. | **A general-purpose programming language.** Zero loops, zero arbitrary expressions, zero Turing-complete logic inside `.machine`. |
+| **A mechanically verified contract** across TS & Rust (closed-world purity guard, compile-time graph-enforced transitions, exhaustive BFS proofs, deterministic flight recorder). | **A replacement for native organs or libraries.** Algorithms (`hitTest`, markdown, diffing, layout), databases (SQLite/git), and encapsulated agents (`scout`, `airail`) stay in plain Rust / TS / Swift. |
+| **A single source of truth** for UI & backend lifecycles (from 15-minute backend turns down to 500ms dropdown typeahead timers) with zero hidden state. | **An ORM, Protobuf replacement, or UI template language.** Rendering belongs to `.pc`/React/SwiftUI; durable storage belongs to the trusted host; `.machine` only owns stateful behavior and seams. |
+| **Tiny, zero-dependency infrastructure you own** (~4k LOC Rust compiler, zero crate deps). | **A magic black-box framework** with runtime reflection, escape hatches, or unpredictable type-inference cliffs. |
 
 ---
 

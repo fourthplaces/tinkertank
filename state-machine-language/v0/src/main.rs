@@ -1243,4 +1243,64 @@ mod tests {
         let ro_rs = emit_rust::emit_rust_context(&ro_ctx, &[ro_ctx.clone()], &[]);
         assert!(ro_rs.contains("let _ = self.prune_idle();"), "missing auto prune_idle in Rust ephemeral KeyedMachine:\n{ro_rs}");
     }
+
+    #[test]
+    fn expression_free_set_bindings_check_and_emit_ts_and_rust() {
+        let src = r#"
+            context guard (layer: domain) {
+              in gotHolds(holds: string[])
+              in failed(message: string)
+              in reset
+              machine m {
+                data {
+                  lastError: string? = null
+                }
+                states initial attached {
+                  attached(holds: string[] = [], error: string? = null) {
+                    on gotHolds set { holds: ev.holds, error: null }
+                    on failed   set { error: ev.message, lastError: ev.message }
+                    on reset -> cleared set { lastError: null, note: "wiped" }
+                  }
+                  cleared(note: string) {
+                    on reset -> attached set { holds: [], error: null }
+                  }
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(ctx) = parser::parse_file(src).expect("parse set") else { panic!() };
+        let diags = checker::check_all(None, &[], &[ctx.clone()]);
+        assert!(diags.is_empty(), "valid set bindings must check cleanly: {diags:?}");
+
+        let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "../runtime");
+        // All handlers in `attached` & `cleared` are auto-compiled via `set`, so BOTH states are optional in PureContract!
+        assert!(ts.contains("readonly 'attached'?: {"), "attached should be optional:\n{ts}");
+        assert!(ts.contains("readonly 'gotHolds'?:"), "gotHolds should be optional:\n{ts}");
+        assert!(ts.contains("readonly 'cleared'?: {"), "cleared should be optional:\n{ts}");
+        assert!(ts.contains("set: [{ field: 'holds', target: 'state', kind: 'ev', source: 'holds' }"), "{ts}");
+        assert!(ts_guard::check_ts_source("guard.gen.ts", "guard", ts_guard::FileRole::Gen, &ts).is_empty());
+
+        let rs = emit_rust::emit_rust_context(&ctx, &[ctx.clone()], &[]);
+        assert!(rs.contains("fn on_attached_got_holds("), "{rs}");
+        assert!(rs.contains("_data.last_error = Some(message.to_string());"), "missing data set in Rust:\n{rs}");
+        assert!(rs.contains("GuardClearedFields { note: String::from(\"wiped\") }"), "missing target field set in Rust:\n{rs}");
+
+        // Reject unknown target field & type mismatch in `set`
+        let bad_src = r#"
+            context bad (layer: domain) {
+              in ping(count: u64)
+              machine m {
+                states initial idle {
+                  idle(label: string = "") {
+                    on ping set { label: ev.count, ghost: 1 }
+                  }
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(bad) = parser::parse_file(bad_src).unwrap() else { panic!() };
+        let bad_diags = checker::check_all(None, &[], &[bad]);
+        assert!(bad_diags.iter().any(|d| d.message.contains("type mismatch")), "got: {bad_diags:?}");
+        assert!(bad_diags.iter().any(|d| d.message.contains("does not exist")), "got: {bad_diags:?}");
+    }
 }

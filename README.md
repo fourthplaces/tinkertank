@@ -10,6 +10,20 @@ Tinker Tank is where we prototype minimal, compiled abstractions that make the r
 
 ---
 
+## What Tinker Tank Is — And What It Is Not
+
+**What Tinker Tank IS:**
+- A workshop for **small, zero-dependency, compiled blueprints** that structurally eliminate whole classes of AI-authored bugs (stale callbacks, leaked timers, hidden state, drift across TS/Rust/Swift).
+- Battle-tested against real production apps (**Mothership**, **Dotwork**, **Omono**, **RootSignal**) before anything graduates into shared packages.
+- Ruthlessly focused on **connective tissue**: topology, concurrency, timing, resources, invariants, and typed seams.
+
+**What Tinker Tank IS NOT:**
+- **Not a general-purpose programming language.** No Turing-complete expressions, loops, or app business logic in DSLs — leaf algorithms and native organs stay in plain Rust / TypeScript / Swift.
+- **Not an all-in-one framework, ORM, or UI renderer.** Storage (SQLite/git), rendering (React / Paperclip `.pc` / SwiftUI), and network transports stay clean, replaceable native layers underneath.
+- **Not a toy demo repo.** Every prototype here is held to production walls: closed-world static guards, `#![forbid(unsafe_code)]`, zero-`any` output, exhaustive model checking, and adversarial red-team tests.
+
+---
+
 ## Experiments
 
-- **[State Machine Language (`.machine`)](./state-machine-language/README.md)** — A compiled, headless state-machine & async-wiring DSL (TypeScript + Rust emitters, closed-world purity guard, and anti-vacuity chaos fuzzer) that makes *all* discrete state — from backend turn lifecycles down to UI dropdowns — explicit, launch-fenced, and mechanically verifiable.
+- **[State Machine Language (`.machine`)](./state-machine-language/README.md)** — A compiled, headless state-machine & async-wiring DSL (TypeScript + Rust emitters, closed-world purity guard, exhaustive Rust BFS model checker, 200-event deterministic flight recorder, and anti-vacuity chaos fuzzer) that makes *all* discrete state — from backend turn lifecycles down to UI dropdowns — explicit, launch-fenced, and mechanically verifiable.
