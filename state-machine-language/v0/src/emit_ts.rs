@@ -2106,7 +2106,7 @@ fn emit_ts_set_assigns(
             };
             match &sa.value {
                 SetValue::Literal(lit) => format!(
-                    "{{ field: '{}', target: '{target_kind}', kind: 'lit', value: () => {} }}",
+                    "{{ field: '{}', target: '{target_kind}', kind: 'lit', value: () => ({}) }}",
                     sa.field,
                     ts_literal(lit)
                 ),
