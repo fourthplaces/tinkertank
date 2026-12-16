@@ -366,6 +366,14 @@ pub fn emit_rust_context(
             "    fn property_{idx}(&self, _before: &{pascal}State, _after: &{pascal}State, _event: &{pascal}Event) -> bool {{ true }}\n"
         ));
     }
+    for v in &ctx.views {
+        let vfn = format!("view_{}", to_snake(&v.name));
+        let vty = rust_type(&v.ret_ty);
+        out.push_str(&format!(
+            "    /// View `{}`\n    fn {vfn}(&self, state: &{pascal}State, data: &{pascal}Data) -> {vty};\n",
+            v.name
+        ));
+    }
     out.push_str("}\n\n");
 
     // 7. Launch-fenced Machine struct
@@ -694,6 +702,13 @@ pub fn emit_rust_context(
     out.push_str("    pub fn active_activation_ids(&self) -> Vec<u64> {\n");
     out.push_str("        self.active_stack.iter().map(|(_, aid)| *aid).collect()\n");
     out.push_str("    }\n");
+    for v in &ctx.views {
+        let vfn = format!("view_{}", to_snake(&v.name));
+        let vty = rust_type(&v.ret_ty);
+        out.push_str(&format!(
+            "\n    pub fn {vfn}(&self, pure: &impl {pascal}Pure) -> {vty} {{\n        pure.{vfn}(&self.state, &self.data)\n    }}\n"
+        ));
+    }
     out.push_str("}\n\n");
 
     // 8. Keyed multi-instance wrapper when `machine foo (each key: string | u64)`

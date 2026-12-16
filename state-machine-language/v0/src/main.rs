@@ -731,12 +731,15 @@ mod tests {
                 }
                 property "cancelled always returns to idle"
               }
+              pub view isRunning: bool reads run
             }
         "#;
         let FileAst::Context(c) = parser::parse_file(keyed_src).unwrap() else { panic!() };
         let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[]);
         assert!(rs.contains("pub fn to_active_waiting(&self, reason: String) -> Option<Self>"), "missing sibling builder:\n{rs}");
         assert!(rs.contains("pub fn to_active_streaming(&self) -> Option<Self>"), "missing sibling builder:\n{rs}");
+        assert!(rs.contains("fn view_is_running(&self, state: &RunsState, data: &RunsData) -> bool;"), "missing Rust pure view method:\n{rs}");
+        assert!(rs.contains("pub fn view_is_running(&self, pure: &impl RunsPure) -> bool"), "missing Rust machine view method:\n{rs}");
         assert!(rs.contains("pub struct RunsKeyedMachine"), "missing KeyedMachine:\n{rs}");
         assert!(rs.contains("pub fn get(&self, key: &str)"), "missing &str get():\n{rs}");
         assert!(rs.contains("pub fn remove(&mut self, key: &str)"), "missing &str remove():\n{rs}");
