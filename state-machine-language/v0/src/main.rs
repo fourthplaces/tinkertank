@@ -915,7 +915,7 @@ mod tests {
         let ctx_ts = emit_ts::emit_ts_context(&c, &[c.clone()], &[tf.clone()], "../runtime");
         assert!(ctx_ts.contains("camera: { x: 0, y: 0, zoom: 1 }"), "{ctx_ts}");
         assert!(ctx_ts.contains("tool: { kind: 'select' }"), "{ctx_ts}");
-        assert!(ctx_ts.contains("{ kind: 'opaque' }"), "{ctx_ts}");
+        assert!(ctx_ts.contains("{ kind: 'opaque', name: \"BookDocument\" }"), "{ctx_ts}");
         let viols = ts_guard::check_ts_source("canvas.gen.ts", "canvas", ts_guard::FileRole::Gen, &ctx_ts);
         assert!(viols.is_empty(), "ts_guard failed on emitted canvas.gen.ts: {viols:?}");
 

@@ -209,8 +209,6 @@ test('v0.2 MachineGroup + Live Inspector + createMachineReactHooks', () => {
   const hooks = createMachineReactHooks((_sub, getSnap) => getSnap());
   const ui = hooks.useMachineView(menu, 'ui');
   assert.deepEqual(ui, { open: true, highlighted: 0, query: 'a' });
-  const fallback = { open: false, highlighted: -1, query: '' };
-  assert.strictEqual(hooks.useOptionalMachineView(null, 'ui', fallback), fallback);
   assert.strictEqual(hooks.useMachineInspector(group), inspected);
   assert.deepEqual(hooks.useMachineInspector(null), {});
 
@@ -633,4 +631,84 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
   assert.deepEqual(setRt.getState().m, { state: 'cleared', note: 'wiped' });
   assert.equal((setRt.getState().data as { lastError: string | null }).lastError, null);
   setRt.dispose();
+});
+
+test('autoVerifyContext synthesizes typed valueSamples for named opaque schemas', async () => {
+  const seenUrls: string[] = [];
+  const report = await autoVerifyContext(
+    {
+      name: 'opaqueSampleTest',
+      layer: 'domain',
+      inFacts: ['loaded'],
+      pubFacts: [],
+      schemas: {
+        inFacts: {
+          loaded: {
+            report: { kind: 'opaque', name: 'StatusReport' },
+            tag: { kind: 'opaque', name: 'TagValue' },
+          },
+        },
+        crossFacts: {},
+        effects: {},
+        resources: {},
+      },
+      machines: [
+        {
+          name: 'm',
+          ephemeral: false,
+          eachKey: null,
+          initialState: 'ready',
+          dataDefaults: () => ({ lastUrl: '' }),
+          states: {
+            ready: {
+              name: 'ready',
+              path: 'ready',
+              parent: null,
+              terminal: false,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [{ events: ['loaded'], targets: [], passive: true }],
+            },
+          },
+          rootTransitions: [],
+          properties: [],
+        },
+      ],
+      effects: [],
+      resources: [],
+      views: [],
+    },
+    {
+      ready: {
+        loaded: (
+          _state: unknown,
+          ev: { report: { daemonUrl: string }; tag: { label: string } },
+          data: { lastUrl: string },
+        ) => {
+          // Would throw TypeError if opaque synthesized `{}` instead of valueSamples!
+          const url = ev.report.daemonUrl.replace(/\/+$/, '');
+          assert.equal(typeof ev.tag.label, 'string');
+          seenUrls.push(url);
+          data.lastUrl = url;
+        },
+      },
+    },
+    {
+      steps: 40,
+      seed: 42,
+      valueSamples: {
+        StatusReport: (rng) => ({ daemonUrl: rng() < 0.5 ? 'http://127.0.0.1:7777/' : 'http://localhost:8888/' }),
+        TagValue: [{ label: 'alpha' }, { label: 'beta' }],
+      },
+    },
+  );
+  assert.equal(report.context, 'opaqueSampleTest');
+  assert.ok(seenUrls.length > 0);
+  assert.ok(seenUrls.every((u) => u === 'http://127.0.0.1:7777' || u === 'http://localhost:8888'));
 });

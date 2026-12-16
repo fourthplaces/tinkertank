@@ -25,9 +25,9 @@ const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_INSPECTION: Record<string, ContextInspection> = Object.freeze({});
 
 /**
- * Creates strongly-typed `useMachineView`, `useOptionalMachineView`, `useMachineSnapshot`,
- * `useMachineInspector`, and `bindContextHooks` bound to your app's `React.useSyncExternalStore`
- * (zero hard React import in the core runtime).
+ * Creates strongly-typed `useMachineView`, `useMachineSnapshot`, `useMachineInspector`,
+ * and `bindContextHooks` bound to your app's `React.useSyncExternalStore`
+ * (zero hard React import in the core runtime; no silent missing-context fallbacks).
  */
 export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalStoreFn) {
   const viewSubCache = new WeakMap<object, Map<string, (listener: () => void) => () => void>>();
@@ -60,21 +60,6 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
   ): ViewReturn<TViews, TKey> {
     const getView = ctx.views[viewName] as () => ViewReturn<TViews, TKey>;
     const subscribe = getStableViewSubscribe(ctx, viewName);
-    return useSyncExternalStore(subscribe, getView, getView);
-  }
-
-  function useOptionalMachineView<
-    TViews extends object,
-    TKey extends keyof TViews & string,
-  >(
-    ctx: SubscribableContext<unknown, TViews> | null | undefined,
-    viewName: TKey,
-    fallback: ViewReturn<TViews, TKey>,
-  ): ViewReturn<TViews, TKey> {
-    const getView = ctx
-      ? (ctx.views[viewName] as () => ViewReturn<TViews, TKey>)
-      : () => fallback;
-    const subscribe = ctx ? getStableViewSubscribe(ctx, viewName) : NOOP_SUBSCRIBE;
     return useSyncExternalStore(subscribe, getView, getView);
   }
 
@@ -113,7 +98,6 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
 
   return {
     useMachineView,
-    useOptionalMachineView,
     useMachineSnapshot,
     useMachineInspector,
     bindContextHooks,

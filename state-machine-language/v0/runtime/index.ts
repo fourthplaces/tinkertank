@@ -218,7 +218,7 @@ export type SpecTypeSchema =
   | { readonly kind: 'string' }
   | { readonly kind: 'bool' }
   | { readonly kind: 'number' }
-  | { readonly kind: 'opaque' }
+  | { readonly kind: 'opaque'; readonly name?: string }
   | { readonly kind: 'literal'; readonly value: string }
   | { readonly kind: 'optional'; readonly inner: SpecTypeSchema }
   | { readonly kind: 'list'; readonly inner: SpecTypeSchema }
@@ -2576,7 +2576,12 @@ export async function verifyContext(
 
 const STRING_POOL = ['id-1', 'id-2', 'hub-a', 'host-a.example', 'host-b.example'] as const;
 
-function synthValue(schema: SpecTypeSchema, rng: () => number, depth = 0): unknown {
+function synthValue(
+  schema: SpecTypeSchema,
+  rng: () => number,
+  valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
+  depth = 0,
+): unknown {
   if (depth > 3) return '';
   switch (schema.kind) {
     case 'string':
@@ -2585,48 +2590,66 @@ function synthValue(schema: SpecTypeSchema, rng: () => number, depth = 0): unkno
       return rng() < 0.55;
     case 'number':
       return Math.floor(rng() * 5);
-    case 'opaque':
+    case 'opaque': {
+      if (
+        schema.name &&
+        valueSamples &&
+        Object.prototype.hasOwnProperty.call(valueSamples, schema.name)
+      ) {
+        const entry = valueSamples[schema.name];
+        if (typeof entry === 'function') return entry(rng);
+        if (Array.isArray(entry) && entry.length > 0) {
+          return entry[Math.floor(rng() * entry.length)];
+        }
+      }
       return {};
+    }
     case 'literal':
       return schema.value;
     case 'optional':
-      return rng() < 0.3 ? null : synthValue(schema.inner, rng, depth + 1);
+      return rng() < 0.3 ? null : synthValue(schema.inner, rng, valueSamples, depth + 1);
     case 'list': {
       const len = Math.floor(rng() * 3);
       const arr: unknown[] = [];
-      for (let i = 0; i < len; i++) arr.push(synthValue(schema.inner, rng, depth + 1));
+      for (let i = 0; i < len; i++) arr.push(synthValue(schema.inner, rng, valueSamples, depth + 1));
       return arr;
     }
     case 'map': {
       const out: Record<string, unknown> = {};
       if (rng() < 0.6) {
         const k = STRING_POOL[Math.floor(rng() * STRING_POOL.length)];
-        out[k] = synthValue(schema.value, rng, depth + 1);
+        out[k] = synthValue(schema.value, rng, valueSamples, depth + 1);
       }
       return out;
     }
     case 'union':
       return schema.parts.length === 0
         ? null
-        : synthValue(schema.parts[Math.floor(rng() * schema.parts.length)], rng, depth + 1);
+        : synthValue(schema.parts[Math.floor(rng() * schema.parts.length)], rng, valueSamples, depth + 1);
     case 'struct': {
       const obj: Record<string, unknown> = {};
       for (const [k, s] of Object.entries(schema.fields)) {
-        obj[k] = synthValue(s, rng, depth + 1);
+        obj[k] = synthValue(s, rng, valueSamples, depth + 1);
       }
       return obj;
     }
   }
 }
 
-function synthFields(fields: SpecFieldSchemas | undefined, rng: () => number): Record<string, unknown> {
+function synthFields(
+  fields: SpecFieldSchemas | undefined,
+  rng: () => number,
+  valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!fields) return out;
   for (const [k, s] of Object.entries(fields)) {
-    out[k] = synthValue(s, rng, 0);
+    out[k] = synthValue(s, rng, valueSamples, 0);
   }
   return out;
 }
+
+export type ValueSampleGenerator = (rng: () => number) => unknown;
 
 export interface AutoVerifyOptions {
   readonly steps?: number;
@@ -2634,6 +2657,12 @@ export interface AutoVerifyOptions {
   readonly checkVacuity?: boolean;
   readonly requiredStates?: readonly string[];
   readonly kernels?: Readonly<Record<string, unknown>>;
+  /**
+   * Typed sample generators (or sample value arrays) keyed by `value type` name for
+   * `{ kind: 'opaque', name }` fields so `autoVerifyContext` fuzzes realistic organ payloads
+   * instead of empty `{}` objects.
+   */
+  readonly valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
 }
 
 /**
@@ -2650,6 +2679,7 @@ export async function autoVerifyContext(
   const steps = opts.steps ?? 1000;
   const ioRng = mulberry32(seed ^ 0x9e3779b9);
   const schemas = spec.schemas;
+  const valueSamples = opts.valueSamples;
 
   const autoEffects: Record<string, unknown> = {};
   for (const eff of spec.effects) {
@@ -2660,7 +2690,7 @@ export async function autoVerifyContext(
         if (ioRng() < 0.45) {
           const fn = getHandler(emitTable, em.name);
           if (fn) {
-            const p = synthFields(effSchema?.emits[em.name], ioRng);
+            const p = synthFields(effSchema?.emits[em.name], ioRng, valueSamples);
             callFn(fn, ...em.fields.map((f) => p[f]));
           }
         }
@@ -2672,7 +2702,7 @@ export async function autoVerifyContext(
       }
       if (r < 0.58) {
         const okFn = getHandler(ctx, 'ok');
-        const p = synthFields(effSchema?.ok, ioRng);
+        const p = synthFields(effSchema?.ok, ioRng, valueSamples);
         // Echo matching key fields (e.g. holdId / host / clientMsgId / dirPath) from input when present!
         for (const f of eff.okFields) {
           if (f in input && input[f] !== undefined) p[f] = input[f];
@@ -2680,7 +2710,7 @@ export async function autoVerifyContext(
         return okFn ? callFn(okFn, ...eff.okFields.map((f) => p[f])) : { __effect: eff.name, __kind: 'ok', args: [] };
       }
       const failFn = getHandler(ctx, 'fail');
-      const p = synthFields(effSchema?.fail, ioRng);
+      const p = synthFields(effSchema?.fail, ioRng, valueSamples);
       for (const f of eff.failFields) {
         if (f in input && input[f] !== undefined) p[f] = input[f];
       }
@@ -2697,7 +2727,7 @@ export async function autoVerifyContext(
         if (ioRng() < 0.5) {
           const fn = getHandler(emitTable, em.name);
           if (fn) {
-            const p = synthFields(resSchema?.emits[em.name], ioRng);
+            const p = synthFields(resSchema?.emits[em.name], ioRng, valueSamples);
             callFn(fn, ...em.fields.map((f) => p[f]));
           }
         }
@@ -2722,10 +2752,10 @@ export async function autoVerifyContext(
         clock.advance(rng() < 0.5 ? 200 : 10_000);
       } else if (crossNames.length > 0 && r < 0.28) {
         const cf = crossNames[Math.floor(rng() * crossNames.length)];
-        bus.publish(cf, synthFields(schemas?.crossFacts[cf], rng));
+        bus.publish(cf, synthFields(schemas?.crossFacts[cf], rng, valueSamples));
       } else if (inNames.length > 0) {
         const inf = inNames[Math.floor(rng() * inNames.length)];
-        rt.dispatch(inf, synthFields(schemas?.inFacts[inf], rng));
+        rt.dispatch(inf, synthFields(schemas?.inFacts[inf], rng, valueSamples));
       }
     },
   });

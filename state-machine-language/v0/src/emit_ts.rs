@@ -263,7 +263,9 @@ fn ts_schema_for_type(
                     .collect();
                 format!("{{ kind: 'union', parts: [{}] }}", vs.join(", "))
             }
-            Some(TypeDecl::ValueImport { .. }) => "{ kind: 'opaque' }".into(),
+            Some(TypeDecl::ValueImport { name, .. }) => {
+                format!("{{ kind: 'opaque', name: {:?} }}", name)
+            }
             None => "{ kind: 'string' }".into(),
         },
     }
