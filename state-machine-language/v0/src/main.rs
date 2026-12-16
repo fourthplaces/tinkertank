@@ -720,6 +720,7 @@ mod tests {
                   }
                   active(runId: string) {
                     initial streaming
+                    on_enter recordStart
                     on cancelled -> idle
                     streaming {
                       on paused -> waiting
@@ -742,6 +743,8 @@ mod tests {
         assert!(rs.contains("pub fn active_fields_mut(&mut self) -> Option<RunsActiveFieldsMut<'_>>"), "missing compound fields mut:\n{rs}");
         assert!(rs.contains("fn on_idle_started(&self, _state: &mut RunsState, _data: &mut RunsData, run_id: &str) -> RunsActiveStreamingFields {"), "missing auto-bound on_idle_started:\n{rs}");
         assert!(rs.contains("fn property_0(&self, before: &RunsState, after: &RunsState, event: &RunsEvent) -> bool;"), "property_0 must be compile-time required:\n{rs}");
+        assert_eq!(rs.matches("fn hook_record_start(").count(), 1, "on_enter hook must emit exactly once in Pure trait:\n{rs}");
+        assert!(rs.contains("pure.hook_record_start(&mut self.state, &mut self.data);"), "on_enter hook must be called on enter:\n{rs}");
         assert!(!rs.contains("fn transition("), "untyped catch-all transition() must be gone:\n{rs}");
         assert!(rs.contains("fn view_is_running(&self, state: &RunsState, data: &RunsData) -> bool;"), "missing Rust pure view method:\n{rs}");
         assert!(rs.contains("pub fn view_is_running(&self, pure: &impl RunsPure) -> bool"), "missing Rust machine view method:\n{rs}");

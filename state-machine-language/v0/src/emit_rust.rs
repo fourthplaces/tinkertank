@@ -994,25 +994,6 @@ pub fn emit_rust_context(
     }
 
     // Property assertions in debug/test builds
-    // Collect unique pure `on_enter` / `on_exit` hooks
-    let mut hook_names: Vec<String> = Vec::new();
-    let mut seen_hooks: BTreeSet<String> = BTreeSet::new();
-    for fs in &flat {
-        for h in fs.decl.on_enter.iter().chain(fs.decl.on_exit.iter()) {
-            if let HookOrEmit::Hook { name, .. } = h {
-                if seen_hooks.insert(name.clone()) {
-                    hook_names.push(name.clone());
-                }
-            }
-        }
-    }
-
-    for hname in &hook_names {
-        let hfn = format!("hook_{}", to_snake(hname));
-        out.push_str(&format!(
-            "    /// Hook `{hname}`\n    fn {hfn}(&self, state: &mut {pascal}State, data: &mut {pascal}Data);\n"
-        ));
-    }
     for (idx, (prop, _)) in m.properties.iter().enumerate() {
         out.push_str(&format!(
             "        assert!(pure.property_{idx}(&before, &self.state, &event), \"Property violated: {}\");\n",
@@ -1449,25 +1430,6 @@ pub fn emit_rust_context(
     }
     // Mutation-based anti-vacuity check on `after`
     out.push_str("        let mutated = mutate_state_variants(&machine.state);\n");
-    // Collect unique pure `on_enter` / `on_exit` hooks
-    let mut hook_names: Vec<String> = Vec::new();
-    let mut seen_hooks: BTreeSet<String> = BTreeSet::new();
-    for fs in &flat {
-        for h in fs.decl.on_enter.iter().chain(fs.decl.on_exit.iter()) {
-            if let HookOrEmit::Hook { name, .. } = h {
-                if seen_hooks.insert(name.clone()) {
-                    hook_names.push(name.clone());
-                }
-            }
-        }
-    }
-
-    for hname in &hook_names {
-        let hfn = format!("hook_{}", to_snake(hname));
-        out.push_str(&format!(
-            "    /// Hook `{hname}`\n    fn {hfn}(&self, state: &mut {pascal}State, data: &mut {pascal}Data);\n"
-        ));
-    }
     for (idx, (prop, _)) in m.properties.iter().enumerate() {
         out.push_str(&format!(
             "        for ms in &mutated {{\n            if !pure.property_{idx}(&before, ms, &ev) {{\n                *catches.entry({prop:?}).or_insert(0) += 1;\n                break;\n            }}\n        }}\n"
