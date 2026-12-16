@@ -1,6 +1,6 @@
 # `.machine` v0.2 Grammar & Static Rules
 
-> **Design rule:** Every construct below earns its place across 42+ live production contexts (Mothership + Dotwork). Zero expression language inside `.machine` — real domain logic lives in `*.pure.ts` / `*.pure.rs` or pure `kernels`. Zero `any`, zero `unsafe`, zero ambient I/O.
+> **Design rule:** Every construct below earns its place across 45+ live production contexts (Mothership + Dotwork). Zero expression language inside `.machine` — real domain logic lives in `*.pure.ts` / `*.pure.rs` or pure `kernels`. Zero `any`, zero `unsafe`, zero ambient I/O.
 
 ---
 

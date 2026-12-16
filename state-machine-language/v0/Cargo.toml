@@ -1,8 +1,8 @@
 [package]
 name = "machine-v0"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "v0 parser, static checker, Samek Linear Statechart viewer, and TS emitter for .machine"
+description = "Compiler, closed-world TS guard, Samek Linear Statechart viewer, and TypeScript/Rust emitters for .machine v0.2"
 
 [[bin]]
 name = "machine"

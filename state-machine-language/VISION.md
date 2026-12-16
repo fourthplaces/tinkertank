@@ -1,6 +1,6 @@
 # `.machine` v1+ Vision & Deferred Explorations
 
-> **Rule:** Nothing in this file ships in v0. Every item below stays cleanly parked until the v0 5-primitive TS FE kernel (`context`, `machine`, `view`, `effect`, `resource`) passes its Mothership kill criterion (`hubClient` + `airail` catching real past race bugs with less complexity than `engine.ts` + `check-walls.mjs`).
+> **Rule:** Everything in this file is intentionally parked for v1+ — none of it bloats v0.2's 5-primitive core (`context`, `machine`, `view`, `effect`, `resource`). v0.2 already ships `--emit ts` (with `@fourthplaces/machine-runtime`, `ts_guard`, 200-event flight recorder, and `autoVerifyContext`) and zero-I/O `--emit rust` (with `#![forbid(unsafe_code)]`, `auto_verify`, and exhaustive `bfs_verify`), proven across 45+ production contexts in Mothership and Dotwork.
 
 ---
 
@@ -27,7 +27,7 @@ Compiling 1-to-N crash-recoverable fan-out/fan-in pipelines (`discover → fetch
 ## 4. Advisory Topology & Cloud Scaling Hints (`topology.json`)
 Declaring logical `service`s (`stateless`, `sharded(key)`, `worker_pool`, `singleton`) and allowed `link`s in `workspace.machine` to export **advisory** `topology.json` manifests (consumed by CDK/Terraform/K8s alongside `infra/prod.toml`)—keeping physical VPCs, IAM, shard lease protocols, and autoscaling policies in audited operational specs rather than pretending labels alone guarantee distributed correctness.
 
-## 5. Multi-Target Emitters, Guided Decoding & Visual Map
-- **Rust & Swift emitters** (`--emit rust`, `--emit swift`) + `airlock-core::purity` integration.
+## 5. Additional Targets, Guided Decoding & Visual Map
+- **Swift emitter & expanded Rust target** (`--emit swift`, plus multi-machine/resource/cross-context lowering for `--emit rust`).
 - **FSM-Guided Decoding (XGrammar / Outlines):** Feeding `.machine`'s closed EBNF directly into LLM logit-masking so AI generates 100% syntactically valid `.machine` files on shot 1.
-- **3-Zoom Visual Map (Dotwork Studio / Mothership Surface):** Zoom 0 service/context topology, Zoom 1 Samek Linear Statechart (zero stored 2D coordinates), Zoom 2 live `.pc` artboard playback + chaos-fuzzer counterexample replay.
+- **3-Zoom Visual Map (Dotwork Studio / Mothership Surface):** Zoom 0 service/context topology, Zoom 1 Samek Linear Statechart (zero stored 2D coordinates), Zoom 2 live `.pc` artboard playback + counterexample replay.

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Rust compiler + TS runtime & pilot suite
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: state-machine-language/v0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: state-machine-language/v0 -> target
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Rust compiler, static-guard & emitter tests
+        run: cargo test
+
+      - name: Build release `machine` binary
+        run: cargo build --release
+
+      - name: Closed-world check on pilot contexts
+        run: |
+          ./target/release/machine check --dir pilot/gen \
+            pilot/workspace.machine \
+            pilot/hub.machine \
+            pilot/airail.machine \
+            pilot/agentRuns.machine \
+            pilot/canvasTool.machine \
+            pilot/dropdown.machine
+
+      - name: Run TypeScript runtime, flight-recorder & chaos-fuzzer tests
+        run: node --test pilot/replay.test.ts pilot/advanced.test.ts pilot/phase_a.test.ts
