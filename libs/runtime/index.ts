@@ -661,8 +661,10 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   const io = asRecord(opts.io);
   const enforceProperties = opts.enforceProperties ?? false;
   const hasProperties = enforceProperties && spec.machines.some((m) => m.properties.length > 0);
-  const recentEvents: InspectionEventEntry[] = [];
   const MAX_RECENT_EVENTS = 50;
+  const recentEventsRing: Array<InspectionEventEntry | undefined> = new Array(MAX_RECENT_EVENTS);
+  let recentEventsWrite = 0;
+  let recentEventsCount = 0;
 
   let disposed = false;
   let seq = 0;
@@ -672,6 +674,21 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   const machineMap = new Map<string, SpecMachine>();
   const machineHandledEvents = new Map<string, Set<string>>();
+  const eventToMachines = new Map<string, SpecMachine[]>();
+  const contextHandledFacts = new Set<string>();
+  const triggerToEffects = new Map<string, SpecEffect[]>();
+  for (const eff of spec.effects) {
+    for (const tr of eff.triggers) {
+      let list = triggerToEffects.get(tr);
+      if (!list) {
+        list = [];
+        triggerToEffects.set(tr, list);
+      }
+      list.push(eff);
+      if (!tr.startsWith('enter:')) contextHandledFacts.add(tr);
+    }
+  }
+  const autoPruneMachines: Array<{ readonly mspec: SpecMachine; readonly initLeaf: string }> = [];
   const machineData = new Map<string, Record<string, unknown>>();
   const instances = new Map<string, Map<string, MachineInstance>>(); // machineName -> instanceKey -> MachineInstance
   const machineStateSnaps = new Map<string, unknown>();
@@ -697,6 +714,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
     }
     machineHandledEvents.set(m.name, handled);
+    for (const ev of handled) {
+      contextHandledFacts.add(ev);
+      let list = eventToMachines.get(ev);
+      if (!list) {
+        list = [];
+        eventToMachines.set(ev, list);
+      }
+      list.push(m);
+    }
+    if (m.eachKey && m.autoPrune && m.initialState) {
+      const initChain = descendToLeaf(m, m.initialState);
+      const initLeaf = initChain[initChain.length - 1];
+      if (initLeaf) autoPruneMachines.push({ mspec: m, initLeaf });
+    }
     const defaults = m.dataDefaults();
     if (opts.initialData) {
       const initSrc = asRecord(opts.initialData[m.name]);
@@ -721,6 +752,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   let draining = false;
 
   const unsubBus = bus.subscribe((fact, payload) => {
+    if (!contextHandledFacts.has(fact)) return;
     enqueue(fact, payload);
   });
 
@@ -763,14 +795,28 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     return node ? node.activationId : null;
   }
 
-  function refreshMachineSnap(m: SpecMachine) {
+  function refreshMachineSnap(m: SpecMachine, changedKeys?: ReadonlySet<string>) {
     const mInsts = instances.get(m.name)!;
     if (m.eachKey) {
-      const rec: Record<string, unknown> = {};
-      for (const [k, inst] of mInsts.entries()) {
-        rec[k] = projectState(inst);
+      const prev = machineStateSnaps.get(m.name) as Record<string, unknown> | undefined;
+      if (changedKeys && prev) {
+        const rec: Record<string, unknown> = { ...prev };
+        for (const k of changedKeys) {
+          const inst = mInsts.get(k);
+          if (inst) {
+            rec[k] = projectState(inst);
+          } else {
+            delete rec[k];
+          }
+        }
+        machineStateSnaps.set(m.name, rec);
+      } else {
+        const rec: Record<string, unknown> = {};
+        for (const [k, inst] of mInsts.entries()) {
+          rec[k] = projectState(inst);
+        }
+        machineStateSnaps.set(m.name, rec);
       }
-      machineStateSnaps.set(m.name, rec);
     } else {
       const inst = mInsts.get('__singleton__');
       machineStateSnaps.set(m.name, inst ? projectState(inst) : {});
@@ -1199,8 +1245,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     evPayload: Record<string, unknown>,
     specificInst?: { machineName: string; inst: MachineInstance },
   ) {
-    for (const emeta of spec.effects) {
-      if (!emeta.triggers.includes(triggerKey)) continue;
+    const matchingEffects = triggerToEffects.get(triggerKey);
+    if (!matchingEffects) return;
+    for (const emeta of matchingEffects) {
       if (specificInst) {
         if (emeta.inMachine && emeta.inMachine !== specificInst.machineName) continue;
         const actId = isStateActive(specificInst.inst, emeta.inState);
@@ -1898,14 +1945,38 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
     const before = hasProperties ? propertySnapshot(type, fence) : null;
     const stamped: Record<string, unknown> = { ...payload, type, $id: `${spec.name}-${++seq}`, $at: clock.now() };
-    recentEvents.push({ at: stamped.$at as number, type });
-    if (recentEvents.length > MAX_RECENT_EVENTS) recentEvents.shift();
+    recentEventsRing[recentEventsWrite] = { at: stamped.$at as number, type };
+    recentEventsWrite = (recentEventsWrite + 1) % MAX_RECENT_EVENTS;
+    if (recentEventsCount < MAX_RECENT_EVENTS) recentEventsCount += 1;
     if (opts.group) {
       opts.group.recordEvent(spec.name, stamped.$at as number, type, payload);
     }
 
     const dirtyMachines = new Set<string>();
-    for (const mspec of spec.machines) {
+    let dirtyKeyedKeys: Map<string, Set<string>> | null = null;
+    const markKeyDirty = (mname: string, key: string) => {
+      dirtyMachines.add(mname);
+      if (!dirtyKeyedKeys) dirtyKeyedKeys = new Map();
+      let set = dirtyKeyedKeys.get(mname);
+      if (!set) {
+        set = new Set();
+        dirtyKeyedKeys.set(mname, set);
+      }
+      set.add(key);
+    };
+    const getDirtyKeys = (mname: string): ReadonlySet<string> | undefined => dirtyKeyedKeys?.get(mname);
+
+    const isTimer = type.startsWith('after:');
+    const candidateMachines: readonly SpecMachine[] = isTimer
+      ? fence?.machineName
+        ? (() => {
+            const m = machineMap.get(fence.machineName);
+            return m ? [m] : [];
+          })()
+        : spec.machines
+      : (eventToMachines.get(type) ?? []);
+
+    for (const mspec of candidateMachines) {
       if (fence?.machineName && fence.machineName !== mspec.name) continue;
       const mInsts = instances.get(mspec.name)!;
       if (mspec.eachKey) {
@@ -1917,15 +1988,15 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             continue;
           }
           const inst = existing ?? bootstrapInstance(mspec, k);
-          if (!existing) dirtyMachines.add(mspec.name);
+          if (!existing) markKeyDirty(mspec.name, k);
           if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
-            dirtyMachines.add(mspec.name);
+            markKeyDirty(mspec.name, k);
           }
         } else {
           // Unkeyed broadcast event (e.g. hubClient/left) routes to all active instances!
           for (const inst of Array.from(mInsts.values())) {
             if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
-              dirtyMachines.add(mspec.name);
+              markKeyDirty(mspec.name, inst.instanceKey);
             }
           }
         }
@@ -1937,36 +2008,44 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
     }
 
-    if (!type.startsWith('after:')) {
+    if (!isTimer) {
       triggerEffects(type, payload);
     }
 
     // Auto-prune ephemeral keyed machines once an instance rests in its initial leaf state
     // with zero active timers/effects/resources.
-    for (const mspec of spec.machines) {
-      if (!mspec.eachKey || !mspec.autoPrune || !mspec.initialState) continue;
-      const initChain = descendToLeaf(mspec, mspec.initialState);
-      const initLeaf = initChain[initChain.length - 1];
-      const mInsts = instances.get(mspec.name)!;
-      for (const [k, inst] of Array.from(mInsts.entries())) {
-        const curLeaf = inst.stack[inst.stack.length - 1]?.path;
-        if (curLeaf !== initLeaf || inst.timers.length > 0) continue;
-        const hasFx = Array.from(activeEffects.values()).some(
-          (fx) => fx.machineName === mspec.name && fx.instanceKey === k,
-        );
-        if (hasFx) continue;
-        const hasRes = Array.from(activeResources.values()).some(
-          (r) => r.machineName === mspec.name && r.instanceKey === k,
-        );
-        if (hasRes) continue;
-        mInsts.delete(k);
-        dirtyMachines.add(mspec.name);
+    if (autoPruneMachines.length > 0) {
+      for (const { mspec, initLeaf } of autoPruneMachines) {
+        const mInsts = instances.get(mspec.name)!;
+        if (mInsts.size === 0) continue;
+        for (const [k, inst] of mInsts) {
+          const curLeaf = inst.stack[inst.stack.length - 1]?.path;
+          if (curLeaf !== initLeaf || inst.timers.length > 0) continue;
+          let hasFx = false;
+          for (const fx of activeEffects.values()) {
+            if (fx.machineName === mspec.name && fx.instanceKey === k) {
+              hasFx = true;
+              break;
+            }
+          }
+          if (hasFx) continue;
+          let hasRes = false;
+          for (const r of activeResources.values()) {
+            if (r.machineName === mspec.name && r.instanceKey === k) {
+              hasRes = true;
+              break;
+            }
+          }
+          if (hasRes) continue;
+          mInsts.delete(k);
+          markKeyDirty(mspec.name, k);
+        }
       }
     }
 
     for (const mname of dirtyMachines) {
       const mspec = machineMap.get(mname);
-      if (mspec) refreshMachineSnap(mspec);
+      if (mspec) refreshMachineSnap(mspec, getDirtyKeys(mname));
     }
     const after = dirtyMachines.size > 0 ? assembleSnapshot() : cachedSnapshot;
     cachedSnapshot = after;
@@ -2165,6 +2244,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         key: r.key,
         scopeState: r.scopeState,
       }));
+      const recentOut: InspectionEventEntry[] = [];
+      const startIdx =
+        recentEventsCount < MAX_RECENT_EVENTS ? 0 : recentEventsWrite;
+      for (let i = 0; i < recentEventsCount; i++) {
+        const entry = recentEventsRing[(startIdx + i) % MAX_RECENT_EVENTS];
+        if (entry) recentOut.push(entry);
+      }
       cachedInspection = Object.freeze({
         context: spec.name,
         disposed,
@@ -2172,7 +2258,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         activeTimers: timers,
         activeEffects: effects,
         activeResources: resources,
-        recentEvents: recentEvents.slice(),
+        recentEvents: recentOut,
       });
       return cachedInspection;
     },
@@ -2242,7 +2328,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       viewCache.clear();
       effectQueues.clear();
       queue.length = 0;
-      recentEvents.length = 0;
+      recentEventsRing.fill(undefined);
+      recentEventsWrite = 0;
+      recentEventsCount = 0;
       unsubBus();
       for (const mInsts of instances.values()) {
         for (const inst of mInsts.values()) {

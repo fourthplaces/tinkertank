@@ -1058,3 +1058,183 @@ test('Safe production defaults: enforceProperties defaults false, maxTraceEvents
   assert.throws(() => checkedRt.dispatch('breakProp'), /Property violated: "never negative"/);
   checkedGroup.dispose();
 });
+
+test('Hot-path scaling: ContextBus O(1) filtering, ring buffer ordering, incremental keyed snaps, and cross-render useMachineView selector stability', () => {
+  const group = createMachineGroup();
+  let bystanderEvents = 0;
+
+  const emitterSpec: RuntimeSpec = {
+    name: 'emitter',
+    inFacts: ['ping'],
+    machines: [
+      {
+        name: 'm',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({ n: 0, unrelated: 0 }),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [
+              {
+                events: ['ping'],
+                targets: ['stay'],
+                emitPubs: [{ target: 'stay', fact: 'pinged', args: [] }],
+              },
+            ],
+          },
+        },
+        properties: [],
+      },
+    ],
+    effects: [],
+    resources: [],
+    views: [
+      {
+        name: 'ui',
+        isPub: false,
+        reads: [{ kind: 'local', machine: 'm', state: null }],
+      },
+    ],
+  };
+
+  const bystanderSpec: RuntimeSpec = {
+    name: 'bystander',
+    inFacts: ['noop'],
+    machines: [
+      {
+        name: 'k',
+        eachKey: 'id',
+        initialState: 'idle',
+        dataDefaults: () => ({}),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: ['count'],
+            defaults: () => ({ count: 0 }),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [{ events: ['noop'], targets: [], emitPubs: [] }],
+          },
+        },
+        properties: [],
+      },
+    ],
+    effects: [],
+    resources: [],
+    views: [],
+  };
+
+  const emitter = createContextRuntime(emitterSpec, {
+    group,
+    pure: {
+      m: {
+        idle: {
+          ping(_st: unknown, ev: { bumpUnrelated?: boolean }, next: { stay: () => unknown }, data: { n: number; unrelated: number }) {
+            if (ev.bumpUnrelated) data.unrelated += 1;
+            else data.n += 1;
+            return next.stay();
+          },
+        },
+      },
+      views: {
+        ui: (_st: unknown, data: { n: number; unrelated: number }) => ({
+          n: data.n,
+          unrelated: data.unrelated,
+        }),
+      },
+    },
+  });
+
+  const bystander = createContextRuntime(bystanderSpec, {
+    group,
+    onEvent() {
+      bystanderEvents += 1;
+    },
+    pure: {
+      k: {
+        idle: {
+          noop(st: { count: number }) {
+            st.count += 1;
+          },
+        },
+      },
+    },
+  });
+
+  // 1. 75 pub facts from emitter must NOT wake bystander at all, and emitter ring buffer keeps last 50 in order
+  for (let i = 0; i < 75; i++) emitter.dispatch('ping');
+  assert.equal(bystanderEvents, 0, 'bystander ignores unhandled bus facts in O(1)');
+  assert.equal(bystander.inspect().recentEvents.length, 0);
+  const recent = emitter.inspect().recentEvents;
+  assert.equal(recent.length, 50, 'recentEvents ring buffer caps cleanly at 50');
+  for (let i = 1; i < recent.length; i++) {
+    assert.ok(recent[i]!.at >= recent[i - 1]!.at, 'ring buffer preserves chronological order');
+  }
+
+  // 2. Keyed machine incremental snapshot preserves === identity for untouched instances
+  bystander.dispatch('noop', { id: 'a' });
+  bystander.dispatch('noop', { id: 'b' });
+  const snap1 = bystander.getSnapshot() as { k: Record<string, { count: number }> };
+  const refB = snap1.k.b;
+  bystander.dispatch('noop', { id: 'a' });
+  const snap2 = bystander.getSnapshot() as { k: Record<string, { count: number }> };
+  assert.equal(snap2.k.a?.count, 2);
+  assert.equal(snap2.k.b, refB, 'untouched keyed instance keeps exact === ref');
+
+  // 3. useMachineView with useRef preserves === identity across renders and unrelated field updates
+  const fakeRef = { current: undefined as unknown };
+  let refInit = false;
+  const hooks = createMachineReactHooks((_sub, getSnap) => getSnap(), {
+    useRef<T>(init: T) {
+      if (!refInit) {
+        fakeRef.current = init;
+        refInit = true;
+      }
+      return fakeRef as { current: T };
+    },
+  });
+  const ctxHandle = {
+    subscribe: emitter.subscribe,
+    subscribeView: emitter.subscribeView,
+    getSnapshot: emitter.getSnapshot,
+    views: { ui: () => emitter.evalView('ui') as { n: number; unrelated: number } },
+  };
+  const sel1 = hooks.useMachineView(ctxHandle, 'ui', (v) => ({ n: v.n }));
+  const sel2 = hooks.useMachineView(ctxHandle, 'ui', (v) => ({ n: v.n }));
+  assert.equal(sel2, sel1, 'cross-render object selector keeps === identity');
+  emitter.dispatch('ping', { bumpUnrelated: true });
+  const sel3 = hooks.useMachineView(ctxHandle, 'ui', (v) => ({ n: v.n }));
+  assert.equal(sel3, sel1, 'unrelated field change keeps === identity via shallow equality');
+  emitter.dispatch('ping');
+  const sel4 = hooks.useMachineView(ctxHandle, 'ui', (v) => ({ n: v.n }));
+  assert.notEqual(sel4, sel1);
+  assert.equal(sel4.n, 76);
+  // Inline selector closing over a changing prop MUST re-evaluate even when view `raw` is unchanged
+  let offset = 10;
+  const sel5 = hooks.useMachineView(ctxHandle, 'ui', (v) => ({ sum: v.n + offset }));
+  assert.equal(sel5.sum, 86);
+  offset = 20;
+  const sel6 = hooks.useMachineView(ctxHandle, 'ui', (v) => ({ sum: v.n + offset }));
+  assert.equal(sel6.sum, 96, 'selector closing over changed prop must never return stale cached value');
+
+  group.dispose();
+});
