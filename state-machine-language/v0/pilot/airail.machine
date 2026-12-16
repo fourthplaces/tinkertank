@@ -1,0 +1,61 @@
+context airail (layer: domain, allow: [hubClient], reaches: [host]) {
+  struct PendingHold { id: string, host: string, reason: string }
+  struct BannerView  { enabled: bool, holds: PendingHold[], sessionDeniedDomains: string[], busyHoldIds: string[], unblockingHosts: string[], error: string? }
+  enum HoldDecision  { allow_once_decision, allow_session, deny }
+
+  in holdDecided(holdId: string, decision: HoldDecision)
+  in domainUnblockClicked(host: string)
+  in refreshTriggered
+
+  machine guard {
+    states initial detached {
+      detached {
+        on hubClient/connected -> attached
+      }
+
+      // Leaving `attached` (on Hub switch OR disconnect!) drops holds & aborts all in-flight decisions
+      attached(
+        enabled: bool = false,
+        holds: PendingHold[] = [],
+        sessionDeniedDomains: string[] = [],
+        busyHoldIds: string[] = [],
+        unblockingHosts: string[] = [],
+        error: string? = null,
+      ) {
+        on hubClient/left -> detached
+
+        on holdsStream.updated
+        on refreshStatus.ok | refreshStatus.fail
+        on holdDecided | decideHold.ok | decideHold.fail
+        on domainUnblockClicked | unblockDomain.ok | unblockDomain.fail
+      }
+    }
+
+    property "failed unblock never removes the host from sessionDeniedDomains"
+    property "decideHold ok or fail always clears holdId from busyHoldIds"
+  }
+
+  pub view banner: BannerView reads guard.attached.{ enabled, holds, sessionDeniedDomains, busyHoldIds, unblockingHosts, error }
+
+  effect refreshStatus (in: attached, concurrency: latest, uses: [host]) {
+    on   enter attached | holdsStream.updated | refreshTriggered | decideHold.ok
+    ok   (enabled: bool, sessionDeniedDomains: string[])
+    fail (message: string)
+  }
+
+  effect decideHold (in: attached, concurrency: queue_by holdId, uses: [host]) {
+    on   holdDecided
+    ok   (holdId: string, holds: PendingHold[])
+    fail (holdId: string, holds: PendingHold[], message: string?)
+  }
+
+  effect unblockDomain (in: attached, concurrency: leading_by host, uses: [host]) {
+    on   domainUnblockClicked
+    ok   (host: string, sessionDeniedDomains: string[])
+    fail (host: string, message: string)
+  }
+
+  resource holdsStream (in: attached, uses: [host]) {
+    emits updated(holds: PendingHold[])
+  }
+}

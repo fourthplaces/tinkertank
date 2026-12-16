@@ -1,0 +1,990 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::ast::*;
+
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub context: String,
+    pub span: Span,
+    pub message: String,
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}:{}: {}", self.context, self.span.line, self.span.col, self.message)
+    }
+}
+
+pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], contexts: &[Context]) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let mut ctx_map: BTreeMap<&str, &Context> = BTreeMap::new();
+
+    // 0. Collect and validate workspace-shared types (`types.machine`)
+    let mut shared_type_names: BTreeSet<&str> = BTreeSet::new();
+    let mut shared_structs: BTreeMap<&str, &Vec<Field>> = BTreeMap::new();
+    for tf in shared_types {
+        for td in &tf.types {
+            match td {
+                TypeDecl::Struct { name, fields, span } => {
+                    if !shared_type_names.insert(name.as_str()) {
+                        diags.push(Diagnostic {
+                            context: format!("types:{}", tf.name),
+                            span: *span,
+                            message: format!("duplicate shared type '{name}'"),
+                        });
+                    }
+                    shared_structs.insert(name.as_str(), fields);
+                }
+                TypeDecl::Enum { name, span, .. } => {
+                    if !shared_type_names.insert(name.as_str()) {
+                        diags.push(Diagnostic {
+                            context: format!("types:{}", tf.name),
+                            span: *span,
+                            message: format!("duplicate shared type '{name}'"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for tf in shared_types {
+        let dummy_ctx = Context {
+            name: format!("types:{}", tf.name),
+            span: tf.span,
+            layer: String::new(),
+            allow: Vec::new(),
+            reaches: Vec::new(),
+            types: Vec::new(),
+            in_facts: Vec::new(),
+            pub_facts: Vec::new(),
+            machines: Vec::new(),
+            views: Vec::new(),
+            effects: Vec::new(),
+            resources: Vec::new(),
+        };
+        for td in &tf.types {
+            match td {
+                TypeDecl::Struct { fields, .. } => {
+                    for f in fields {
+                        check_type_ref(&dummy_ctx, &f.ty, f.span, &shared_type_names, &mut diags);
+                    }
+                }
+                TypeDecl::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            check_type_ref(&dummy_ctx, &f.ty, f.span, &shared_type_names, &mut diags);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for c in contexts {
+        if ctx_map.insert(c.name.as_str(), c).is_some() {
+            diags.push(Diagnostic {
+                context: c.name.clone(),
+                span: c.span,
+                message: format!("duplicate context '{}'", c.name),
+            });
+        }
+    }
+
+    // 1. Workspace layer validation & cross-context DAG
+    if let Some(ws) = workspace {
+        let layer_idx: BTreeMap<&str, usize> = ws
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.as_str(), i))
+            .collect();
+        for c in contexts {
+            let Some(&my_idx) = layer_idx.get(c.layer.as_str()) else {
+                diags.push(Diagnostic {
+                    context: c.name.clone(),
+                    span: c.span,
+                    message: format!("unknown layer '{}' (declared layers: {:?})", c.layer, ws.layers),
+                });
+                continue;
+            };
+            for dep in &c.allow {
+                match ctx_map.get(dep.as_str()) {
+                    None => diags.push(Diagnostic {
+                        context: c.name.clone(),
+                        span: c.span,
+                        message: format!("allowed context '{dep}' is not declared"),
+                    }),
+                    Some(target_ctx) => {
+                        if let Some(&dep_idx) = layer_idx.get(target_ctx.layer.as_str()) {
+                            if dep_idx > my_idx {
+                                diags.push(Diagnostic {
+                                    context: c.name.clone(),
+                                    span: c.span,
+                                    message: format!(
+                                        "upward layer dependency: '{}' (layer '{}') cannot allow '{}' (layer '{}')",
+                                        c.name, c.layer, target_ctx.name, target_ctx.layer
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cross-context causal cycle detection (A subscribes to B/f -> edge B -> A; cycle = error)
+    let mut causal_edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for c in contexts {
+        for m in &c.machines {
+            for t in &m.root_transitions {
+                collect_cross_deps(c, &t.events, &mut causal_edges);
+            }
+            for s in &m.states {
+                collect_state_cross_deps(c, s, &mut causal_edges);
+            }
+        }
+        for eff in &c.effects {
+            for tr in &eff.triggers {
+                if let TriggerAtom::Event(ev) = tr {
+                    collect_cross_deps(c, std::slice::from_ref(ev), &mut causal_edges);
+                }
+            }
+        }
+    }
+    if let Some(cycle) = find_cycle(&causal_edges) {
+        diags.push(Diagnostic {
+            context: cycle[0].to_string(),
+            span: Span { line: 1, col: 1 },
+            message: format!("accidental cross-context causal cycle: {}", cycle.join(" -> ")),
+        });
+    }
+
+    // 2. Per-context deep checks
+    for c in contexts {
+        check_context(c, &ctx_map, &shared_type_names, &shared_structs, &mut diags);
+    }
+
+    diags
+}
+
+fn collect_cross_deps<'a>(
+    consumer: &'a Context,
+    events: &'a [EventRef],
+    edges: &mut BTreeMap<&'a str, BTreeSet<&'a str>>,
+) {
+    for ev in events {
+        if let EventRef::CrossContext { context, .. } = ev {
+            edges.entry(context.as_str()).or_default().insert(consumer.name.as_str());
+        }
+    }
+}
+
+fn collect_state_cross_deps<'a>(
+    consumer: &'a Context,
+    state: &'a StateDecl,
+    edges: &mut BTreeMap<&'a str, BTreeSet<&'a str>>,
+) {
+    for t in &state.transitions {
+        collect_cross_deps(consumer, &t.events, edges);
+    }
+    for ch in &state.children {
+        collect_state_cross_deps(consumer, ch, edges);
+    }
+}
+
+fn find_cycle<'a>(graph: &BTreeMap<&'a str, BTreeSet<&'a str>>) -> Option<Vec<&'a str>> {
+    let mut state: BTreeMap<&'a str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<&'a str> = Vec::new();
+
+    fn dfs<'a>(
+        u: &'a str,
+        graph: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+        state: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<Vec<&'a str>> {
+        state.insert(u, 1);
+        stack.push(u);
+        if let Some(neighbors) = graph.get(u) {
+            for &v in neighbors {
+                match state.get(v).copied().unwrap_or(0) {
+                    1 => {
+                        let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                        let mut cyc = stack[pos..].to_vec();
+                        cyc.push(v);
+                        return Some(cyc);
+                    }
+                    0 => {
+                        if let Some(c) = dfs(v, graph, state, stack) {
+                            return Some(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(u, 2);
+        None
+    }
+
+    for &node in graph.keys() {
+        if state.get(node).copied().unwrap_or(0) == 0 {
+            if let Some(c) = dfs(node, graph, &mut state, &mut stack) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn check_context(
+    c: &Context,
+    ctx_map: &BTreeMap<&str, &Context>,
+    shared_type_names: &BTreeSet<&str>,
+    shared_structs: &BTreeMap<&str, &Vec<Field>>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let reaches_set: BTreeSet<&str> = c.reaches.iter().map(|s| s.as_str()).collect();
+    let allow_set: BTreeSet<&str> = c.allow.iter().map(|s| s.as_str()).collect();
+
+    // Symbol tables for this context (workspace-shared types + context-local types)
+    let mut structs: BTreeMap<&str, &Vec<Field>> = shared_structs.clone();
+    let mut declared_types: BTreeSet<&str> = shared_type_names.clone();
+    for td in &c.types {
+        match td {
+            TypeDecl::Struct { name, fields, span } => {
+                if !declared_types.insert(name.as_str()) {
+                    diags.push(err(c, *span, format!("duplicate type '{name}'")));
+                }
+                structs.insert(name.as_str(), fields);
+            }
+            TypeDecl::Enum { name, span, .. } => {
+                if !declared_types.insert(name.as_str()) {
+                    diags.push(err(c, *span, format!("duplicate type '{name}'")));
+                }
+            }
+        }
+    }
+
+    let mut in_facts: BTreeSet<&str> = BTreeSet::new();
+    for f in &c.in_facts {
+        if !in_facts.insert(f.name.as_str()) {
+            diags.push(err(c, f.span, format!("duplicate in fact '{}'", f.name)));
+        }
+        for fld in &f.fields {
+            check_type_ref(c, &fld.ty, fld.span, &declared_types, diags);
+        }
+    }
+
+    let mut pub_facts: BTreeMap<&str, &FactDecl> = BTreeMap::new();
+    for f in &c.pub_facts {
+        if pub_facts.insert(f.name.as_str(), f).is_some() {
+            diags.push(err(c, f.span, format!("duplicate pub fact '{}'", f.name)));
+        }
+        for fld in &f.fields {
+            check_type_ref(c, &fld.ty, fld.span, &declared_types, diags);
+        }
+    }
+
+    for td in &c.types {
+        match td {
+            TypeDecl::Struct { fields, .. } => {
+                for f in fields {
+                    check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+                }
+            }
+            TypeDecl::Enum { variants, .. } => {
+                for v in variants {
+                    for f in &v.fields {
+                        check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect all valid state paths per machine in this context (allows orthogonal machines to share state names like `idle`)
+    let mut machine_states: BTreeMap<&str, BTreeMap<String, &StateDecl>> = BTreeMap::new();
+    let mut machine_names: BTreeSet<&str> = BTreeSet::new();
+
+    for m in &c.machines {
+        if !machine_names.insert(m.name.as_str()) {
+            diags.push(err(c, m.span, format!("duplicate machine '{}'", m.name)));
+        }
+        if let Some((kname, kty)) = &m.each_key {
+            let valid_key = matches!(kty, TypeRef::Primitive(p) if matches!(p.as_str(), "string" | "u64" | "i64"));
+            if !valid_key {
+                diags.push(err(
+                    c,
+                    m.span,
+                    format!("keyed machine '{}' each key '{kname}' must be string, u64, or i64", m.name),
+                ));
+            }
+        }
+        for f in &m.data {
+            check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+        }
+        let mut st_map: BTreeMap<String, &StateDecl> = BTreeMap::new();
+        let mut st_parent: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for s in &m.states {
+            index_state(c, s, None, &mut st_map, &mut st_parent, &declared_types, diags);
+        }
+        machine_states.insert(m.name.as_str(), st_map);
+    }
+
+    // Collect effects & resources metadata
+    let mut effect_map: BTreeMap<&str, &EffectDecl> = BTreeMap::new();
+    let mut effect_scope: BTreeMap<&str, (String, String)> = BTreeMap::new(); // effName -> (machineName, statePath)
+    let mut resource_map: BTreeMap<&str, &ResourceDecl> = BTreeMap::new();
+
+    // Expected local events that must be handled somewhere (zero dead wires!)
+    let mut required_events: BTreeMap<EventRef, Span> = BTreeMap::new();
+    for f in &c.in_facts {
+        required_events.insert(EventRef::Local(f.name.clone()), f.span);
+    }
+
+    for eff in &c.effects {
+        if effect_map.insert(eff.name.as_str(), eff).is_some() {
+            diags.push(err(c, eff.span, format!("duplicate effect '{}'", eff.name)));
+        }
+        for u in &eff.uses {
+            if !reaches_set.contains(u.as_str()) {
+                diags.push(err(c, eff.span, format!("effect '{}' uses undeclared capability '{u}' (add to context reaches)", eff.name)));
+            }
+        }
+        if let Some(path) = &eff.in_state {
+            match resolve_scoped_state(path, &machine_states) {
+                Ok((mname, sp)) => {
+                    effect_scope.insert(eff.name.as_str(), (mname.to_string(), sp));
+                }
+                Err(msg) => {
+                    diags.push(err(c, eff.span, format!("effect '{}' in: {msg}", eff.name)));
+                }
+            }
+        }
+        for f in &eff.ok_fields {
+            check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+        }
+        for f in &eff.fail_fields {
+            check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+        }
+        for em in &eff.emits {
+            for f in &em.fields {
+                check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+            }
+            required_events.insert(
+                EventRef::Member { owner: eff.name.clone(), variant: em.name.clone() },
+                em.span,
+            );
+        }
+        required_events.insert(EventRef::Member { owner: eff.name.clone(), variant: "ok".into() }, eff.span);
+        required_events.insert(EventRef::Member { owner: eff.name.clone(), variant: "fail".into() }, eff.span);
+    }
+
+    // Views
+    let mut view_map: BTreeMap<&str, &ViewDecl> = BTreeMap::new();
+    for v in &c.views {
+        if view_map.insert(v.name.as_str(), v).is_some() {
+            diags.push(err(c, v.span, format!("duplicate view '{}'", v.name)));
+        }
+        check_type_ref(c, &v.ret_ty, v.span, &declared_types, diags);
+        for rp in &v.reads {
+            if !machine_names.contains(rp.machine.as_str()) {
+                diags.push(err(c, rp.span, format!("view '{}' reads unknown machine '{}'", v.name, rp.machine)));
+            } else if !rp.state_path.is_empty() {
+                let sp = rp.state_path.join(".");
+                if !machine_states.get(rp.machine.as_str()).is_some_and(|m| m.contains_key(&sp)) {
+                    diags.push(err(c, rp.span, format!("view '{}' reads unknown state '{}.{}'", v.name, rp.machine, sp)));
+                }
+            }
+        }
+    }
+
+    for res in &c.resources {
+        if resource_map.insert(res.name.as_str(), res).is_some() {
+            diags.push(err(c, res.span, format!("duplicate resource '{}'", res.name)));
+        }
+        for u in &res.uses {
+            if !reaches_set.contains(u.as_str()) {
+                diags.push(err(c, res.span, format!("resource '{}' uses undeclared capability '{u}'", res.name)));
+            }
+        }
+        if let Some(path) = &res.in_state {
+            if let Err(msg) = resolve_scoped_state(path, &machine_states) {
+                diags.push(err(c, res.span, format!("resource '{}' in: {msg}", res.name)));
+            }
+        }
+        // Static rule 5: `each: view.X` must return K[] where K is string/u64/i64 or struct with `id: string`
+        if let Some(vname) = &res.each_view {
+            match view_map.get(vname.as_str()) {
+                None => diags.push(err(c, res.span, format!("resource '{}' references unknown view 'view.{vname}'", res.name))),
+                Some(vdecl) => {
+                    if !is_valid_resource_key_list(&vdecl.ret_ty, &structs) {
+                        diags.push(err(
+                            c,
+                            res.span,
+                            format!(
+                                "resource '{}' each: view.{vname} must return string[]/u64[] or Struct[] with an `id: string` field",
+                                res.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for em in &res.emits {
+            for f in &em.fields {
+                check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+            }
+            required_events.insert(
+                EventRef::Member { owner: res.name.clone(), variant: em.name.clone() },
+                em.span,
+            );
+        }
+    }
+
+    // Track handled events
+    let mut handled_events: BTreeSet<EventRef> = BTreeSet::new();
+
+    // Check effect triggers
+    for eff in &c.effects {
+        for tr in &eff.triggers {
+            match tr {
+                TriggerAtom::Enter(sp) => {
+                    if let Err(msg) = resolve_scoped_state(sp, &machine_states) {
+                        diags.push(err(c, eff.span, format!("effect '{}' triggers on 'enter': {msg}", eff.name)));
+                    }
+                }
+                TriggerAtom::Event(ev) => {
+                    check_event_ref(c, ev, eff.span, &in_facts, &effect_map, &resource_map, &allow_set, ctx_map, diags);
+                    handled_events.insert(ev.clone());
+                }
+            }
+        }
+    }
+
+    // Check each machine: initial constructibility, reachability, scope confinement, duplicate handlers
+    for m in &c.machines {
+        let Some(state_paths) = machine_states.get(m.name.as_str()) else {
+            continue;
+        };
+        if let Some(init) = &m.initial_state {
+            if let Some(st) = state_paths.get(init) {
+                for fld in &st.fields {
+                    if fld.default.is_none() {
+                        diags.push(err(
+                            c,
+                            fld.span,
+                            format!(
+                                "initial state '{}' has required parameter '{}' with no default value",
+                                st.name, fld.name
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                diags.push(err(c, m.span, format!("machine '{}' initial state '{init}' does not exist", m.name)));
+            }
+        }
+
+        // Check root transitions
+        let mut root_seen = BTreeSet::new();
+        for t in &m.root_transitions {
+            check_transition(
+                c,
+                &m.name,
+                None,
+                t,
+                &mut root_seen,
+                state_paths,
+                &in_facts,
+                &pub_facts,
+                &effect_map,
+                &effect_scope,
+                &resource_map,
+                &allow_set,
+                ctx_map,
+                &mut handled_events,
+                diags,
+            );
+        }
+
+        // Check states recursively
+        for s in &m.states {
+            check_state(
+                c,
+                &m.name,
+                s,
+                &s.name,
+                state_paths,
+                &in_facts,
+                &pub_facts,
+                &effect_map,
+                &effect_scope,
+                &resource_map,
+                &allow_set,
+                ctx_map,
+                &mut handled_events,
+                diags,
+            );
+        }
+
+        // Reachability BFS from initial state
+        if let Some(init) = &m.initial_state {
+            let reachable = compute_reachable(m, init, state_paths);
+            for (sp, st) in state_paths {
+                if !reachable.contains(sp) {
+                    diags.push(err(c, st.span, format!("state '{sp}' is unreachable from initial state '{init}'")));
+                }
+            }
+        }
+    }
+
+    // Static rule 3: zero dead wires / orphan events
+    for (ev, span) in &required_events {
+        if !handled_events.contains(ev) {
+            diags.push(err(c, *span, format!("orphan/unhandled event '{}' (zero listeners in any state)", ev.display())));
+        }
+    }
+}
+
+fn index_state<'a>(
+    c: &Context,
+    st: &'a StateDecl,
+    prefix: Option<&str>,
+    state_paths: &mut BTreeMap<String, &'a StateDecl>,
+    state_parent: &mut BTreeMap<String, Option<String>>,
+    declared_types: &BTreeSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let full = match prefix {
+        Some(p) => format!("{p}.{}", st.name),
+        None => st.name.clone(),
+    };
+    if state_paths.insert(full.clone(), st).is_some() {
+        diags.push(err(c, st.span, format!("duplicate state '{full}'")));
+    }
+    state_parent.insert(full.clone(), prefix.map(|s| s.to_string()));
+    for f in &st.fields {
+        check_type_ref(c, &f.ty, f.span, declared_types, diags);
+    }
+    if !st.children.is_empty() {
+        match &st.initial_child {
+            None => diags.push(err(c, st.span, format!("composite state '{full}' must declare `initial <child>`"))),
+            Some(init_child) => {
+                if let Some(ch) = st.children.iter().find(|x| &x.name == init_child) {
+                    for f in &ch.fields {
+                        if f.default.is_none() {
+                            diags.push(err(
+                                c,
+                                f.span,
+                                format!("initial child state '{full}.{}' has required parameter '{}' with no default", ch.name, f.name),
+                            ));
+                        }
+                    }
+                } else {
+                    diags.push(err(c, st.span, format!("composite state '{full}' initial child '{init_child}' not found")));
+                }
+            }
+        }
+    }
+    for ch in &st.children {
+        index_state(c, ch, Some(&full), state_paths, state_parent, declared_types, diags);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_state(
+    c: &Context,
+    machine_name: &str,
+    st: &StateDecl,
+    full_path: &str,
+    state_paths: &BTreeMap<String, &StateDecl>,
+    in_facts: &BTreeSet<&str>,
+    pub_facts: &BTreeMap<&str, &FactDecl>,
+    effect_map: &BTreeMap<&str, &EffectDecl>,
+    effect_scope: &BTreeMap<&str, (String, String)>,
+    resource_map: &BTreeMap<&str, &ResourceDecl>,
+    allow_set: &BTreeSet<&str>,
+    ctx_map: &BTreeMap<&str, &Context>,
+    handled_events: &mut BTreeSet<EventRef>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for h in st.on_enter.iter().chain(st.on_exit.iter()) {
+        if let HookOrEmit::EmitPub { fact, span, .. } = h {
+            if !pub_facts.contains_key(fact.as_str()) {
+                diags.push(err(c, *span, format!("emit pub references undeclared pub fact '{fact}'")));
+            }
+        }
+    }
+
+    let mut seen_timers = BTreeSet::new();
+    for timer in &st.timers {
+        let tk = timer.delay.key();
+        if !seen_timers.insert(tk.clone()) {
+            diags.push(err(c, timer.span, format!("duplicate timer '{tk}' in state '{full_path}'")));
+        }
+        for br in &timer.targets {
+            check_target_branch(c, Some(full_path), br, state_paths, pub_facts, diags);
+        }
+    }
+
+    let mut seen_events = BTreeSet::new();
+    for t in &st.transitions {
+        check_transition(
+            c,
+            machine_name,
+            Some(full_path),
+            t,
+            &mut seen_events,
+            state_paths,
+            in_facts,
+            pub_facts,
+            effect_map,
+            effect_scope,
+            resource_map,
+            allow_set,
+            ctx_map,
+            handled_events,
+            diags,
+        );
+    }
+
+    for ch in &st.children {
+        let ch_path = format!("{full_path}.{}", ch.name);
+        check_state(
+            c,
+            machine_name,
+            ch,
+            &ch_path,
+            state_paths,
+            in_facts,
+            pub_facts,
+            effect_map,
+            effect_scope,
+            resource_map,
+            allow_set,
+            ctx_map,
+            handled_events,
+            diags,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_transition(
+    c: &Context,
+    machine_name: &str,
+    current_state: Option<&str>,
+    t: &Transition,
+    seen_events: &mut BTreeSet<EventRef>,
+    state_paths: &BTreeMap<String, &StateDecl>,
+    in_facts: &BTreeSet<&str>,
+    pub_facts: &BTreeMap<&str, &FactDecl>,
+    effect_map: &BTreeMap<&str, &EffectDecl>,
+    effect_scope: &BTreeMap<&str, (String, String)>,
+    resource_map: &BTreeMap<&str, &ResourceDecl>,
+    allow_set: &BTreeSet<&str>,
+    ctx_map: &BTreeMap<&str, &Context>,
+    handled_events: &mut BTreeSet<EventRef>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for ev in &t.events {
+        if !seen_events.insert(ev.clone()) {
+            diags.push(err(
+                c,
+                t.span,
+                format!("duplicate handler for '{}' in {}", ev.display(), current_state.unwrap_or("machine root")),
+            ));
+        }
+        check_event_ref(c, ev, t.span, in_facts, effect_map, resource_map, allow_set, ctx_map, diags);
+        handled_events.insert(ev.clone());
+
+        // Static rule 2: Effect scope confinement!
+        if let EventRef::Member { owner, variant } = ev {
+            if let Some(eff) = effect_map.get(owner.as_str()) {
+                if let Some((scope_machine, scope_str)) = effect_scope.get(eff.name.as_str()) {
+                    let inside_scope = scope_machine == machine_name
+                        && current_state.is_some_and(|cs| is_within_scope(cs, scope_str));
+                    if !inside_scope {
+                        diags.push(err(
+                            c,
+                            t.span,
+                            format!(
+                                "scope violation: effect '{}' is scoped `in: {scope_str}`, so '{}' cannot be handled in '{}' (aborted on exit!)",
+                                eff.name,
+                                ev.display(),
+                                current_state.unwrap_or("root")
+                            ),
+                        ));
+                    }
+                    // Progress event cannot exit its own effect's `in:` scope!
+                    let is_progress = variant != "ok" && variant != "fail";
+                    if is_progress {
+                        for br in &t.targets {
+                            if let TargetBranch::State { path, span, .. } = br {
+                                let resolved = resolve_target_in_machine(current_state, path, state_paths)
+                                    .unwrap_or_else(|| path.join("."));
+                                if !is_within_scope(&resolved, scope_str) {
+                                    diags.push(err(
+                                        c,
+                                        *span,
+                                        format!(
+                                            "self-cancelling effect: progress event '{}' transitions to '{resolved}', exiting effect '{}' scope `in: {scope_str}`!",
+                                            ev.display(),
+                                            eff.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for br in &t.targets {
+        check_target_branch(c, current_state, br, state_paths, pub_facts, diags);
+    }
+}
+
+fn check_target_branch(
+    c: &Context,
+    current_state: Option<&str>,
+    br: &TargetBranch,
+    state_paths: &BTreeMap<String, &StateDecl>,
+    pub_facts: &BTreeMap<&str, &FactDecl>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let TargetBranch::State { path, emit_pub, span, .. } = br {
+        if resolve_target_in_machine(current_state, path, state_paths).is_none() {
+            let target = path.join(".");
+            diags.push(err(c, *span, format!("transition target state '{target}' does not exist")));
+        }
+        if let Some((fact, _)) = emit_pub {
+            if !pub_facts.contains_key(fact.as_str()) {
+                diags.push(err(c, *span, format!("emit pub references undeclared pub fact '{fact}'")));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_event_ref(
+    c: &Context,
+    ev: &EventRef,
+    span: Span,
+    in_facts: &BTreeSet<&str>,
+    effect_map: &BTreeMap<&str, &EffectDecl>,
+    resource_map: &BTreeMap<&str, &ResourceDecl>,
+    allow_set: &BTreeSet<&str>,
+    ctx_map: &BTreeMap<&str, &Context>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match ev {
+        EventRef::Local(name) => {
+            if !in_facts.contains(name.as_str()) {
+                diags.push(err(c, span, format!("unknown local in fact '{name}'")));
+            }
+        }
+        EventRef::Member { owner, variant } => {
+            if let Some(eff) = effect_map.get(owner.as_str()) {
+                let ok = variant == "ok"
+                    || variant == "fail"
+                    || eff.emits.iter().any(|e| &e.name == variant);
+                if !ok {
+                    diags.push(err(c, span, format!("effect '{owner}' does not emit '{variant}'")));
+                }
+            } else if let Some(res) = resource_map.get(owner.as_str()) {
+                if !res.emits.iter().any(|e| &e.name == variant) {
+                    diags.push(err(c, span, format!("resource '{owner}' does not emit '{variant}'")));
+                }
+            } else {
+                diags.push(err(c, span, format!("unknown effect or resource '{owner}' in '{owner}.{variant}'")));
+            }
+        }
+        EventRef::CrossContext { context, fact } => {
+            if !allow_set.contains(context.as_str()) {
+                diags.push(err(
+                    c,
+                    span,
+                    format!("context '{}' subscribes to '{context}/{fact}' without declaring `allow: [{context}]`", c.name),
+                ));
+            }
+            if let Some(target) = ctx_map.get(context.as_str()) {
+                if !target.pub_facts.iter().any(|f| &f.name == fact) {
+                    diags.push(err(c, span, format!("context '{context}' has no pub fact '{fact}'")));
+                }
+            } else if !ctx_map.is_empty() {
+                diags.push(err(c, span, format!("unknown context '{context}' in '{context}/{fact}'")));
+            }
+        }
+    }
+}
+
+fn check_type_ref(
+    c: &Context,
+    ty: &TypeRef,
+    span: Span,
+    declared_types: &BTreeSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        TypeRef::Primitive(_) | TypeRef::StringLit(_) => {}
+        TypeRef::Optional(inner) | TypeRef::List(inner) => check_type_ref(c, inner, span, declared_types, diags),
+        TypeRef::Map(k, v) => {
+            check_type_ref(c, k, span, declared_types, diags);
+            check_type_ref(c, v, span, declared_types, diags);
+        }
+        TypeRef::Union(parts) => {
+            for p in parts {
+                check_type_ref(c, p, span, declared_types, diags);
+            }
+        }
+        TypeRef::Named { qualifier: None, name } => {
+            if !declared_types.contains(name.as_str()) {
+                diags.push(err(c, span, format!("undeclared type '{name}'")));
+            }
+        }
+        TypeRef::Named { qualifier: Some(q), name } => {
+            diags.push(err(c, span, format!("unresolved qualified type '{q}.{name}' (protocols are v1)")));
+        }
+    }
+}
+
+fn is_valid_resource_key_list(ty: &TypeRef, structs: &BTreeMap<&str, &Vec<Field>>) -> bool {
+    let TypeRef::List(elem) = ty else { return false; };
+    match elem.as_ref() {
+        TypeRef::Primitive(p) => matches!(p.as_str(), "string" | "u64" | "i64"),
+        TypeRef::Named { qualifier: None, name } => {
+            if let Some(fields) = structs.get(name.as_str()) {
+                fields.iter().any(|f| f.name == "id" && matches!(&f.ty, TypeRef::Primitive(p) if p == "string"))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn resolve_scoped_state<'a>(
+    path: &[String],
+    machine_states: &BTreeMap<&'a str, BTreeMap<String, &StateDecl>>,
+) -> Result<(&'a str, String), String> {
+    if path.len() >= 2 {
+        if let Some((&mname, smap)) = machine_states.get_key_value(path[0].as_str()) {
+            let sp = path[1..].join(".");
+            if smap.contains_key(&sp) {
+                return Ok((mname, sp));
+            }
+        }
+    }
+    let full = path.join(".");
+    let mut matches: Vec<&'a str> = Vec::new();
+    for (&mname, smap) in machine_states {
+        if smap.contains_key(&full) {
+            matches.push(mname);
+        }
+    }
+    match matches.len() {
+        1 => Ok((matches[0], full)),
+        0 => Err(format!("unknown state '{full}'")),
+        _ => Err(format!(
+            "ambiguous state '{full}' (present in machines: {}); qualify as '<machine>.{full}'",
+            matches.join(", ")
+        )),
+    }
+}
+
+pub fn resolve_target_in_machine(
+    current_state: Option<&str>,
+    path: &[String],
+    state_paths: &BTreeMap<String, &StateDecl>,
+) -> Option<String> {
+    let raw = path.join(".");
+    if state_paths.contains_key(&raw) {
+        return Some(raw);
+    }
+    // Check sibling / ancestor-relative shorthand (e.g. inside `running.streaming`, `waitingApproval` -> `running.waitingApproval`)
+    if let Some(mut cur) = current_state {
+        loop {
+            let candidate_child = format!("{cur}.{raw}");
+            if state_paths.contains_key(&candidate_child) {
+                return Some(candidate_child);
+            }
+            if let Some((parent, _)) = cur.rsplit_once('.') {
+                let candidate_sib = format!("{parent}.{raw}");
+                if state_paths.contains_key(&candidate_sib) {
+                    return Some(candidate_sib);
+                }
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn is_within_scope(state_path: &str, scope: &str) -> bool {
+    state_path == scope || state_path.starts_with(&format!("{scope}."))
+}
+
+fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, &StateDecl>) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut q = VecDeque::new();
+    if state_paths.contains_key(initial) {
+        visited.insert(initial.to_string());
+        q.push_back(initial.to_string());
+    }
+    for t in &m.root_transitions {
+        for br in &t.targets {
+            if let TargetBranch::State { path, .. } = br {
+                if let Some(p) = resolve_target_in_machine(None, path, state_paths) {
+                    if visited.insert(p.clone()) {
+                        q.push_back(p);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        if let Some(st) = state_paths.get(&cur) {
+            if let Some(init_ch) = &st.initial_child {
+                let cp = format!("{cur}.{init_ch}");
+                if state_paths.contains_key(&cp) && visited.insert(cp.clone()) {
+                    q.push_back(cp);
+                }
+            }
+            for t in &st.transitions {
+                for br in &t.targets {
+                    if let TargetBranch::State { path, .. } = br {
+                        if let Some(p) = resolve_target_in_machine(Some(&cur), path, state_paths) {
+                            if visited.insert(p.clone()) {
+                                q.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+            for tm in &st.timers {
+                for br in &tm.targets {
+                    if let TargetBranch::State { path, .. } = br {
+                        if let Some(p) = resolve_target_in_machine(Some(&cur), path, state_paths) {
+                            if visited.insert(p.clone()) {
+                                q.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn err(c: &Context, span: Span, message: String) -> Diagnostic {
+    Diagnostic { context: c.name.clone(), span, message }
+}

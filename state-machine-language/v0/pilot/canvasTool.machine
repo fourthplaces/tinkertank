@@ -1,0 +1,31 @@
+context canvasTool (layer: domain) {
+  struct Point { x: f64, y: f64 }
+  struct Box   { x: f64, y: f64, w: f64, h: f64 }
+
+  in dragStarted(id: string, startBox: Box)
+  in dragMoved(dx: f64, dy: f64)
+  in dragEnded
+  in panStarted(start: Point)
+  in panEnded
+  in gestureCancelled
+
+  pub fact elementMoved(id: string, dx: f64, dy: f64)
+
+  ephemeral machine tool {
+    states initial idle {
+      idle {
+        on dragStarted -> dragging
+        on panStarted  -> panning
+      }
+      dragging(id: string, startBox: Box, dx: f64 = 0.0, dy: f64 = 0.0) {
+        on dragMoved
+        on dragEnded        -> idle emit pub elementMoved(id, dx, dy)
+        on gestureCancelled -> idle
+      }
+      panning(start: Point) {
+        on panEnded         -> idle
+        on gestureCancelled -> idle
+      }
+    }
+  }
+}

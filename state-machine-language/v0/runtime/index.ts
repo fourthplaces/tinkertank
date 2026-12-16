@@ -1,0 +1,1726 @@
+//! Zero-dependency launch-fenced HSM runtime for `.machine` v0.
+//!
+//! Guarantees:
+//! - Real Harel/Samek hierarchical states (LCA exit innermost-out, enter outermost-in,
+//!   ancestor-field preservation on sibling transitions, leaf-to-root event bubbling).
+//! - Orthogonal multi-machine regions per context.
+//! - Keyed multi-instance machines (`each <keyField>: string | u64`) with per-instance
+//!   effect/resource/timer fencing and unkeyed broadcast routing.
+//! - Fixed (`after 2s`) and dynamic (`after retryDelayMs`) state-scoped timers via `ClockPort`.
+//! - Three monotonic fence tokens: `activationId` (per state node), `launchId` (per effect run),
+//!   and `handleId` (per keyed resource handle) + auto-attached key on emits.
+//! - Open-vs-abort resource cleanup race safety.
+
+export interface ClockPort {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): () => void;
+}
+
+export function createFakeClock(startMs = 0): ClockPort & { advance(ms: number): void } {
+  let current = startMs;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => current,
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { at: current + ms, fn });
+      return () => {
+        timers.delete(id);
+      };
+    },
+    advance(ms) {
+      const target = current + ms;
+      while (true) {
+        let earliest: { id: number; at: number; fn: () => void } | null = null;
+        for (const [id, t] of timers.entries()) {
+          if (t.at <= target && (!earliest || t.at < earliest.at)) {
+            earliest = { id, at: t.at, fn: t.fn };
+          }
+        }
+        if (!earliest) break;
+        timers.delete(earliest.id);
+        current = earliest.at;
+        earliest.fn();
+      }
+      current = target;
+    },
+  };
+}
+
+export const realClock: ClockPort = {
+  now: () => Date.now(),
+  setTimeout(fn, ms) {
+    const h = globalThis.setTimeout(fn, ms);
+    return () => globalThis.clearTimeout(h);
+  },
+};
+
+export interface ContextBus {
+  publish(fact: string, payload: Record<string, unknown>): void;
+  subscribe(listener: (fact: string, payload: Record<string, unknown>) => void): () => void;
+}
+
+export function createContextBus(): ContextBus {
+  const listeners = new Set<(fact: string, payload: Record<string, unknown>) => void>();
+  return {
+    publish(fact, payload) {
+      for (const fn of listeners) fn(fact, payload);
+    },
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+}
+
+export type ResourceCleanup = () => void | Promise<void>;
+
+export interface EffectResult {
+  readonly __effect: string;
+  readonly __kind: 'ok' | 'fail';
+  readonly args: readonly unknown[];
+}
+
+export interface TransitionDecision {
+  readonly __target: string;
+  readonly fields?: Record<string, unknown>;
+}
+
+export interface SpecEmitPub {
+  readonly fact: string;
+  readonly args: readonly string[];
+}
+
+export interface SpecTransitionEmitPub {
+  readonly target: string;
+  readonly fact: string;
+  readonly args: readonly string[];
+}
+
+export interface SpecAutoBind {
+  readonly target: string;
+  readonly args: readonly string[];
+}
+
+export interface SpecTransition {
+  readonly events: readonly string[];
+  readonly targets: readonly string[];
+  readonly emitPubs: readonly SpecTransitionEmitPub[];
+  readonly autoBind?: SpecAutoBind;
+}
+
+export type SpecTimerDelay =
+  | { readonly kind: 'fixed'; readonly ms: number }
+  | { readonly kind: 'dynamic'; readonly fnName: string };
+
+export interface SpecTimer {
+  readonly key: string;
+  readonly delay: SpecTimerDelay;
+  readonly targets: readonly string[];
+  readonly autoBind?: SpecAutoBind;
+}
+
+export interface SpecState {
+  readonly path: string;
+  readonly parent: string | null;
+  readonly initialChild: string | null;
+  readonly terminal: boolean;
+  readonly ownFields: readonly string[];
+  readonly defaults: () => Record<string, unknown>;
+  readonly onEnterHooks: readonly string[];
+  readonly onExitHooks: readonly string[];
+  readonly onEnterPub: readonly SpecEmitPub[];
+  readonly onExitPub: readonly SpecEmitPub[];
+  readonly timers: readonly SpecTimer[];
+  readonly transitions: readonly SpecTransition[];
+}
+
+export interface SpecMachine {
+  readonly name: string;
+  readonly eachKey: string | null;
+  readonly initialState: string | null;
+  readonly dataDefaults: () => Record<string, unknown>;
+  readonly rootTransitions: readonly SpecTransition[];
+  readonly states: Readonly<Record<string, SpecState>>;
+  readonly properties: readonly string[];
+}
+
+export type SpecConcurrency =
+  | { readonly kind: 'latest' }
+  | { readonly kind: 'leading' }
+  | { readonly kind: 'leading_by'; readonly field: string }
+  | { readonly kind: 'queue_by'; readonly field: string };
+
+export interface SpecEmitVariant {
+  readonly name: string;
+  readonly fields: readonly string[];
+}
+
+export interface SpecEffect {
+  readonly name: string;
+  readonly inMachine: string | null;
+  readonly inState: string | null;
+  readonly concurrency: SpecConcurrency;
+  readonly uses: readonly string[];
+  readonly triggers: readonly string[];
+  readonly okFields: readonly string[];
+  readonly failFields: readonly string[];
+  readonly emits: readonly SpecEmitVariant[];
+}
+
+export interface SpecResource {
+  readonly name: string;
+  readonly inMachine: string | null;
+  readonly inState: string | null;
+  readonly eachView: string | null;
+  readonly uses: readonly string[];
+  readonly emits: readonly SpecEmitVariant[];
+}
+
+export interface SpecView {
+  readonly name: string;
+  readonly isPub: boolean;
+  readonly machine: string | null;
+  readonly state: string | null;
+}
+
+export type SpecTypeSchema =
+  | { readonly kind: 'string' }
+  | { readonly kind: 'bool' }
+  | { readonly kind: 'number' }
+  | { readonly kind: 'literal'; readonly value: string }
+  | { readonly kind: 'optional'; readonly inner: SpecTypeSchema }
+  | { readonly kind: 'list'; readonly inner: SpecTypeSchema }
+  | { readonly kind: 'map'; readonly value: SpecTypeSchema }
+  | { readonly kind: 'union'; readonly parts: readonly SpecTypeSchema[] }
+  | { readonly kind: 'struct'; readonly fields: Readonly<Record<string, SpecTypeSchema>> };
+
+export type SpecFieldSchemas = Readonly<Record<string, SpecTypeSchema>>;
+
+export interface SpecSchemas {
+  readonly inFacts: Readonly<Record<string, SpecFieldSchemas>>;
+  readonly crossFacts: Readonly<Record<string, SpecFieldSchemas>>;
+  readonly effects: Readonly<
+    Record<
+      string,
+      {
+        readonly ok: SpecFieldSchemas;
+        readonly fail: SpecFieldSchemas;
+        readonly emits: Readonly<Record<string, SpecFieldSchemas>>;
+      }
+    >
+  >;
+  readonly resources: Readonly<
+    Record<
+      string,
+      {
+        readonly emits: Readonly<Record<string, SpecFieldSchemas>>;
+      }
+    >
+  >;
+}
+
+export interface RuntimeSpec {
+  readonly name: string;
+  readonly inFacts: readonly string[];
+  readonly machines: readonly SpecMachine[];
+  readonly effects: readonly SpecEffect[];
+  readonly resources: readonly SpecResource[];
+  readonly views: readonly SpecView[];
+  readonly schemas?: SpecSchemas;
+}
+
+interface ActiveNode {
+  path: string;
+  activationId: number;
+  fields: Record<string, unknown>;
+}
+
+interface ActiveTimer {
+  statePath: string;
+  activationId: number;
+  cancel: () => void;
+}
+
+interface MachineInstance {
+  machineName: string;
+  instanceKey: string;
+  stack: ActiveNode[];
+  timers: ActiveTimer[];
+}
+
+interface ActiveEffect {
+  launchId: number;
+  effectName: string;
+  machineName: string | null;
+  instanceKey: string;
+  scopeState: string | null;
+  activationId: number;
+  controller: AbortController;
+  concKey: string;
+}
+
+interface ActiveResource {
+  handleId: number;
+  resourceName: string;
+  key: string;
+  machineName: string | null;
+  instanceKey: string;
+  scopeState: string | null;
+  activationId: number;
+  controller: AbortController;
+  revoked: boolean;
+  cleanup?: ResourceCleanup | null;
+}
+
+interface EventFence {
+  machineName?: string;
+  instanceKey?: string;
+  launchId?: number;
+  handleId?: number;
+  activationId?: number;
+}
+
+interface QueuedEvent {
+  type: string;
+  payload: Record<string, unknown>;
+  fence?: EventFence;
+}
+
+type UnknownFn = (...args: never[]) => unknown;
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+}
+
+function getHandler(table: unknown, key: string): UnknownFn | undefined {
+  const rec = asRecord(table);
+  const fn = rec[key];
+  return typeof fn === 'function' ? (fn as UnknownFn) : undefined;
+}
+
+function callFn(fn: UnknownFn, ...args: unknown[]): unknown {
+  return (fn as (...a: unknown[]) => unknown)(...args);
+}
+
+function cloneSnapshot<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function packArgs(fields: readonly string[], args: readonly unknown[]): Record<string, unknown> {
+  if (args.length === 1 && fields.length > 0 && isPlainObject(args[0]) && fields[0] in args[0]) {
+    return { ...args[0] };
+  }
+  const obj: Record<string, unknown> = {};
+  for (let i = 0; i < fields.length; i++) {
+    obj[fields[i]] = args[i];
+  }
+  return obj;
+}
+
+function resourceKeyOf(item: unknown): string {
+  if (typeof item === 'string' || typeof item === 'number') return String(item);
+  if (isPlainObject(item) && typeof item.id === 'string') return item.id;
+  throw new Error(`Invalid resource key item (expected string, number, or { id: string }): ${JSON.stringify(item)}`);
+}
+
+function isPromiseLike(v: unknown): v is PromiseLike<unknown> {
+  return (
+    (typeof v === 'object' || typeof v === 'function') &&
+    v !== null &&
+    'then' in v &&
+    typeof (v as { then?: unknown }).then === 'function'
+  );
+}
+
+function ancestorsOf(mspec: SpecMachine, path: string): string[] {
+  const chain: string[] = [];
+  let cur: string | null = path;
+  while (cur) {
+    chain.push(cur);
+    cur = mspec.states[cur]?.parent ?? null;
+  }
+  chain.reverse();
+  return chain;
+}
+
+function descendToLeaf(mspec: SpecMachine, path: string): string[] {
+  const chain = ancestorsOf(mspec, path);
+  let cur = path;
+  while (true) {
+    const initCh: string | null = mspec.states[cur]?.initialChild ?? null;
+    if (!initCh) break;
+    cur = `${cur}.${initCh}`;
+    chain.push(cur);
+  }
+  return chain;
+}
+
+export interface RuntimeOptions {
+  readonly pure: object;
+  readonly io?: object;
+  readonly ports?: Readonly<Record<string, unknown>>;
+  readonly bus?: ContextBus;
+  readonly clock?: ClockPort;
+  readonly enforceProperties?: boolean;
+  readonly onEvent?: (ev: Record<string, unknown>, state: Record<string, unknown>) => void;
+}
+
+export interface RuntimeInstance {
+  getState(): Record<string, unknown>;
+  /** Referentially-stable snapshot for React 19 `useSyncExternalStore`. */
+  getSnapshot(): Record<string, unknown>;
+  /** Subscribe to committed state changes (React 19 `useSyncExternalStore` compatible). */
+  subscribe(listener: () => void): () => void;
+  dispatch(name: string, payload?: Record<string, unknown>): void;
+  evalView(name: string): unknown;
+  propertyStats(): Record<string, number>;
+  dispose(): void;
+}
+
+export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): RuntimeInstance {
+  const clock = opts.clock ?? realClock;
+  const ports: Readonly<Record<string, unknown>> = opts.ports ?? {};
+  const bus = opts.bus ?? createContextBus();
+  const pure = asRecord(opts.pure);
+  const io = asRecord(opts.io);
+  const enforceProperties = opts.enforceProperties ?? true;
+  const multiMachine = spec.machines.length > 1;
+
+  let disposed = false;
+  let seq = 0;
+  let nextActivationId = 1;
+  let nextLaunchId = 1;
+  let nextHandleId = 1;
+
+  const machineMap = new Map<string, SpecMachine>();
+  const machineData = new Map<string, Record<string, unknown>>();
+  const instances = new Map<string, Map<string, MachineInstance>>(); // machineName -> instanceKey -> MachineInstance
+
+  for (const m of spec.machines) {
+    machineMap.set(m.name, m);
+    machineData.set(m.name, m.dataDefaults());
+    instances.set(m.name, new Map());
+  }
+
+  const activeEffects = new Map<number, ActiveEffect>();
+  const effectQueues = new Map<string, Array<() => void>>();
+  const activeResources = new Map<string, ActiveResource>(); // `${resName}::${instKey}::${key}`
+
+  const propertyTriggerCount = new Map<string, number>();
+  for (const m of spec.machines) {
+    for (const name of m.properties) propertyTriggerCount.set(name, 0);
+  }
+
+  const queue: QueuedEvent[] = [];
+  let draining = false;
+
+  const unsubBus = bus.subscribe((fact, payload) => {
+    enqueue(fact, payload);
+  });
+
+  function pureForMachine(machineName: string): Record<string, unknown> {
+    if (!multiMachine) return pure;
+    return asRecord(pure[machineName]);
+  }
+
+  function projectState(inst: MachineInstance): Record<string, unknown> {
+    const leaf = inst.stack[inst.stack.length - 1];
+    const merged: Record<string, unknown> = { state: leaf ? leaf.path : '' };
+    for (const node of inst.stack) {
+      for (const [k, v] of Object.entries(node.fields)) {
+        merged[k] = v;
+      }
+    }
+    return merged;
+  }
+
+  function writeBackState(mspec: SpecMachine, inst: MachineInstance, projected: Record<string, unknown>) {
+    for (const node of inst.stack) {
+      const smeta = mspec.states[node.path];
+      if (!smeta) continue;
+      for (const f of smeta.ownFields) {
+        if (f in projected) {
+          node.fields[f] = projected[f];
+        }
+      }
+    }
+  }
+
+  function activeNodeFor(inst: MachineInstance, statePath: string): ActiveNode | undefined {
+    return inst.stack.find((n) => n.path === statePath);
+  }
+
+  function isStateActive(inst: MachineInstance, scopeState: string | null): number | null {
+    if (!scopeState) return inst.stack[0]?.activationId ?? 0;
+    const node = activeNodeFor(inst, scopeState);
+    return node ? node.activationId : null;
+  }
+
+  function snapshot(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    if (spec.machines.length === 1) {
+      const m = spec.machines[0];
+      out.data = cloneSnapshot(machineData.get(m.name) ?? {});
+    }
+    for (const m of spec.machines) {
+      const mInsts = instances.get(m.name)!;
+      if (m.eachKey) {
+        const rec: Record<string, unknown> = {};
+        for (const [k, inst] of mInsts.entries()) {
+          rec[k] = cloneSnapshot(projectState(inst));
+        }
+        out[m.name] = rec;
+      } else {
+        const inst = mInsts.get('__singleton__');
+        out[m.name] = inst ? cloneSnapshot(projectState(inst)) : {};
+      }
+      if (multiMachine) {
+        out[`${m.name}Data`] = cloneSnapshot(machineData.get(m.name) ?? {});
+      }
+    }
+    return out;
+  }
+
+  function isFenceValid(fence?: EventFence): boolean {
+    if (!fence) return true;
+    if (fence.activationId !== undefined) {
+      const mInsts = fence.machineName ? instances.get(fence.machineName) : undefined;
+      const inst = mInsts && fence.instanceKey ? mInsts.get(fence.instanceKey) : undefined;
+      if (!inst || !inst.stack.some((n) => n.activationId === fence.activationId)) {
+        return false;
+      }
+    }
+    if (fence.launchId !== undefined && !activeEffects.has(fence.launchId)) return false;
+    if (fence.handleId !== undefined) {
+      let alive = false;
+      for (const r of activeResources.values()) {
+        if (r.handleId === fence.handleId && !r.revoked) {
+          alive = true;
+          break;
+        }
+      }
+      if (!alive) return false;
+    }
+    return true;
+  }
+
+  function enqueue(type: string, payload: Record<string, unknown>, fence?: EventFence) {
+    if (disposed) return;
+    queue.push({ type, payload, fence });
+    if (draining) return;
+    draining = true;
+    try {
+      while (!disposed && queue.length > 0) {
+        const item = queue.shift()!;
+        if (!isFenceValid(item.fence)) continue;
+        processEvent(item.type, item.payload, item.fence);
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
+  function cancelNodeTimers(inst: MachineInstance, statePath: string, activationId: number) {
+    const keep: ActiveTimer[] = [];
+    for (const tm of inst.timers) {
+      if (tm.statePath === statePath && tm.activationId === activationId) {
+        tm.cancel();
+      } else {
+        keep.push(tm);
+      }
+    }
+    inst.timers = keep;
+  }
+
+  function abortEffectsInNode(machineName: string, instanceKey: string, statePath: string, activationId: number) {
+    for (const [lid, fx] of Array.from(activeEffects.entries())) {
+      if (
+        fx.machineName === machineName &&
+        fx.instanceKey === instanceKey &&
+        fx.scopeState === statePath &&
+        fx.activationId === activationId
+      ) {
+        activeEffects.delete(lid);
+        fx.controller.abort();
+      }
+    }
+    const prefix = `${machineName}::${instanceKey}::${statePath}::${activationId}::`;
+    for (const qk of Array.from(effectQueues.keys())) {
+      if (qk.startsWith(prefix)) effectQueues.delete(qk);
+    }
+  }
+
+  function teardownResource(handle: ActiveResource) {
+    handle.revoked = true;
+    handle.controller.abort();
+    if (handle.cleanup) {
+      const fn = handle.cleanup;
+      handle.cleanup = null;
+      void Promise.resolve(fn()).catch((err) => {
+        console.warn('[machine] resource cleanup failed:', err);
+      });
+    }
+  }
+
+  function abortResourcesInNode(machineName: string, instanceKey: string, statePath: string, activationId: number) {
+    for (const [rk, res] of Array.from(activeResources.entries())) {
+      if (
+        res.machineName === machineName &&
+        res.instanceKey === instanceKey &&
+        res.scopeState === statePath &&
+        res.activationId === activationId
+      ) {
+        activeResources.delete(rk);
+        teardownResource(res);
+      }
+    }
+  }
+
+  const viewCache = new Map<string, unknown>();
+
+  function evalViewRaw(viewName: string): unknown {
+    const vmeta = spec.views.find((v) => v.name === viewName);
+    if (!vmeta) return null;
+    const fn = getHandler(pure.views, viewName);
+    if (!fn) return null;
+    const mname = vmeta.machine ?? spec.machines[0]?.name;
+    if (!mname) return null;
+    const mspec = machineMap.get(mname);
+    if (!mspec) return null;
+    const data = machineData.get(mname) ?? {};
+    const mInsts = instances.get(mname)!;
+    if (mspec.eachKey) {
+      const rec: Record<string, unknown> = {};
+      for (const [k, inst] of mInsts.entries()) {
+        rec[k] = projectState(inst);
+      }
+      return callFn(fn, rec, data);
+    }
+    const inst = mInsts.get('__singleton__');
+    if (!inst) return null;
+    if (vmeta.state && !activeNodeFor(inst, vmeta.state)) return null;
+    return callFn(fn, projectState(inst), data);
+  }
+
+  function evalView(viewName: string): unknown {
+    if (viewCache.has(viewName)) return viewCache.get(viewName);
+    const val = evalViewRaw(viewName);
+    viewCache.set(viewName, val);
+    return val;
+  }
+
+  function reconcileResources() {
+    for (const rmeta of spec.resources) {
+      const targetMachine = rmeta.inMachine ?? spec.machines[0]?.name ?? null;
+      const mspec = targetMachine ? machineMap.get(targetMachine) : undefined;
+      const targetInsts: MachineInstance[] = [];
+      if (targetMachine && mspec) {
+        const mInsts = instances.get(targetMachine)!;
+        for (const inst of mInsts.values()) {
+          if (isStateActive(inst, rmeta.inState) !== null) {
+            targetInsts.push(inst);
+          }
+        }
+      }
+
+      const desiredEntries: Array<{
+        rk: string;
+        key: string;
+        item: unknown;
+        inst: MachineInstance | null;
+        actId: number;
+      }> = [];
+
+      if (targetInsts.length > 0) {
+        for (const inst of targetInsts) {
+          const actId = isStateActive(inst, rmeta.inState) ?? 0;
+          if (rmeta.eachView) {
+            const list = evalViewRaw(rmeta.eachView);
+            if (Array.isArray(list)) {
+              for (const item of list) {
+                const key = resourceKeyOf(item);
+                desiredEntries.push({
+                  rk: `${rmeta.name}::${inst.instanceKey}::${key}`,
+                  key,
+                  item,
+                  inst,
+                  actId,
+                });
+              }
+            }
+          } else {
+            const key = inst.instanceKey;
+            desiredEntries.push({
+              rk: `${rmeta.name}::${inst.instanceKey}::__singleton__`,
+              key,
+              item: mspec?.eachKey ? inst.instanceKey : undefined,
+              inst,
+              actId,
+            });
+          }
+        }
+      } else if (!rmeta.inState) {
+        if (rmeta.eachView) {
+          const list = evalView(rmeta.eachView);
+          if (Array.isArray(list)) {
+            for (const item of list) {
+              const key = resourceKeyOf(item);
+              desiredEntries.push({
+                rk: `${rmeta.name}::__singleton__::${key}`,
+                key,
+                item,
+                inst: null,
+                actId: 0,
+              });
+            }
+          }
+        } else {
+          desiredEntries.push({
+            rk: `${rmeta.name}::__singleton__::__singleton__`,
+            key: '__singleton__',
+            item: undefined,
+            inst: null,
+            actId: 0,
+          });
+        }
+      }
+
+      const desiredKeys = new Set(desiredEntries.map((d) => d.rk));
+
+      for (const [rk, handle] of Array.from(activeResources.entries())) {
+        if (handle.resourceName === rmeta.name && !desiredKeys.has(rk)) {
+          activeResources.delete(rk);
+          teardownResource(handle);
+        }
+      }
+
+      for (const { rk, key, item, inst, actId } of desiredEntries) {
+        if (activeResources.has(rk)) continue;
+        const impl = getHandler(io.resources, rmeta.name);
+        if (!impl) continue;
+
+        const handleId = nextHandleId++;
+        const controller = new AbortController();
+        const instKey = inst?.instanceKey ?? '__singleton__';
+        const handle: ActiveResource = {
+          handleId,
+          resourceName: rmeta.name,
+          key,
+          machineName: targetMachine,
+          instanceKey: instKey,
+          scopeState: rmeta.inState,
+          activationId: actId,
+          controller,
+          revoked: false,
+        };
+        activeResources.set(rk, handle);
+
+        const eachKeyField = mspec?.eachKey ?? null;
+        const emit: Record<string, (...args: unknown[]) => void> = {};
+        for (const em of rmeta.emits) {
+          emit[em.name] = (...args: unknown[]) => {
+            if (handle.revoked || disposed) return;
+            const payload = packArgs(em.fields, args);
+            if (rmeta.eachView) payload.key = key;
+            if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
+            enqueue(`${rmeta.name}.${em.name}`, payload, { handleId });
+          };
+        }
+
+        const scopedPorts: Record<string, unknown> = {};
+        for (const u of rmeta.uses) {
+          if (u in ports) scopedPorts[u] = ports[u];
+        }
+        const ctx: Record<string, unknown> = { ...scopedPorts, signal: controller.signal, emit };
+        const started = callFn(impl, item, ctx);
+        if (typeof started === 'function') {
+          const cleanupFn = started as ResourceCleanup;
+          if (handle.revoked || disposed) {
+            void Promise.resolve(cleanupFn()).catch((err) => {
+              console.warn('[machine] sync resource cleanup failed:', err);
+            });
+          } else {
+            handle.cleanup = cleanupFn;
+          }
+        } else if (isPromiseLike(started)) {
+          void Promise.resolve(started).then((cleanupFn) => {
+            if (typeof cleanupFn === 'function') {
+              const fn = cleanupFn as ResourceCleanup;
+              if (handle.revoked || disposed) {
+                void Promise.resolve(fn()).catch((err) => {
+                  console.warn('[machine] async resource cleanup failed:', err);
+                });
+              } else {
+                handle.cleanup = fn;
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+
+  function triggerEffects(
+    triggerKey: string,
+    evPayload: Record<string, unknown>,
+    specificInst?: { machineName: string; inst: MachineInstance },
+  ) {
+    for (const emeta of spec.effects) {
+      if (!emeta.triggers.includes(triggerKey)) continue;
+      const mname = emeta.inMachine ?? spec.machines[0]?.name ?? null;
+      if (specificInst) {
+        if (mname && mname !== specificInst.machineName) continue;
+        const actId = isStateActive(specificInst.inst, emeta.inState);
+        if (actId === null) continue;
+        launchEffect(emeta, evPayload, specificInst.machineName, specificInst.inst, actId);
+        continue;
+      }
+      if (!mname) continue;
+      const mspec = machineMap.get(mname);
+      const mInsts = instances.get(mname)!;
+      if (mspec?.eachKey) {
+        const rawKey = evPayload[mspec.eachKey];
+        if (typeof rawKey === 'string' || typeof rawKey === 'number') {
+          const inst = mInsts.get(String(rawKey));
+          if (inst) {
+            const actId = isStateActive(inst, emeta.inState);
+            if (actId !== null) launchEffect(emeta, evPayload, mname, inst, actId);
+          }
+        } else {
+          for (const inst of mInsts.values()) {
+            const actId = isStateActive(inst, emeta.inState);
+            if (actId !== null) launchEffect(emeta, evPayload, mname, inst, actId);
+          }
+        }
+      } else {
+        const inst = mInsts.get('__singleton__');
+        if (!inst) continue;
+        const actId = isStateActive(inst, emeta.inState);
+        if (actId === null) continue;
+        launchEffect(emeta, evPayload, mname, inst, actId);
+      }
+    }
+  }
+
+  function launchEffect(
+    emeta: SpecEffect,
+    evPayload: Record<string, unknown>,
+    machineName: string,
+    inst: MachineInstance,
+    actId: number,
+  ) {
+    const impl = getHandler(io.effects, emeta.name);
+    if (!impl) return;
+    const scopeState = emeta.inState;
+    const instKey = inst.instanceKey;
+    const conc = emeta.concurrency;
+
+    const concKey =
+      conc.kind === 'leading_by' || conc.kind === 'queue_by'
+        ? String(evPayload[conc.field] ?? '')
+        : '__default__';
+
+    if (conc.kind === 'latest') {
+      for (const [lid, fx] of Array.from(activeEffects.entries())) {
+        if (
+          fx.effectName === emeta.name &&
+          fx.machineName === machineName &&
+          fx.instanceKey === instKey &&
+          fx.activationId === actId
+        ) {
+          activeEffects.delete(lid);
+          fx.controller.abort();
+        }
+      }
+    } else if (conc.kind === 'leading' || conc.kind === 'leading_by') {
+      for (const fx of activeEffects.values()) {
+        if (
+          fx.effectName === emeta.name &&
+          fx.machineName === machineName &&
+          fx.instanceKey === instKey &&
+          fx.activationId === actId &&
+          fx.concKey === concKey
+        ) {
+          return;
+        }
+      }
+    } else if (conc.kind === 'queue_by') {
+      const qKey = `${machineName}::${instKey}::${scopeState ?? ''}::${actId}::${emeta.name}::${concKey}`;
+      const busy = Array.from(activeEffects.values()).some(
+        (fx) =>
+          fx.effectName === emeta.name &&
+          fx.machineName === machineName &&
+          fx.instanceKey === instKey &&
+          fx.activationId === actId &&
+          fx.concKey === concKey,
+      );
+      if (busy) {
+        const q = effectQueues.get(qKey) ?? [];
+        q.push(() => {
+          if (!disposed && isStateActive(inst, scopeState) === actId) {
+            runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey);
+          }
+        });
+        effectQueues.set(qKey, q);
+        return;
+      }
+      runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey);
+      return;
+    }
+
+    runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, null);
+  }
+
+  function runEffectNow(
+    emeta: SpecEffect,
+    evPayload: Record<string, unknown>,
+    machineName: string,
+    inst: MachineInstance,
+    actId: number,
+    scopeState: string | null,
+    concKey: string,
+    qKey: string | null,
+  ) {
+    const impl = getHandler(io.effects, emeta.name);
+    if (!impl) return;
+    const mspec = machineMap.get(machineName);
+    const eachKeyField = mspec?.eachKey ?? null;
+    const instKey = inst.instanceKey;
+
+    const launchId = nextLaunchId++;
+    const controller = new AbortController();
+    activeEffects.set(launchId, {
+      launchId,
+      effectName: emeta.name,
+      machineName,
+      instanceKey: instKey,
+      scopeState,
+      activationId: actId,
+      controller,
+      concKey,
+    });
+
+    const emit: Record<string, (...args: unknown[]) => void> = {};
+    for (const em of emeta.emits) {
+      emit[em.name] = (...args: unknown[]) => {
+        if (!activeEffects.has(launchId) || disposed) return;
+        const payload = packArgs(em.fields, args);
+        if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
+        enqueue(`${emeta.name}.${em.name}`, payload, { launchId });
+      };
+    }
+
+    const scopedPorts: Record<string, unknown> = {};
+    for (const u of emeta.uses) {
+      if (u in ports) scopedPorts[u] = ports[u];
+    }
+    const ctx: Record<string, unknown> = {
+      ...scopedPorts,
+      signal: controller.signal,
+      ok: (...args: unknown[]): EffectResult => ({ __effect: emeta.name, __kind: 'ok', args }),
+      fail: (...args: unknown[]): EffectResult => ({ __effect: emeta.name, __kind: 'fail', args }),
+      emit,
+    };
+
+    const arg =
+      emeta.triggers.some((t) => t.startsWith('enter:')) && Object.keys(evPayload).length === 0
+        ? cloneSnapshot({
+            ...projectState(inst),
+            ...(eachKeyField && instKey !== '__singleton__' ? { [eachKeyField]: instKey } : {}),
+          })
+        : evPayload;
+
+    void Promise.resolve(callFn(impl, arg, ctx))
+      .then((raw) => {
+        if (!activeEffects.has(launchId) || disposed) return;
+        const res = isPlainObject(raw) ? (raw as unknown as EffectResult) : null;
+        if (res && res.__effect !== emeta.name) {
+          throw new Error(`[${spec.name}] Effect '${emeta.name}' returned foreign result from '${res.__effect}'`);
+        }
+        const isOk = res?.__kind === 'ok';
+        const payload = isOk
+          ? packArgs(emeta.okFields, res.args)
+          : packArgs(emeta.failFields, res?.args ?? ['effect failed']);
+        if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
+        const evName = isOk ? `${emeta.name}.ok` : `${emeta.name}.fail`;
+        enqueue(evName, payload, { launchId });
+      })
+      .finally(() => {
+        activeEffects.delete(launchId);
+        if (qKey) {
+          const q = effectQueues.get(qKey);
+          if (q && q.length > 0) {
+            const nextRun = q.shift()!;
+            if (q.length === 0) effectQueues.delete(qKey);
+            nextRun();
+          }
+        }
+      });
+  }
+
+  function exitStackTo(mspec: SpecMachine, inst: MachineInstance, targetDepth: number) {
+    const mpure = pureForMachine(mspec.name);
+    const data = machineData.get(mspec.name) ?? {};
+    while (inst.stack.length > targetDepth) {
+      const node = inst.stack[inst.stack.length - 1];
+      const smeta = mspec.states[node.path];
+
+      cancelNodeTimers(inst, node.path, node.activationId);
+      abortEffectsInNode(mspec.name, inst.instanceKey, node.path, node.activationId);
+      abortResourcesInNode(mspec.name, inst.instanceKey, node.path, node.activationId);
+
+      if (smeta) {
+        const projected = projectState(inst);
+        for (const hname of smeta.onExitHooks) {
+          const hfn = getHandler(mpure.hooks, hname);
+          if (hfn) {
+            callFn(hfn, projected, data);
+            writeBackState(mspec, inst, projected);
+          }
+        }
+        for (const pub of smeta.onExitPub) {
+          const payload: Record<string, unknown> = {};
+          for (const a of pub.args) payload[a] = projected[a];
+          if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+            payload[mspec.eachKey] = inst.instanceKey;
+          }
+          bus.publish(pub.fact, payload);
+        }
+      }
+      inst.stack.pop();
+    }
+  }
+
+  function enterNodes(
+    mspec: SpecMachine,
+    inst: MachineInstance,
+    chain: readonly string[],
+    startIdx: number,
+    inputFields: Record<string, unknown>,
+  ) {
+    const mpure = pureForMachine(mspec.name);
+    const data = machineData.get(mspec.name) ?? {};
+    const entered: Array<{ path: string; actId: number }> = [];
+
+    for (let i = startIdx; i < chain.length; i++) {
+      const path = chain[i];
+      const smeta = mspec.states[path];
+      if (!smeta) continue;
+      const defaults = smeta.defaults();
+      const ownFields: Record<string, unknown> = { ...defaults };
+      for (const f of smeta.ownFields) {
+        if (f in inputFields) ownFields[f] = inputFields[f];
+      }
+      const actId = nextActivationId++;
+      inst.stack.push({ path, activationId: actId, fields: ownFields });
+      entered.push({ path, actId });
+
+      const projected = projectState(inst);
+      for (const hname of smeta.onEnterHooks) {
+        const hfn = getHandler(mpure.hooks, hname);
+        if (hfn) {
+          callFn(hfn, projected, data);
+          writeBackState(mspec, inst, projected);
+        }
+      }
+      for (const pub of smeta.onEnterPub) {
+        const payload: Record<string, unknown> = {};
+        for (const a of pub.args) payload[a] = projected[a];
+        if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+          payload[mspec.eachKey] = inst.instanceKey;
+        }
+        bus.publish(pub.fact, payload);
+      }
+
+      for (const tm of smeta.timers) {
+        let ms: number | null = null;
+        if (tm.delay.kind === 'fixed') {
+          ms = tm.delay.ms;
+        } else {
+          const fn = getHandler(mpure.timers, tm.delay.fnName);
+          if (fn) {
+            const raw = callFn(fn, projectState(inst), data);
+            if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+              ms = raw;
+            }
+          }
+        }
+        if (ms !== null) {
+          const cancel = clock.setTimeout(() => {
+            const p: Record<string, unknown> = {};
+            if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+              p[mspec.eachKey] = inst.instanceKey;
+            }
+            enqueue(tm.key, p, {
+              machineName: mspec.name,
+              instanceKey: inst.instanceKey,
+              activationId: actId,
+            });
+          }, ms);
+          inst.timers.push({ statePath: path, activationId: actId, cancel });
+        }
+      }
+    }
+
+    // Trigger `enter:<state>` and `enter:<machine>.<state>` effects AFTER full leaf stack is entered
+    for (const { path } of entered) {
+      triggerEffects(`enter:${path}`, {}, { machineName: mspec.name, inst });
+      triggerEffects(`enter:${mspec.name}.${path}`, {}, { machineName: mspec.name, inst });
+    }
+  }
+
+  function transitionInstance(
+    mspec: SpecMachine,
+    inst: MachineInstance,
+    targetPath: string,
+    fields: Record<string, unknown>,
+  ) {
+    const targetChain = descendToLeaf(mspec, targetPath);
+    const curChain = inst.stack.map((n) => n.path);
+
+    let lca = 0;
+    const selfIdx = curChain.indexOf(targetPath);
+    if (selfIdx !== -1) {
+      // External self-transition or ancestor self-transition: exit targetPath and below, then re-enter!
+      lca = selfIdx;
+    } else {
+      while (lca < curChain.length && lca < targetChain.length && curChain[lca] === targetChain[lca]) {
+        lca++;
+      }
+    }
+
+    exitStackTo(mspec, inst, lca);
+    enterNodes(mspec, inst, targetChain, lca, fields);
+    reconcileResources();
+  }
+
+  function bootstrapInstance(mspec: SpecMachine, instanceKey: string): MachineInstance {
+    const inst: MachineInstance = {
+      machineName: mspec.name,
+      instanceKey,
+      stack: [],
+      timers: [],
+    };
+    instances.get(mspec.name)!.set(instanceKey, inst);
+    if (mspec.initialState) {
+      const chain = descendToLeaf(mspec, mspec.initialState);
+      enterNodes(mspec, inst, chain, 0, {});
+    }
+    return inst;
+  }
+
+  function makeNextBuilders(allowedTargets: readonly string[]): Record<string, unknown> {
+    const next: Record<string, unknown> = {};
+    for (const t of allowedTargets) {
+      if (t === 'stay') {
+        next.stay = (): TransitionDecision => ({ __target: 'stay' });
+      } else {
+        const fn = (fields: Record<string, unknown> = {}): TransitionDecision => ({ __target: t, fields });
+        next[t] = fn;
+        // Also expose short leaf alias if unambiguous (e.g. `waitingApproval` for `running.waitingApproval`)
+        const leaf = t.includes('.') ? t.slice(t.lastIndexOf('.') + 1) : t;
+        if (!(leaf in next)) next[leaf] = fn;
+      }
+    }
+    return next;
+  }
+
+  function parseDecision(raw: unknown, allowedTargets: readonly string[]): TransitionDecision | null {
+    if (!isPlainObject(raw) || typeof raw.__target !== 'string') return null;
+    if (!allowedTargets.includes(raw.__target)) {
+      throw new Error(
+        `[${spec.name}] Undeclared transition target '${raw.__target}' (allowed: ${allowedTargets.join(', ')})`,
+      );
+    }
+    return {
+      __target: raw.__target,
+      fields: isPlainObject(raw.fields) ? raw.fields : {},
+    };
+  }
+
+  function checkProperties(before: Record<string, unknown>, after: Record<string, unknown>, ev: Record<string, unknown>) {
+    if (!enforceProperties) return;
+    for (const m of spec.machines) {
+      const mpure = pureForMachine(m.name);
+      for (const propName of m.properties) {
+        const fn = getHandler(mpure.properties, propName);
+        if (!fn) continue;
+        const result = callFn(fn, before, after, ev);
+        if (result === false) {
+          throw new Error(`[${spec.name}] Property violated: "${propName}" on event "${String(ev.type)}"`);
+        }
+        if (result === true) {
+          propertyTriggerCount.set(propName, (propertyTriggerCount.get(propName) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  function resolveAutoBind(
+    autoBind: SpecAutoBind | undefined,
+    fallbackTarget: string,
+    payload: Record<string, unknown>,
+    prevProjected: Record<string, unknown>,
+  ): TransitionDecision {
+    if (!autoBind) {
+      return { __target: fallbackTarget, fields: payload };
+    }
+    if (autoBind.target === 'stay') {
+      return { __target: 'stay' };
+    }
+    const fields: Record<string, unknown> = {};
+    for (const arg of autoBind.args) {
+      fields[arg] = arg in payload ? payload[arg] : prevProjected[arg];
+    }
+    return { __target: autoBind.target, fields };
+  }
+
+  function stepMachineInstance(
+    mspec: SpecMachine,
+    inst: MachineInstance,
+    type: string,
+    payload: Record<string, unknown>,
+    stamped: Record<string, unknown>,
+    fence?: EventFence,
+  ) {
+    const mpure = pureForMachine(mspec.name);
+    const data = machineData.get(mspec.name) ?? {};
+    const prevProjected = projectState(inst);
+
+    // 1. Timer match on exact fenced node
+    if (fence?.activationId !== undefined && type.startsWith('after:')) {
+      const node = inst.stack.find((n) => n.activationId === fence.activationId);
+      const smeta = node ? mspec.states[node.path] : undefined;
+      const timer = smeta?.timers.find((t) => t.key === type);
+      if (node && timer) {
+        const handler = getHandler(mpure[node.path], type);
+        const next = makeNextBuilders(timer.targets);
+        const raw = handler
+          ? callFn(handler, projectState(inst), stamped, next)
+          : resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected);
+        const res = parseDecision(raw, timer.targets);
+        if (res && res.__target !== 'stay') {
+          transitionInstance(mspec, inst, res.__target, res.fields ?? {});
+        }
+      }
+      return;
+    }
+
+    // 2. Bubble from leaf state up through ancestors to machine root (first match wins!)
+    let matched: SpecTransition | undefined;
+    let scopeKey = 'root';
+    for (let i = inst.stack.length - 1; i >= 0; i--) {
+      const p = inst.stack[i].path;
+      const smeta = mspec.states[p];
+      const found = smeta?.transitions.find((t) => t.events.includes(type));
+      if (found) {
+        matched = found;
+        scopeKey = p;
+        break;
+      }
+    }
+    if (!matched) {
+      matched = mspec.rootTransitions.find((t) => t.events.includes(type));
+      scopeKey = 'root';
+    }
+
+    if (matched) {
+      const handler = getHandler(mpure[scopeKey], type);
+      if (matched.targets.length === 0) {
+        const projected = projectState(inst);
+        if (handler) {
+          callFn(handler, projected, stamped, data);
+          writeBackState(mspec, inst, projected);
+        }
+        reconcileResources();
+      } else {
+        const next = makeNextBuilders(matched.targets);
+        const raw = handler
+          ? callFn(handler, projectState(inst), stamped, next)
+          : resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected);
+        const res = parseDecision(raw, matched.targets);
+        if (res && res.__target !== 'stay') {
+          const ep = matched.emitPubs.find((x) => x.target === res.__target);
+          transitionInstance(mspec, inst, res.__target, res.fields ?? {});
+          if (ep) {
+            const p: Record<string, unknown> = {};
+            for (const a of ep.args) p[a] = payload[a] ?? prevProjected[a];
+            if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+              p[mspec.eachKey] = inst.instanceKey;
+            }
+            bus.publish(`${spec.name}/${ep.fact}`, p);
+          }
+        }
+      }
+    }
+  }
+
+  function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
+    const before = snapshot();
+    const stamped: Record<string, unknown> = { type, ...payload, $id: `${spec.name}-${++seq}`, $at: clock.now() };
+
+    for (const mspec of spec.machines) {
+      if (fence?.machineName && fence.machineName !== mspec.name) continue;
+      const mInsts = instances.get(mspec.name)!;
+      if (mspec.eachKey) {
+        const rawKey = payload[mspec.eachKey];
+        if (typeof rawKey === 'string' || typeof rawKey === 'number') {
+          const k = String(rawKey);
+          const inst = mInsts.get(k) ?? bootstrapInstance(mspec, k);
+          stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+        } else {
+          // Unkeyed broadcast event (e.g. hubClient/left) routes to all active instances!
+          for (const inst of Array.from(mInsts.values())) {
+            stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+          }
+        }
+      } else {
+        const inst = mInsts.get('__singleton__');
+        if (inst) {
+          stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+        }
+      }
+    }
+
+    if (!type.startsWith('after:')) {
+      triggerEffects(type, payload);
+    }
+    const after = snapshot();
+    cachedSnapshot = after;
+    viewCache.clear();
+    checkProperties(before, after, stamped);
+    if (opts.onEvent) {
+      opts.onEvent(stamped, after);
+    }
+    for (const fn of subscribers) fn();
+  }
+
+  const subscribers = new Set<() => void>();
+
+  // Bootstrap all singleton machines
+  for (const m of spec.machines) {
+    if (!m.eachKey) {
+      bootstrapInstance(m, '__singleton__');
+    }
+  }
+  reconcileResources();
+  viewCache.clear();
+  let cachedSnapshot: Record<string, unknown> = snapshot();
+
+  const allowedIn = new Set(spec.inFacts);
+
+  return {
+    getState: () => snapshot(),
+    getSnapshot: () => cachedSnapshot,
+    subscribe(listener: () => void) {
+      subscribers.add(listener);
+      return () => {
+        subscribers.delete(listener);
+      };
+    },
+    dispatch(name: string, payload: Record<string, unknown> = {}) {
+      if (!allowedIn.has(name)) {
+        throw new Error(`[${spec.name}] Undeclared 'in' fact '${name}'`);
+      }
+      enqueue(name, payload);
+    },
+    evalView,
+    propertyStats: () => Object.fromEntries(propertyTriggerCount.entries()),
+    dispose() {
+      disposed = true;
+      subscribers.clear();
+      unsubBus();
+      for (const mInsts of instances.values()) {
+        for (const inst of mInsts.values()) {
+          for (const tm of inst.timers) tm.cancel();
+          inst.timers = [];
+        }
+      }
+      for (const fx of activeEffects.values()) fx.controller.abort();
+      activeEffects.clear();
+      for (const r of activeResources.values()) teardownResource(r);
+      activeResources.clear();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Chaos Fuzzer + Mutation-Based Anti-Vacuity Verifier (`machine verify`)
+// ---------------------------------------------------------------------------
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function mutateSnapshotVariants(
+  snap: Record<string, unknown>,
+  ev: Record<string, unknown>,
+): Array<Record<string, unknown>> {
+  const variants: Array<Record<string, unknown>> = [];
+  const evStrings = Object.entries(ev)
+    .filter(([k, v]) => k !== 'type' && k !== '$id' && typeof v === 'string' && v.length > 0)
+    .map(([, v]) => v as string);
+
+  for (const [topKey, topVal] of Object.entries(snap)) {
+    if (!isPlainObject(topVal)) continue;
+    for (const [k, v] of Object.entries(topVal)) {
+      if (k === 'state') {
+        const vs = cloneSnapshot(snap);
+        (vs[topKey] as Record<string, unknown>).state = '__mutated_state__';
+        variants.push(vs);
+        continue;
+      }
+      if (Array.isArray(v)) {
+        const v1 = cloneSnapshot(snap);
+        const rec1 = v1[topKey] as Record<string, unknown>;
+        rec1[k] = v.length > 0 ? v.slice(1) : ['__mutated_item__'];
+        variants.push(v1);
+        const v2 = cloneSnapshot(snap);
+        const rec2 = v2[topKey] as Record<string, unknown>;
+        rec2[k] = [...v, evStrings[0] ?? '__mutated_extra__'];
+        variants.push(v2);
+        for (const s of evStrings.slice(1, 3)) {
+          const vs = cloneSnapshot(snap);
+          (vs[topKey] as Record<string, unknown>)[k] = [...v, s];
+          variants.push(vs);
+        }
+      } else if (typeof v === 'boolean') {
+        const v1 = cloneSnapshot(snap);
+        (v1[topKey] as Record<string, unknown>)[k] = !v;
+        variants.push(v1);
+      } else if (typeof v === 'string' || v === null) {
+        const v1 = cloneSnapshot(snap);
+        (v1[topKey] as Record<string, unknown>)[k] = v === '__mutated__' ? '' : '__mutated__';
+        variants.push(v1);
+      } else if (typeof v === 'number') {
+        const v1 = cloneSnapshot(snap);
+        (v1[topKey] as Record<string, unknown>)[k] = v + 999;
+        variants.push(v1);
+      } else if (isPlainObject(v)) {
+        const v1 = cloneSnapshot(snap);
+        const m = { ...(v as Record<string, unknown>), __mutated_key__: ['__mutated__'] };
+        (v1[topKey] as Record<string, unknown>)[k] = m;
+        variants.push(v1);
+      }
+    }
+  }
+  return variants;
+}
+
+export interface VerifyContextOptions {
+  readonly steps?: number;
+  readonly seed?: number;
+  readonly io?: object;
+  readonly ports?: Readonly<Record<string, unknown>>;
+  readonly step: (
+    rng: () => number,
+    rt: RuntimeInstance,
+    bus: ContextBus,
+    clock: ClockPort & { advance(ms: number): void },
+  ) => void;
+  readonly checkVacuity?: boolean;
+  readonly requiredStates?: readonly string[];
+}
+
+export interface VerifyContextReport {
+  readonly context: string;
+  readonly steps: number;
+  readonly seed: number;
+  readonly visitedStates: readonly string[];
+  readonly propertyChecks: Readonly<Record<string, number>>;
+  readonly propertyMutationCatches: Readonly<Record<string, number>>;
+}
+
+export async function verifyContext(
+  spec: RuntimeSpec,
+  pure: object,
+  opts: VerifyContextOptions,
+): Promise<VerifyContextReport> {
+  const steps = opts.steps ?? 500;
+  const seed = opts.seed ?? 1337;
+  const checkVacuity = opts.checkVacuity ?? true;
+  const rng = mulberry32(seed);
+  const clock = createFakeClock(1_000_000);
+  const bus = createContextBus();
+  const visitedStates = new Set<string>();
+  const propertyChecks: Record<string, number> = {};
+  const propertyMutationCatches: Record<string, number> = {};
+  const pureRec = asRecord(pure);
+  const multi = spec.machines.length > 1;
+
+  for (const m of spec.machines) {
+    for (const p of m.properties) {
+      propertyChecks[p] = 0;
+      propertyMutationCatches[p] = 0;
+    }
+  }
+
+  let prevSnap: Record<string, unknown> | null = null;
+  const history: string[] = [];
+
+  function recordStates(snap: Record<string, unknown>) {
+    for (const m of spec.machines) {
+      const val = snap[m.name];
+      if (!isPlainObject(val)) continue;
+      if (m.eachKey) {
+        for (const instVal of Object.values(val)) {
+          if (isPlainObject(instVal) && typeof instVal.state === 'string') {
+            visitedStates.add(`${m.name}.${instVal.state}`);
+          }
+        }
+      } else if (typeof val.state === 'string') {
+        visitedStates.add(`${m.name}.${val.state}`);
+      }
+    }
+  }
+
+  const rt = createContextRuntime(spec, {
+    pure,
+    io: opts.io,
+    ports: opts.ports,
+    bus,
+    clock,
+    enforceProperties: true,
+    onEvent(ev, after) {
+      history.push(String(ev.type));
+      if (history.length > 25) history.shift();
+      recordStates(after);
+      const before = prevSnap ?? after;
+      if (checkVacuity) {
+        for (const m of spec.machines) {
+          const mpure = multi ? asRecord(pureRec[m.name]) : pureRec;
+          for (const propName of m.properties) {
+            propertyChecks[propName] = (propertyChecks[propName] ?? 0) + 1;
+            const fn = getHandler(mpure.properties, propName);
+            if (!fn) continue;
+            // Once a property has proven sensitive >= 5 times, skip extra mutation clones for speed
+            if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
+            for (const mutated of mutateSnapshotVariants(after, ev)) {
+              const res = callFn(fn, before, mutated, ev);
+              if (res === false) {
+                propertyMutationCatches[propName] = (propertyMutationCatches[propName] ?? 0) + 1;
+                break;
+              }
+            }
+          }
+        }
+      }
+      prevSnap = after;
+    },
+  });
+
+  prevSnap = rt.getState();
+  recordStates(prevSnap);
+
+  try {
+    for (let i = 0; i < steps; i++) {
+      opts.step(rng, rt, bus, clock);
+      if (i % 5 === 0) {
+        await Promise.resolve();
+      }
+    }
+    await Promise.resolve();
+  } catch (err) {
+    rt.dispose();
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `[machine verify] FAILED '${spec.name}' (seed=${seed}, recent=[${history.join(' -> ')}]): ${msg}`,
+    );
+  }
+
+  rt.dispose();
+
+  if (opts.requiredStates) {
+    for (const req of opts.requiredStates) {
+      if (!visitedStates.has(req)) {
+        throw new Error(
+          `[machine verify] '${spec.name}' never visited required state '${req}' in ${steps} steps (visited: ${Array.from(visitedStates).join(', ')})`,
+        );
+      }
+    }
+  }
+
+  if (checkVacuity) {
+    for (const [propName, catches] of Object.entries(propertyMutationCatches)) {
+      if (catches === 0) {
+        throw new Error(
+          `[machine verify] Vacuous property detected in '${spec.name}': "${propName}" passed every state mutation across ${steps} chaos steps (tautology or never exercised!)`,
+        );
+      }
+    }
+  }
+
+  return {
+    context: spec.name,
+    steps,
+    seed,
+    visitedStates: Array.from(visitedStates).sort(),
+    propertyChecks,
+    propertyMutationCatches,
+  };
+}
+
+const STRING_POOL = ['id-1', 'id-2', 'hub-a', 'host-a.example', 'host-b.example'] as const;
+
+function synthValue(schema: SpecTypeSchema, rng: () => number, depth = 0): unknown {
+  if (depth > 3) return '';
+  switch (schema.kind) {
+    case 'string':
+      return STRING_POOL[Math.floor(rng() * STRING_POOL.length)];
+    case 'bool':
+      return rng() < 0.55;
+    case 'number':
+      return Math.floor(rng() * 5);
+    case 'literal':
+      return schema.value;
+    case 'optional':
+      return rng() < 0.3 ? null : synthValue(schema.inner, rng, depth + 1);
+    case 'list': {
+      const len = Math.floor(rng() * 3);
+      const arr: unknown[] = [];
+      for (let i = 0; i < len; i++) arr.push(synthValue(schema.inner, rng, depth + 1));
+      return arr;
+    }
+    case 'map': {
+      const out: Record<string, unknown> = {};
+      if (rng() < 0.6) {
+        const k = STRING_POOL[Math.floor(rng() * STRING_POOL.length)];
+        out[k] = synthValue(schema.value, rng, depth + 1);
+      }
+      return out;
+    }
+    case 'union':
+      return schema.parts.length === 0
+        ? null
+        : synthValue(schema.parts[Math.floor(rng() * schema.parts.length)], rng, depth + 1);
+    case 'struct': {
+      const obj: Record<string, unknown> = {};
+      for (const [k, s] of Object.entries(schema.fields)) {
+        obj[k] = synthValue(s, rng, depth + 1);
+      }
+      return obj;
+    }
+  }
+}
+
+function synthFields(fields: SpecFieldSchemas | undefined, rng: () => number): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields) return out;
+  for (const [k, s] of Object.entries(fields)) {
+    out[k] = synthValue(s, rng, 0);
+  }
+  return out;
+}
+
+export interface AutoVerifyOptions {
+  readonly steps?: number;
+  readonly seed?: number;
+  readonly checkVacuity?: boolean;
+  readonly requiredStates?: readonly string[];
+}
+
+/**
+ * Zero-boilerplate deterministic chaos fuzzer + mutation anti-vacuity verifier.
+ * Synthesizes typed random `in` facts, cross-context `pub fact`s, chaotic delayed/failing/succeeding
+ * effects, resource emits, and fake-clock timer jumps purely from `spec.schemas`!
+ */
+export async function autoVerifyContext(
+  spec: RuntimeSpec,
+  pure: object,
+  opts: AutoVerifyOptions = {},
+): Promise<VerifyContextReport> {
+  const seed = opts.seed ?? 1337;
+  const steps = opts.steps ?? 1000;
+  const ioRng = mulberry32(seed ^ 0x9e3779b9);
+  const schemas = spec.schemas;
+
+  const autoEffects: Record<string, unknown> = {};
+  for (const eff of spec.effects) {
+    const effSchema = schemas?.effects[eff.name];
+    autoEffects[eff.name] = async (input: Record<string, unknown>, ctx: Record<string, unknown>) => {
+      const emitTable = asRecord(ctx.emit);
+      for (const em of eff.emits) {
+        if (ioRng() < 0.45) {
+          const fn = getHandler(emitTable, em.name);
+          if (fn) {
+            const p = synthFields(effSchema?.emits[em.name], ioRng);
+            callFn(fn, ...em.fields.map((f) => p[f]));
+          }
+        }
+      }
+      const r = ioRng();
+      if (r < 0.12) {
+        // Occasionally hang until aborted or state timer expires
+        return new Promise(() => {});
+      }
+      if (r < 0.58) {
+        const okFn = getHandler(ctx, 'ok');
+        const p = synthFields(effSchema?.ok, ioRng);
+        // Echo matching key fields (e.g. holdId / host / clientMsgId / dirPath) from input when present!
+        for (const f of eff.okFields) {
+          if (f in input && input[f] !== undefined) p[f] = input[f];
+        }
+        return okFn ? callFn(okFn, ...eff.okFields.map((f) => p[f])) : { __effect: eff.name, __kind: 'ok', args: [] };
+      }
+      const failFn = getHandler(ctx, 'fail');
+      const p = synthFields(effSchema?.fail, ioRng);
+      for (const f of eff.failFields) {
+        if (f in input && input[f] !== undefined) p[f] = input[f];
+      }
+      return failFn ? callFn(failFn, ...eff.failFields.map((f) => p[f])) : { __effect: eff.name, __kind: 'fail', args: [] };
+    };
+  }
+
+  const autoResources: Record<string, unknown> = {};
+  for (const res of spec.resources) {
+    const resSchema = schemas?.resources[res.name];
+    autoResources[res.name] = (_item: unknown, ctx: Record<string, unknown>) => {
+      const emitTable = asRecord(ctx.emit);
+      for (const em of res.emits) {
+        if (ioRng() < 0.5) {
+          const fn = getHandler(emitTable, em.name);
+          if (fn) {
+            const p = synthFields(resSchema?.emits[em.name], ioRng);
+            callFn(fn, ...em.fields.map((f) => p[f]));
+          }
+        }
+      }
+      return () => {};
+    };
+  }
+
+  const inNames = spec.inFacts;
+  const crossNames = Object.keys(schemas?.crossFacts ?? {});
+
+  return verifyContext(spec, pure, {
+    steps,
+    seed,
+    checkVacuity: opts.checkVacuity ?? true,
+    requiredStates: opts.requiredStates,
+    io: { effects: autoEffects, resources: autoResources },
+    step(rng, rt, bus, clock) {
+      const r = rng();
+      if (r < 0.14) {
+        clock.advance(rng() < 0.5 ? 200 : 10_000);
+      } else if (crossNames.length > 0 && r < 0.28) {
+        const cf = crossNames[Math.floor(rng() * crossNames.length)];
+        bus.publish(cf, synthFields(schemas?.crossFacts[cf], rng));
+      } else if (inNames.length > 0) {
+        const inf = inNames[Math.floor(rng() * inNames.length)];
+        rt.dispatch(inf, synthFields(schemas?.inFacts[inf], rng));
+      }
+    },
+  });
+}

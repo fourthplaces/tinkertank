@@ -1,0 +1,105 @@
+context hubClient (layer: domain, reaches: [net, host]) {
+  struct ChatMessage   { id: string, role: string, text: string, streaming: bool }
+  struct SurfaceInfo   { id: string, url: string, path: string, needsRelay: bool }
+  struct GraphSnapshot { rev: u64, surfaces: SurfaceInfo[] }
+  struct SavedHub      { id: string, url: string, name: string }
+  struct BannerView    { transport: "live" | "reconnecting" }
+
+  enum TranscriptOp {
+    append(id: string, at: u64, text: string, streaming: bool),
+    upsert(msg: ChatMessage),
+    remove(id: string),
+  }
+
+  enum SendError {
+    unauthorized,
+    requires_approval(ticketId: string),
+    signed_out(provider: string),
+    unconfirmed,
+  }
+
+  in hubSelected(url: string, token: string)
+  in messageSubmitted(nodeId: string, threadId: string, clientMsgId: string, text: string)
+  in threadSelected(threadId: string?)
+
+  pub fact connected(url: string)
+  pub fact left
+
+  machine session {
+    data {
+      savedHubs: SavedHub[] = []
+    }
+
+    // Root transition: applies from ANY state; exits current state (firing `on_exit`!) and aborts its scope
+    on hubSelected -> connecting
+
+    states initial disconnected {
+      disconnected(url: string = "", reason: string? = null)
+
+      connecting(url: string, token: string, attempt: u64 = 1) {
+        on connect.ok   -> active
+        on connect.fail -> retrying | disconnected
+      }
+
+      retrying(url: string, token: string, attempt: u64) {
+        after 2s -> connecting
+      }
+
+      // Leaving `active` (via `hubSelected` OR `authRevoked`) fires `on_exit emit pub left`,
+      // drops ALL fields below, and revokes every scoped effect & resource launch token!
+      active(
+        url: string,
+        token: string,
+        graph: GraphSnapshot,
+        transport: "live" | "reconnecting" = "live",
+        activeThreadId: string? = null,
+        transcripts: Map<string, ChatMessage[]> = {},
+        pending: Map<string, ChatMessage[]> = {},
+        relayUrls: Map<string, string> = {},
+      ) {
+        on_enter emit pub connected(url)
+        on_exit  emit pub left
+
+        on transcriptStream.authRevoked -> disconnected
+
+        on threadSelected
+        on messageSubmitted | sendMessage.ok | sendMessage.fail
+        on transcriptStream.snapshot | transcriptStream.patch | transcriptStream.transport
+        on surfaceRelay.ready | surfaceRelay.closed
+      }
+    }
+
+    property "entering active starts with empty transcripts and pending maps"
+    property "thread snapshot never writes into a different thread"
+  }
+
+  pub view visibleTranscript: ChatMessage[] reads session.active.{ activeThreadId, transcripts, pending }
+  pub view connectionBanner: BannerView     reads session.active.{ transport }
+  view watchedThreads: string[]             reads session.active.{ activeThreadId }
+  view neededRelays: SurfaceInfo[]          reads session.active.{ graph }
+
+  effect connect (in: connecting, concurrency: latest, uses: [net]) {
+    on   enter connecting
+    ok   (graph: GraphSnapshot)
+    fail (reason: string)
+  }
+
+  effect sendMessage (in: active, concurrency: queue_by threadId, uses: [net]) {
+    on   messageSubmitted
+    ok   (clientMsgId: string, runId: string, rev: u64)
+    fail (clientMsgId: string, reason: SendError)
+  }
+
+  // `each: view.watchedThreads` returns `string[]`; runtime auto-attaches `ev.key` (threadId) to every emit!
+  resource transcriptStream (in: active, each: view.watchedThreads, uses: [net]) {
+    emits snapshot(messages: ChatMessage[])
+        | patch(op: TranscriptOp)
+        | transport(state: "live" | "reconnecting")
+        | authRevoked(reason: string)
+  }
+
+  // `SurfaceInfo` has `id: string` -> reconciler keys handles strictly by `surf.id`!
+  resource surfaceRelay (in: active, each: view.neededRelays, uses: [host]) {
+    emits ready(url: string) | closed
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "machine-v0"
+version = "0.1.0"
+edition = "2021"
+description = "v0 parser, static checker, Samek Linear Statechart viewer, and TS emitter for .machine"
+
+[[bin]]
+name = "machine"
+path = "src/main.rs"
+
+[dependencies]

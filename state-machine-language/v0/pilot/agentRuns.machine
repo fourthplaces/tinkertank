@@ -1,0 +1,62 @@
+context agentRuns (layer: domain, allow: [hubClient], reaches: [runtime]) {
+  in runRequested(threadId: string, prompt: string)
+  in approvalResolved(threadId: string, approved: bool)
+  in runCancelled(threadId: string)
+  in workerDropped(reason: string)
+
+  // Orthogonal machine #1: global worker link with dynamic exponential backoff!
+  machine worker {
+    data {
+      hookLog: string[] = []
+    }
+    states initial ready {
+      ready {
+        on_enter markReady
+        on workerDropped -> backoff
+      }
+      backoff(attempt: u64 = 1, lastReason: string = "") {
+        after retryDelayMs -> ready
+        on workerDropped -> backoff
+      }
+    }
+  }
+
+  // Orthogonal machine #2: keyed per-thread nested HSM!
+  machine threadRun (each threadId: string) {
+    states initial idle {
+      idle {
+        on runRequested -> running
+      }
+      running(runId: string, tokens: string = "") {
+        initial streaming
+        on runCancelled -> idle
+        on hubClient/left -> idle
+        on streamRun.ok -> idle
+        on streamRun.fail -> failed
+
+        streaming {
+          on streamRun.delta
+          on streamRun.approvalNeeded -> waitingApproval
+        }
+        waitingApproval(ticketId: string) {
+          on approvalResolved -> streaming | idle
+        }
+      }
+      failed(reason: string) {
+        on runRequested -> running
+        on hubClient/left -> idle
+      }
+    }
+  }
+
+  pub view activeRunCount: u64 reads threadRun
+
+  // Scoped `in: threadRun.running` -> stays ALIVE across `streaming <-> waitingApproval`,
+  // aborts ONLY for the specific threadId that exits `running`!
+  effect streamRun (in: threadRun.running, concurrency: leading, uses: [runtime]) {
+    on enter threadRun.running
+    emits delta(chunk: string) | approvalNeeded(ticketId: string)
+    ok ()
+    fail (reason: string)
+  }
+}

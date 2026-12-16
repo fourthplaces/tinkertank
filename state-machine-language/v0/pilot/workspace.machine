@@ -1,0 +1,7 @@
+workspace mothership_fe {
+  layers [base, domain, door]
+
+  not_there_yet {
+    allow_once "hubClient" -> reaches "net" reason "legacy direct fetch until host port migration"
+  }
+}
