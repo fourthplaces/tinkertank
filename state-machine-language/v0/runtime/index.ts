@@ -2221,9 +2221,20 @@ export async function verifyContext(
       const val = snap[m.name];
       if (!isPlainObject(val)) continue;
       if (m.eachKey) {
+        const curKeys = Object.keys(val);
         for (const instVal of Object.values(val)) {
           if (isPlainObject(instVal) && typeof instVal.state === 'string') {
             visitedStates.add(`${m.name}.${instVal.state}`);
+          }
+        }
+        if (m.autoPrune && m.initialState) {
+          const prevVal = prevSnap && isPlainObject(prevSnap[m.name]) ? prevSnap[m.name] : null;
+          const hadPruned =
+            curKeys.length === 0 || (prevVal !== null && Object.keys(prevVal).some((k) => !(k in val)));
+          if (hadPruned) {
+            let leaf = m.initialState;
+            while (m.states[leaf]?.initialChild) leaf = `${leaf}.${m.states[leaf].initialChild}`;
+            visitedStates.add(`${m.name}.${leaf}`);
           }
         }
       } else if (typeof val.state === 'string') {
