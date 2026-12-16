@@ -274,7 +274,7 @@ test('autoVerifyContext anti-vacuity mutates keyed machine instance states and e
 
 test('MachineGroup 200-event flight recorder exports and deterministically replays across timers', () => {
   const clock1 = createFakeClock(10_000);
-  const group1 = createMachineGroup({ clock: clock1 });
+  const group1 = createMachineGroup({ clock: clock1, maxTraceEvents: 200 });
   const menu1 = createDropdownContext({ pure: dropdownPure, group: group1 });
 
   menu1.in.triggerClicked({ itemCount: 5 });

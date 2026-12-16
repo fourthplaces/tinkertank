@@ -454,7 +454,7 @@ export function createMachineGroup(opts?: {
 }): MachineGroup {
   const clock = opts?.clock ?? realClock;
   const rawBus = createContextBus();
-  const maxTrace = opts?.maxTraceEvents ?? 200;
+  const maxTrace = opts?.maxTraceEvents ?? 0;
   const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
   const listeners = new Set<() => void>();
   const regListeners = new Set<(name: string, rt: RuntimeInstance) => void>();
@@ -659,7 +659,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
   };
   const io = asRecord(opts.io);
-  const enforceProperties = opts.enforceProperties ?? true;
+  const enforceProperties = opts.enforceProperties ?? false;
   const hasProperties = enforceProperties && spec.machines.some((m) => m.properties.length > 0);
   const recentEvents: InspectionEventEntry[] = [];
   const MAX_RECENT_EVENTS = 50;
@@ -787,9 +787,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     return out;
   }
 
-  function propertySnapshot(): Record<string, unknown> {
+  function propertySnapshot(type: string, fence?: EventFence): Record<string, unknown> {
     const out: Record<string, unknown> = {};
+    const isTimer = type.startsWith('after:');
     for (const m of spec.machines) {
+      const couldStep =
+        (!fence?.machineName || fence.machineName === m.name) &&
+        (isTimer ||
+          (machineHandledEvents.get(m.name)?.has(type) ?? false) ||
+          Boolean(m.eachKey && m.autoPrune));
+      if (!couldStep) {
+        out[m.name] = machineStateSnaps.get(m.name) ?? {};
+        out[`${m.name}Data`] = machineDataSnaps.get(m.name) ?? {};
+        continue;
+      }
       const mInsts = instances.get(m.name)!;
       if (m.eachKey) {
         const rec: Record<string, unknown> = {};
@@ -1009,9 +1020,18 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     return val;
   }
 
-  function reconcileResources() {
+  function reconcileResources(changedMachine?: string) {
+    if (spec.resources.length === 0) return;
+    const changedViews = changedMachine !== undefined ? machineToViews.get(changedMachine) : undefined;
     for (const rmeta of spec.resources) {
       const targetMachine = rmeta.inMachine ?? spec.machines[0]?.name ?? null;
+      if (
+        changedMachine !== undefined &&
+        targetMachine !== changedMachine &&
+        (!rmeta.eachView || !(changedViews?.includes(rmeta.eachView) ?? false))
+      ) {
+        continue;
+      }
       const mspec = targetMachine ? machineMap.get(targetMachine) : undefined;
       const targetInsts: MachineInstance[] = [];
       if (targetMachine && mspec) {
@@ -1605,7 +1625,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     exitStackTo(mspec, inst, lca);
     enterNodes(mspec, inst, targetChain, lca, fields);
     invalidateMachineViews(mspec.name);
-    reconcileResources();
+    reconcileResources(mspec.name);
   }
 
   function bootstrapInstance(mspec: SpecMachine, instanceKey: string): MachineInstance {
@@ -1765,7 +1785,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             writeBackState(mspec, inst, { ...projected, ...res.fields });
           }
           invalidateMachineViews(mspec.name);
-          reconcileResources();
+          reconcileResources(mspec.name);
         }
         return true;
       }
@@ -1813,7 +1833,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           writeBackState(mspec, inst, projected);
         }
         invalidateMachineViews(mspec.name);
-        reconcileResources();
+        reconcileResources(mspec.name);
       } else {
         const next = makeNextBuilders(matched.targets);
         const projected = projectState(inst);
@@ -1851,7 +1871,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             writeBackState(mspec, inst, { ...projected, ...res.fields });
           }
           invalidateMachineViews(mspec.name);
-          reconcileResources();
+          reconcileResources(mspec.name);
           const ep = matched.emitPubs.find((x) => x.target === 'stay');
           if (ep) {
             const curProjected = projectState(inst);
@@ -1876,7 +1896,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   }
 
   function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
-    const before = hasProperties ? propertySnapshot() : null;
+    const before = hasProperties ? propertySnapshot(type, fence) : null;
     const stamped: Record<string, unknown> = { ...payload, type, $id: `${spec.name}-${++seq}`, $at: clock.now() };
     recentEvents.push({ at: stamped.$at as number, type });
     if (recentEvents.length > MAX_RECENT_EVENTS) recentEvents.shift();

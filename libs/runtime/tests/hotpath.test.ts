@@ -896,3 +896,165 @@ test('Phase B: unscoped effect on enter:<secondMachine>.<state> fires cleanly re
   assert.equal((rt.getSnapshot() as { second: { state: string } }).second.state, 'idle');
   rt.dispose();
 });
+
+test('Safe production defaults: enforceProperties defaults false, maxTraceEvents defaults 0, and propertySnapshot + reconcileResources are machine-scoped', () => {
+  const bigTree = { nodes: Array.from({ length: 1000 }, (_, i) => ({ id: i })) };
+  let resourceViewEvals = 0;
+  let propSeenBeforeBig: unknown = null;
+  let propSeenBeforeSmall: number | null = null;
+  let propSeenAfterSmall: number | null = null;
+  let propViolations = 0;
+
+  const spec: RuntimeSpec = {
+    name: 'scoped',
+    inFacts: ['tickSmall', 'breakProp'],
+    machines: [
+      {
+        name: 'heavy',
+        eachKey: null,
+        initialState: 'active',
+        dataDefaults: () => ({ tree: bigTree }),
+        rootTransitions: [],
+        states: {
+          active: {
+            path: 'active',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [],
+          },
+        },
+        properties: [],
+      },
+      {
+        name: 'small',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({ count: 0, nested: { n: 0 } }),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [
+              { events: ['tickSmall'], targets: [], emitPubs: [] },
+              { events: ['breakProp'], targets: [], emitPubs: [] },
+            ],
+          },
+        },
+        properties: ['never negative'],
+      },
+    ],
+    effects: [],
+    resources: [
+      {
+        name: 'heavyStream',
+        inMachine: 'heavy',
+        inState: 'active',
+        eachView: 'heavyKeys',
+        uses: [],
+        emits: [],
+      },
+    ],
+    views: [
+      {
+        name: 'heavyKeys',
+        isPub: false,
+        reads: [{ kind: 'local', machine: 'heavy', state: null }],
+      },
+      {
+        name: 'smallView',
+        isPub: false,
+        reads: [{ kind: 'local', machine: 'small', state: null }],
+      },
+    ],
+  };
+
+  const pure = {
+    small: {
+      idle: {
+        tickSmall(_st: unknown, _ev: unknown, data: { count: number; nested: { n: number } }) {
+          data.count += 1;
+          data.nested.n += 1;
+        },
+        breakProp(_st: unknown, _ev: unknown, data: { count: number }) {
+          data.count = -1;
+        },
+      },
+      properties: {
+        'never negative'(
+          before: { heavyData: { tree: unknown }; smallData: { nested: { n: number } } },
+          after: { smallData: { count: number; nested: { n: number } } },
+        ) {
+          propSeenBeforeBig = before.heavyData.tree;
+          propSeenBeforeSmall = before.smallData.nested.n;
+          propSeenAfterSmall = after.smallData.nested.n;
+          if (after.smallData.count < 0) {
+            propViolations += 1;
+            return false;
+          }
+          return true;
+        },
+      },
+    },
+    views: {
+      heavyKeys: () => {
+        resourceViewEvals += 1;
+        return ['k1'];
+      },
+      smallView: (_st: unknown, data: { count: number }) => data.count,
+    },
+  };
+
+  // 1. Default group has maxTraceEvents=0 and default runtime has enforceProperties=false
+  const defaultGroup = createMachineGroup();
+  const defaultRt = createContextRuntime(spec, {
+    group: defaultGroup,
+    pure,
+    io: { resources: { heavyStream: () => () => {} } },
+  });
+  const evalsAfterBoot = resourceViewEvals;
+  defaultRt.dispatch('tickSmall');
+  defaultRt.dispatch('breakProp'); // does not throw because enforceProperties defaults to false
+  assert.equal(defaultGroup.exportTrace().length, 0, 'maxTraceEvents defaults to 0');
+  assert.equal(propViolations, 0, 'enforceProperties defaults to false');
+  assert.equal(
+    resourceViewEvals,
+    evalsAfterBoot,
+    'reconcileResources skips heavyStream when unrelated small machine steps',
+  );
+  defaultGroup.dispose();
+
+  // 2. When enforceProperties: true is set, untouched sibling machine data is NOT deep-cloned,
+  //    while the stepping machine IS isolated from in-place nested mutation and violations throw.
+  const checkedGroup = createMachineGroup({ maxTraceEvents: 10 });
+  const checkedRt = createContextRuntime(spec, {
+    group: checkedGroup,
+    enforceProperties: true,
+    pure,
+    io: { resources: { heavyStream: () => () => {} } },
+  });
+  checkedRt.dispatch('tickSmall');
+  assert.equal(propSeenBeforeBig, bigTree, 'untouched sibling machine data keeps === ref without deep clone');
+  assert.equal(propSeenBeforeSmall, 0, 'stepping machine nested data is isolated in before snapshot');
+  assert.equal(propSeenAfterSmall, 1, 'stepping machine sees updated nested data in after snapshot');
+  assert.equal(checkedGroup.exportTrace().length, 1, 'explicit maxTraceEvents enables flight trace');
+  assert.throws(() => checkedRt.dispatch('breakProp'), /Property violated: "never negative"/);
+  checkedGroup.dispose();
+});
