@@ -1881,31 +1881,85 @@ fn rust_bfs_domain(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: 
     }
 }
 
+fn is_bfs_decision_type(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>) -> bool {
+    match ty {
+        TypeRef::Primitive(p) => p == "bool",
+        TypeRef::Optional(_) => true,
+        TypeRef::Named { name, .. } => matches!(type_decls.get(name.as_str()), Some(TypeDecl::Enum { .. })),
+        _ => false,
+    }
+}
+
 fn rust_bfs_field_combos(
     fields: &[Field],
     type_decls: &BTreeMap<&str, &TypeDecl>,
     cap: usize,
 ) -> Vec<Vec<String>> {
-    let mut combos: Vec<Vec<String>> = vec![Vec::new()];
-    for f in fields {
-        let vals = rust_bfs_domain(&f.ty, type_decls, 0);
+    let domains: Vec<Vec<String>> = fields
+        .iter()
+        .map(|f| rust_bfs_domain(&f.ty, type_decls, 0))
+        .collect();
+    // Canonical representative for each field (prefer non-empty/non-zero last element for strings/numbers, first for bool/enum)
+    let base: Vec<String> = fields
+        .iter()
+        .zip(domains.iter())
+        .map(|(f, d)| {
+            if is_bfs_decision_type(&f.ty, type_decls) {
+                d.first().cloned().unwrap_or_else(|| "Default::default()".into())
+            } else {
+                d.last().cloned().unwrap_or_else(|| "Default::default()".into())
+            }
+        })
+        .collect();
+
+    let mut out: Vec<Vec<String>> = Vec::new();
+
+    // 1. Cartesian product over all decision fields (bool, enum, Optional) so no later branch is ever starved
+    let mut decision_combos: Vec<Vec<String>> = vec![base.clone()];
+    for (idx, (f, vals)) in fields.iter().zip(domains.iter()).enumerate() {
+        if !is_bfs_decision_type(&f.ty, type_decls) || vals.len() <= 1 {
+            continue;
+        }
         let mut next = Vec::new();
-        for c in &combos {
-            for v in &vals {
+        for c in &decision_combos {
+            for v in vals {
                 if next.len() >= cap {
                     break;
                 }
                 let mut row = c.clone();
-                row.push(v.clone());
+                row[idx] = v.clone();
                 next.push(row);
             }
             if next.len() >= cap {
                 break;
             }
         }
-        combos = next;
+        decision_combos = next;
     }
-    combos
+    for row in decision_combos {
+        if out.len() < cap && !out.contains(&row) {
+            out.push(row);
+        }
+    }
+
+    // 2. One-factor-at-a-time boundary coverage for non-decision fields (e.g. "" and 0)
+    for (idx, vals) in domains.iter().enumerate() {
+        for v in vals {
+            if out.len() >= cap {
+                break;
+            }
+            let mut row = base.clone();
+            row[idx] = v.clone();
+            if !out.contains(&row) {
+                out.push(row);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        out.push(base);
+    }
+    out
 }
 
 fn rust_chain_of<'a>(
