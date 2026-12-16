@@ -285,7 +285,8 @@ pub fn emit_ts_types(shared_types: &[TypesFile]) -> String {
     for tf in shared_types {
         for td in &tf.types {
             if let TypeDecl::ValueImport { name, from, .. } = td {
-                out.push_str(&format!("import type {{ {name} as _{name} }} from '{from}';\n"));
+                let q = ts_single_quoted(from);
+                out.push_str(&format!("import type {{ {name} as _{name} }} from {q};\n"));
                 has_imports = true;
             }
         }
@@ -402,7 +403,8 @@ pub fn emit_ts_context(
     // Import context-local `value type` declarations
     for td in &ctx.types {
         if let TypeDecl::ValueImport { name, from, .. } = td {
-            out.push_str(&format!("import type {{ {name} as _{name} }} from '{from}';\n"));
+            let q = ts_single_quoted(from);
+            out.push_str(&format!("import type {{ {name} as _{name} }} from {q};\n"));
         }
     }
     // Import any context-local types referenced by cross-context `pub view` return types
@@ -1901,7 +1903,7 @@ fn ts_type(ty: &TypeRef) -> String {
             "bytes" => "Uint8Array".into(),
             other => other.into(),
         },
-        TypeRef::StringLit(s) => format!("'{s}'"),
+        TypeRef::StringLit(s) => ts_single_quoted(s),
         TypeRef::Named { qualifier: None, name } => name.clone(),
         TypeRef::Named {
             qualifier: Some(q),
@@ -1924,6 +1926,25 @@ fn ts_payload_obj(fields: &[Field]) -> String {
             .collect();
         format!("{{ {} }}", fs.join("; "))
     }
+}
+
+fn ts_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn ts_default(def: &Option<Literal>) -> String {

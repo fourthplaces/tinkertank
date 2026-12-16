@@ -298,3 +298,193 @@ test('MachineGroup 200-event flight recorder exports and deterministically repla
   assert.deepEqual(menu2.views.ui(), expectedSnap);
   group2.dispose();
 });
+
+test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing effects/resources, ghost keyed suppression, pruneIdle, type spoof', async () => {
+  const { createContextRuntime } = await import('../runtime/index.ts');
+
+  const openedResources: string[] = [];
+  const closedResources: string[] = [];
+  const effectCalls: string[] = [];
+  const failures: string[] = [];
+  const seenTypes: string[] = [];
+
+  const spec = {
+    name: 'hardening',
+    inFacts: ['ping', 'updateCount', 'enqueueWork', 'otherEvent'],
+    pubFacts: [],
+    machines: [
+      {
+        name: 'worker',
+        eachKey: 'id',
+        initialState: 'idle',
+        dataDefaults: () => ({ failCount: 0 }),
+        states: {
+          idle: {
+            parent: null,
+            initialChild: null,
+            ownFields: ['count', 'items'],
+            defaults: () => ({ count: 0, items: [] as string[] }),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [
+              { events: ['updateCount'], targets: ['stay'], emitPubs: [] },
+              { events: ['enqueueWork'], targets: ['stay'], emitPubs: [] },
+              { events: ['runWork.ok'], targets: ['stay'], emitPubs: [] },
+              { events: ['runWork.fail'], targets: ['stay'], emitPubs: [] },
+            ],
+          },
+        },
+        rootTransitions: [],
+        properties: [],
+      },
+      {
+        name: 'singleton',
+        eachKey: null,
+        initialState: 'ready',
+        dataDefaults: () => ({}),
+        states: {
+          ready: {
+            parent: null,
+            initialChild: null,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [{ events: ['ping'], targets: [], emitPubs: [] }],
+          },
+        },
+        rootTransitions: [],
+        properties: [],
+      },
+    ],
+    effects: [
+      {
+        name: 'runWork',
+        inMachine: 'worker',
+        inState: 'idle',
+        concurrency: { kind: 'queue_by' as const, field: 'lane' },
+        uses: [],
+        triggers: ['enqueueWork'],
+        emits: [],
+        okFields: ['val'],
+        failFields: ['reason'],
+      },
+    ],
+    resources: [
+      {
+        name: 'sub',
+        inMachine: 'worker',
+        inState: 'idle',
+        eachView: 'items',
+        uses: [],
+        emits: [],
+      },
+    ],
+    views: [{ name: 'items', isPub: true, machine: 'worker', state: null }],
+  };
+
+  let throwFirst = true;
+  const rt = createContextRuntime(spec, {
+    pure: {
+      worker: {
+        idle: {
+          updateCount: (s: { count: number; items: string[] }, ev: { items: string[] }, next: { stay: () => unknown }) => {
+            s.count += 1;
+            s.items = ev.items;
+            return next.stay();
+          },
+          'runWork.fail': (_s: unknown, ev: { reason: string }, next: { stay: () => unknown }, data: { failCount: number }) => {
+            failures.push(ev.reason);
+            data.failCount += 1;
+            return next.stay();
+          },
+          'runWork.ok': (_s: unknown, _ev: unknown, next: { stay: () => unknown }) => next.stay(),
+        },
+      },
+      views: {
+        items: (state: Record<string, { items?: string[] }>) => {
+          const all: string[] = [];
+          for (const inst of Object.values(state)) {
+            for (const it of inst.items ?? []) all.push(it);
+          }
+          return all;
+        },
+      },
+      singleton: {
+        ready: {
+          ping: (_s: unknown, ev: { type: string }) => {
+            seenTypes.push(ev.type);
+          },
+        },
+      },
+    },
+    io: {
+      effects: {
+        runWork: (ev: { label: string }, ctx: { ok: (v: string) => unknown }) => {
+          effectCalls.push(ev.label);
+          if (throwFirst) {
+            throwFirst = false;
+            throw new Error('sync boom');
+          }
+          if (ev.label === 'async-boom') {
+            return Promise.reject(new Error('async boom'));
+          }
+          return ctx.ok(ev.label);
+        },
+      },
+      resources: {
+        sub: (key: string) => {
+          if (key === 'boom-res') {
+            throw new Error('resource sync boom');
+          }
+          openedResources.push(key);
+          return () => {
+            closedResources.push(key);
+          };
+        },
+      },
+    },
+  });
+
+  // 1. Payload `type` MUST NOT spoof event type!
+  rt.dispatch('ping', { type: 'SPOOFED' });
+  assert.deepEqual(seenTypes, ['ping']);
+
+  // 2. Ghost keyed suppression: `otherEvent` is not handled by `worker`, so passing `{ id: 'ghost' }` must NOT create an instance!
+  rt.dispatch('otherEvent', { id: 'ghost' });
+  assert.deepEqual(Object.keys((rt.getState().worker as Record<string, unknown>) ?? {}), []);
+
+  // 3. `stay` writeback + resource reconciliation + `::` key collision freedom + throwing resource cleanup
+  rt.dispatch('updateCount', { id: 'a::b', items: ['c', 'boom-res'] });
+  rt.dispatch('updateCount', { id: 'a', items: ['b::c'] });
+  const wSnap = rt.getState().worker as Record<string, { count: number }>;
+  assert.equal(wSnap['a::b']?.count, 1, 'stay transition must persist primitive state mutations');
+  assert.ok(openedResources.includes('c'));
+  assert.ok(openedResources.includes('b::c'));
+  assert.equal(rt.inspect().activeResources.length, 4, ':: keys must not collide and throwing resource must not leak');
+
+  // 4. Sync throw AND async rejection in queue_by effect MUST emit .fail, clear activeEffects, and drain the queue!
+  rt.dispatch('enqueueWork', { id: 'a', lane: 'L1', label: 'first-sync-boom' });
+  rt.dispatch('enqueueWork', { id: 'a', lane: 'L1', label: 'async-boom' });
+  rt.dispatch('enqueueWork', { id: 'a', lane: 'L1', label: 'third-ok' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(effectCalls, ['first-sync-boom', 'async-boom', 'third-ok']);
+  assert.deepEqual(failures, ['sync boom', 'async boom']);
+  assert.equal(rt.inspect().activeEffects.length, 0, 'no leaked activeEffects after sync/async throws');
+
+  // 5. Clearing resources allows `pruneIdle()` to evict idle keyed instances cleanly
+  rt.dispatch('updateCount', { id: 'a::b', items: [] });
+  rt.dispatch('updateCount', { id: 'a', items: [] });
+  assert.equal(rt.inspect().activeResources.length, 0);
+  const pruned = rt.pruneIdle();
+  assert.equal(pruned, 2);
+  assert.deepEqual(Object.keys((rt.getState().worker as Record<string, unknown>) ?? {}), []);
+  assert.ok(closedResources.length >= 2);
+  rt.dispose();
+});

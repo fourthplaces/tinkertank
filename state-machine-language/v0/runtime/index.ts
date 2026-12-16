@@ -510,7 +510,7 @@ export function createMachineGroup(opts?: {
         at,
         context,
         type,
-        payload: { ...payload },
+        payload: cloneSnapshot(payload) as Record<string, unknown>,
       });
       if (flightTrace.length > maxTrace) {
         flightTrace.shift();
@@ -575,6 +575,7 @@ export function createMachineGroup(opts?: {
     dispose() {
       const entries = Array.from(members.values()).reverse();
       members.clear();
+      flightTrace.length = 0;
       cachedInspection = null;
       for (const { rt, unsub } of entries) {
         unsub();
@@ -610,6 +611,8 @@ export interface RuntimeInstance {
   evalView(name: string): unknown;
   inspect(): ContextInspection;
   propertyStats(): Record<string, number>;
+  /** Remove keyed machine instances currently resting in their initial state with zero active timers/effects/resources. */
+  pruneIdle(): number;
   dispose(): void;
 }
 
@@ -632,6 +635,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   let nextHandleId = 1;
 
   const machineMap = new Map<string, SpecMachine>();
+  const machineHandledEvents = new Map<string, Set<string>>();
   const machineData = new Map<string, Record<string, unknown>>();
   const instances = new Map<string, Map<string, MachineInstance>>(); // machineName -> instanceKey -> MachineInstance
   const machineStateSnaps = new Map<string, unknown>();
@@ -639,6 +643,24 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   for (const m of spec.machines) {
     machineMap.set(m.name, m);
+    const handled = new Set<string>();
+    for (const t of m.rootTransitions) {
+      for (const ev of t.events) handled.add(ev);
+    }
+    for (const smeta of Object.values(m.states)) {
+      for (const t of smeta.transitions) {
+        for (const ev of t.events) handled.add(ev);
+      }
+    }
+    for (const eff of spec.effects) {
+      const targetM = eff.inMachine ?? spec.machines[0]?.name;
+      if (targetM === m.name) {
+        for (const tr of eff.triggers) {
+          if (!tr.startsWith('enter:')) handled.add(tr);
+        }
+      }
+    }
+    machineHandledEvents.set(m.name, handled);
     const defaults = m.dataDefaults();
     if (opts.initialData) {
       const initSrc = multiMachine ? asRecord(opts.initialData[m.name]) : opts.initialData;
@@ -652,7 +674,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   const activeEffects = new Map<number, ActiveEffect>();
   const effectQueues = new Map<string, Array<() => void>>();
-  const activeResources = new Map<string, ActiveResource>(); // `${resName}::${instKey}::${key}`
+  const activeResources = new Map<string, ActiveResource>(); // JSON.stringify([resName, instKey, key])
 
   const propertyTriggerCount = new Map<string, number>();
   for (const m of spec.machines) {
@@ -829,7 +851,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         fx.controller.abort();
       }
     }
-    const prefix = `${machineName}::${instanceKey}::${statePath}::${activationId}::`;
+    const prefix = `${JSON.stringify([machineName, instanceKey, statePath, activationId]).slice(0, -1)},`;
     for (const qk of Array.from(effectQueues.keys())) {
       if (qk.startsWith(prefix)) effectQueues.delete(qk);
     }
@@ -866,6 +888,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   const viewMetaMap = new Map<string, SpecView>();
   const machineToViews = new Map<string, string[]>();
   const crossDepToViews = new Map<string, Map<string, string[]>>(); // targetCtx -> targetView -> localViewNames
+
+  function invalidateMachineViews(machineName: string) {
+    const vs = machineToViews.get(machineName);
+    if (vs) {
+      for (const vname of vs) viewCache.delete(vname);
+    }
+  }
 
   for (const v of spec.views) {
     viewMetaMap.set(v.name, v);
@@ -994,7 +1023,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
               for (const item of list) {
                 const key = resourceKeyOf(item);
                 desiredEntries.push({
-                  rk: `${rmeta.name}::${inst.instanceKey}::${key}`,
+                  rk: JSON.stringify([rmeta.name, inst.instanceKey, key]),
                   key,
                   item,
                   inst,
@@ -1005,7 +1034,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           } else {
             const key = inst.instanceKey;
             desiredEntries.push({
-              rk: `${rmeta.name}::${inst.instanceKey}::__singleton__`,
+              rk: JSON.stringify([rmeta.name, inst.instanceKey, '__singleton__']),
               key,
               item: mspec?.eachKey ? inst.instanceKey : undefined,
               inst,
@@ -1015,12 +1044,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         }
       } else if (!rmeta.inState) {
         if (rmeta.eachView) {
-          const list = evalView(rmeta.eachView);
+          const list = evalViewRaw(rmeta.eachView);
           if (Array.isArray(list)) {
             for (const item of list) {
               const key = resourceKeyOf(item);
               desiredEntries.push({
-                rk: `${rmeta.name}::__singleton__::${key}`,
+                rk: JSON.stringify([rmeta.name, '__singleton__', key]),
                 key,
                 item,
                 inst: null,
@@ -1030,7 +1059,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
         } else {
           desiredEntries.push({
-            rk: `${rmeta.name}::__singleton__::__singleton__`,
+            rk: JSON.stringify([rmeta.name, '__singleton__', '__singleton__']),
             key: '__singleton__',
             item: undefined,
             inst: null,
@@ -1086,7 +1115,15 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           if (u in ports) scopedPorts[u] = ports[u];
         }
         const ctx: Record<string, unknown> = { ...scopedPorts, signal: controller.signal, emit };
-        const started = callFn(impl, item, ctx);
+        let started: unknown;
+        try {
+          started = callFn(impl, item, ctx);
+        } catch (err) {
+          if (activeResources.get(rk) === handle) activeResources.delete(rk);
+          teardownResource(handle);
+          console.warn(`[${spec.name}] resource '${rmeta.name}' threw synchronously:`, err);
+          continue;
+        }
         if (typeof started === 'function') {
           const cleanupFn = started as ResourceCleanup;
           if (handle.revoked || disposed) {
@@ -1097,18 +1134,24 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             handle.cleanup = cleanupFn;
           }
         } else if (isPromiseLike(started)) {
-          void Promise.resolve(started).then((cleanupFn) => {
-            if (typeof cleanupFn === 'function') {
-              const fn = cleanupFn as ResourceCleanup;
-              if (handle.revoked || disposed) {
-                void Promise.resolve(fn()).catch((err) => {
-                  console.warn('[machine] async resource cleanup failed:', err);
-                });
-              } else {
-                handle.cleanup = fn;
+          void Promise.resolve(started)
+            .then((cleanupFn) => {
+              if (typeof cleanupFn === 'function') {
+                const fn = cleanupFn as ResourceCleanup;
+                if (handle.revoked || disposed) {
+                  void Promise.resolve(fn()).catch((err) => {
+                    console.warn('[machine] async resource cleanup failed:', err);
+                  });
+                } else {
+                  handle.cleanup = fn;
+                }
               }
-            }
-          });
+            })
+            .catch((err) => {
+              if (activeResources.get(rk) === handle) activeResources.delete(rk);
+              teardownResource(handle);
+              console.warn(`[${spec.name}] resource '${rmeta.name}' rejected:`, err);
+            });
         }
       }
     }
@@ -1199,7 +1242,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         }
       }
     } else if (conc.kind === 'queue_by') {
-      const qKey = `${machineName}::${instKey}::${scopeState ?? ''}::${actId}::${emeta.name}::${concKey}`;
+      const qKey = JSON.stringify([machineName, instKey, scopeState ?? '', actId, emeta.name, concKey]);
       const busy = Array.from(activeEffects.values()).some(
         (fx) =>
           fx.effectName === emeta.name &&
@@ -1289,21 +1332,37 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
         : evPayload;
 
-    void Promise.resolve(callFn(impl, arg, ctx))
-      .then((raw) => {
-        if (!activeEffects.has(launchId) || disposed) return;
-        const res = isPlainObject(raw) ? (raw as unknown as EffectResult) : null;
-        if (res && res.__effect !== emeta.name) {
-          throw new Error(`[${spec.name}] Effect '${emeta.name}' returned foreign result from '${res.__effect}'`);
-        }
-        const isOk = res?.__kind === 'ok';
-        const payload = isOk
-          ? packArgs(emeta.okFields, res.args)
-          : packArgs(emeta.failFields, res?.args ?? ['effect failed']);
-        if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
-        const evName = isOk ? `${emeta.name}.ok` : `${emeta.name}.fail`;
-        enqueue(evName, payload, { launchId });
-      })
+    let started: unknown;
+    try {
+      started = callFn(impl, arg, ctx);
+    } catch (err) {
+      started = Promise.reject(err);
+    }
+
+    void Promise.resolve(started)
+      .then(
+        (raw) => {
+          if (!activeEffects.has(launchId) || disposed) return;
+          const res = isPlainObject(raw) ? (raw as unknown as EffectResult) : null;
+          if (res && res.__effect !== emeta.name) {
+            throw new Error(`[${spec.name}] Effect '${emeta.name}' returned foreign result from '${res.__effect}'`);
+          }
+          const isOk = res?.__kind === 'ok';
+          const payload = isOk
+            ? packArgs(emeta.okFields, res.args)
+            : packArgs(emeta.failFields, res?.args ?? ['effect failed']);
+          if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
+          const evName = isOk ? `${emeta.name}.ok` : `${emeta.name}.fail`;
+          enqueue(evName, payload, { launchId });
+        },
+        (err) => {
+          if (!activeEffects.has(launchId) || disposed) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          const payload = packArgs(emeta.failFields, [msg]);
+          if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
+          enqueue(`${emeta.name}.fail`, payload, { launchId });
+        },
+      )
       .finally(() => {
         activeEffects.delete(launchId);
         if (qKey) {
@@ -1450,6 +1509,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
     exitStackTo(mspec, inst, lca);
     enterNodes(mspec, inst, targetChain, lca, fields);
+    invalidateMachineViews(mspec.name);
     reconcileResources();
   }
 
@@ -1554,12 +1614,17 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       if (node && timer) {
         const handler = getHandler(mpure[node.path], type);
         const next = makeNextBuilders(timer.targets);
+        const projected = projectState(inst);
         const raw = handler
-          ? callFn(handler, projectState(inst), stamped, next, data)
+          ? callFn(handler, projected, stamped, next, data)
           : resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected);
         const res = parseDecision(raw, timer.targets);
         if (res && res.__target !== 'stay') {
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
+        } else {
+          if (handler) writeBackState(mspec, inst, projected);
+          invalidateMachineViews(mspec.name);
+          reconcileResources();
         }
         return true;
       }
@@ -1592,11 +1657,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           callFn(handler, projected, stamped, data);
           writeBackState(mspec, inst, projected);
         }
+        invalidateMachineViews(mspec.name);
         reconcileResources();
       } else {
         const next = makeNextBuilders(matched.targets);
+        const projected = projectState(inst);
         const raw = handler
-          ? callFn(handler, projectState(inst), stamped, next, data)
+          ? callFn(handler, projected, stamped, next, data)
           : resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected);
         const res = parseDecision(raw, matched.targets);
         if (res && res.__target !== 'stay') {
@@ -1610,6 +1677,10 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             }
             bus.publish(`${spec.name}/${ep.fact}`, p);
           }
+        } else {
+          if (handler) writeBackState(mspec, inst, projected);
+          invalidateMachineViews(mspec.name);
+          reconcileResources();
         }
       }
       return true;
@@ -1619,7 +1690,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
     const before = hasProperties ? propertySnapshot() : null;
-    const stamped: Record<string, unknown> = { type, ...payload, $id: `${spec.name}-${++seq}`, $at: clock.now() };
+    const stamped: Record<string, unknown> = { ...payload, type, $id: `${spec.name}-${++seq}`, $at: clock.now() };
     recentEvents.push({ at: stamped.$at as number, type });
     if (recentEvents.length > MAX_RECENT_EVENTS) recentEvents.shift();
     if (opts.group) {
@@ -1634,9 +1705,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const rawKey = payload[mspec.eachKey];
         if (typeof rawKey === 'string' || typeof rawKey === 'number') {
           const k = String(rawKey);
-          const existed = mInsts.has(k);
-          const inst = mInsts.get(k) ?? bootstrapInstance(mspec, k);
-          if (!existed) dirtyMachines.add(mspec.name);
+          const existing = mInsts.get(k);
+          if (!existing && !machineHandledEvents.get(mspec.name)?.has(type)) {
+            continue;
+          }
+          const inst = existing ?? bootstrapInstance(mspec, k);
+          if (!existing) dirtyMachines.add(mspec.name);
           if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
             dirtyMachines.add(mspec.name);
           }
@@ -1691,24 +1765,33 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         for (const fn of vsubs) fn();
       }
     }
-    if (dirtyMachines.size > 0 || subscribers.size > 0) {
+    if (dirtyMachines.size > 0) {
       for (const fn of subscribers) fn();
     }
   }
 
   const subscribers = new Set<() => void>();
-  const crossUnsubs: Array<() => void> = [];
-  const attachedCrossContexts = new Set<string>();
+  let groupRegUnsub: (() => void) | null = null;
+  const attachedCrossContexts = new Map<string, { rt: RuntimeInstance; unsubs: Array<() => void> }>();
 
   function attachCrossContext(targetCtxName: string, targetRt: RuntimeInstance) {
     const depViews = crossDepToViews.get(targetCtxName);
-    if (!depViews || attachedCrossContexts.has(targetCtxName)) return;
-    attachedCrossContexts.add(targetCtxName);
+    if (!depViews) return;
+    const prev = attachedCrossContexts.get(targetCtxName);
+    if (prev && prev.rt === targetRt) return;
+    if (prev) {
+      for (const u of prev.unsubs) u();
+      attachedCrossContexts.delete(targetCtxName);
+    }
+    const unsubs: Array<() => void> = [];
     for (const [targetView, localViews] of depViews.entries()) {
       const unsub = targetRt.subscribeView(targetView, () => {
         if (disposed) return;
         for (const lv of localViews) {
           viewCache.delete(lv);
+        }
+        reconcileResources();
+        for (const lv of localViews) {
           const vsubs = viewSubscribers.get(lv);
           if (vsubs) {
             for (const fn of vsubs) fn();
@@ -1716,24 +1799,59 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         }
         for (const fn of subscribers) fn();
       });
-      crossUnsubs.push(unsub);
+      unsubs.push(unsub);
+    }
+    attachedCrossContexts.set(targetCtxName, { rt: targetRt, unsubs });
+    // Invalidate local views that read the newly attached or replaced context
+    for (const localViews of depViews.values()) {
+      for (const lv of localViews) viewCache.delete(lv);
+    }
+    if (prev) {
+      reconcileResources();
+      for (const localViews of depViews.values()) {
+        for (const lv of localViews) {
+          const vsubs = viewSubscribers.get(lv);
+          if (vsubs) {
+            for (const fn of vsubs) fn();
+          }
+        }
+      }
+      for (const fn of subscribers) fn();
     }
   }
 
   let cachedSnapshot: Record<string, unknown> = {};
   let cachedInspection: ContextInspection | null = null;
 
-  // Bootstrap all singleton machines
-  for (const m of spec.machines) {
-    if (!m.eachKey) {
-      bootstrapInstance(m, '__singleton__');
+  // Bootstrap all singleton machines while holding `draining = true` so any re-entrant
+  // `on_enter emit pub` events queue safely until `cachedSnapshot` is initialized!
+  draining = true;
+  try {
+    for (const m of spec.machines) {
+      if (!m.eachKey) {
+        bootstrapInstance(m, '__singleton__');
+      }
+    }
+    cachedSnapshot = snapshot();
+    reconcileResources();
+    viewCache.clear();
+    cachedSnapshot = snapshot();
+    cachedInspection = null;
+  } finally {
+    draining = false;
+  }
+  if (queue.length > 0 && !disposed) {
+    draining = true;
+    try {
+      while (queue.length > 0 && !disposed) {
+        const next = queue.shift()!;
+        if (!isFenceValid(next.fence)) continue;
+        processEvent(next.type, next.payload, next.fence);
+      }
+    } finally {
+      draining = false;
     }
   }
-  cachedSnapshot = snapshot();
-  reconcileResources();
-  viewCache.clear();
-  cachedSnapshot = snapshot();
-  cachedInspection = null;
 
   const allowedIn = new Set(spec.inFacts);
 
@@ -1757,6 +1875,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       set.add(listener);
       return () => {
         set!.delete(listener);
+        if (set!.size === 0) viewSubscribers.delete(viewName);
       };
     },
     dispatch(name: string, payload: Record<string, unknown> = {}) {
@@ -1810,17 +1929,71 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       return cachedInspection;
     },
     propertyStats: () => Object.fromEntries(propertyTriggerCount.entries()),
+    pruneIdle(): number {
+      let pruned = 0;
+      const dirtyMachines = new Set<string>();
+      for (const mspec of spec.machines) {
+        if (!mspec.eachKey || !mspec.initialState) continue;
+        const initChain = descendToLeaf(mspec, mspec.initialState);
+        const initLeaf = initChain[initChain.length - 1];
+        const mInsts = instances.get(mspec.name)!;
+        for (const [k, inst] of Array.from(mInsts.entries())) {
+          const curLeaf = inst.stack[inst.stack.length - 1]?.path;
+          if (curLeaf !== initLeaf || inst.timers.length > 0) continue;
+          const hasFx = Array.from(activeEffects.values()).some(
+            (fx) => fx.machineName === mspec.name && fx.instanceKey === k,
+          );
+          if (hasFx) continue;
+          const hasRes = Array.from(activeResources.values()).some(
+            (r) => r.machineName === mspec.name && r.instanceKey === k,
+          );
+          if (hasRes) continue;
+          mInsts.delete(k);
+          dirtyMachines.add(mspec.name);
+          pruned += 1;
+        }
+      }
+      if (pruned > 0) {
+        for (const mname of dirtyMachines) {
+          const mspec = machineMap.get(mname);
+          if (mspec) refreshMachineSnap(mspec);
+        }
+        cachedSnapshot = assembleSnapshot();
+        cachedInspection = null;
+        for (const mname of dirtyMachines) {
+          const vs = machineToViews.get(mname);
+          if (vs) {
+            for (const vname of vs) {
+              viewCache.delete(vname);
+              const vsubs = viewSubscribers.get(vname);
+              if (vsubs) {
+                for (const fn of vsubs) fn();
+              }
+            }
+          }
+        }
+        for (const fn of subscribers) fn();
+      }
+      return pruned;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
       cachedInspection = null;
       unregisterFromGroup?.();
       unregisterFromGroup = null;
-      for (const u of crossUnsubs) u();
-      crossUnsubs.length = 0;
+      groupRegUnsub?.();
+      groupRegUnsub = null;
+      for (const { unsubs } of attachedCrossContexts.values()) {
+        for (const u of unsubs) u();
+      }
       attachedCrossContexts.clear();
       subscribers.clear();
       viewSubscribers.clear();
+      viewCache.clear();
+      effectQueues.clear();
+      queue.length = 0;
+      recentEvents.length = 0;
       unsubBus();
       for (const mInsts of instances.values()) {
         for (const inst of mInsts.values()) {
@@ -1842,13 +2015,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const existing = opts.group.getContext(targetCtxName);
         if (existing) attachCrossContext(targetCtxName, existing);
       }
-      crossUnsubs.push(
-        opts.group.onRegister((regName, regRt) => {
-          if (crossDepToViews.has(regName)) {
-            attachCrossContext(regName, regRt);
-          }
-        }),
-      );
+      groupRegUnsub = opts.group.onRegister((regName, regRt) => {
+        if (crossDepToViews.has(regName)) {
+          attachCrossContext(regName, regRt);
+        }
+      });
     }
   }
 

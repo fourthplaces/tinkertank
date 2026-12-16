@@ -108,12 +108,17 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
 
     // 1. Workspace layer validation & cross-context DAG
     if let Some(ws) = workspace {
-        let layer_idx: BTreeMap<&str, usize> = ws
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.as_str(), i))
-            .collect();
+        let mut layer_idx: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, l) in ws.layers.iter().enumerate() {
+            if layer_idx.insert(l.as_str(), i).is_some() {
+                diags.push(Diagnostic {
+                    context: "workspace".to_string(),
+                    span: ws.span,
+                    message: format!("duplicate workspace layer '{l}'"),
+                });
+            }
+        }
+        let mut allow_edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for c in contexts {
             let Some(&my_idx) = layer_idx.get(c.layer.as_str()) else {
                 diags.push(Diagnostic {
@@ -124,6 +129,18 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                 continue;
             };
             for dep in &c.allow {
+                if dep == &c.name {
+                    diags.push(Diagnostic {
+                        context: c.name.clone(),
+                        span: c.span,
+                        message: format!("context '{}' cannot `allow` itself", c.name),
+                    });
+                    continue;
+                }
+                allow_edges
+                    .entry(dep.as_str())
+                    .or_default()
+                    .insert(c.name.as_str());
                 match ctx_map.get(dep.as_str()) {
                     None => diags.push(Diagnostic {
                         context: c.name.clone(),
@@ -146,6 +163,13 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                     }
                 }
             }
+        }
+        if let Some(cycle) = find_cycle(&allow_edges) {
+            diags.push(Diagnostic {
+                context: cycle[0].to_string(),
+                span: ws.span,
+                message: format!("cyclic context `allow` graph: {}", cycle.join(" -> ")),
+            });
         }
     }
 
@@ -308,6 +332,7 @@ fn check_context(
             diags.push(err(c, f.span, format!("duplicate in fact '{}'", f.name)));
         }
         for fld in &f.fields {
+            check_reserved_event_field(c, &f.name, fld, diags);
             check_type_ref(c, &fld.ty, fld.span, &declared_types, diags);
         }
     }
@@ -318,6 +343,7 @@ fn check_context(
             diags.push(err(c, f.span, format!("duplicate pub fact '{}'", f.name)));
         }
         for fld in &f.fields {
+            check_reserved_event_field(c, &f.name, fld, diags);
             check_type_ref(c, &fld.ty, fld.span, &declared_types, diags);
         }
     }
@@ -379,6 +405,7 @@ fn check_context(
     let mut effect_map: BTreeMap<&str, &EffectDecl> = BTreeMap::new();
     let mut effect_scope: BTreeMap<&str, (String, String)> = BTreeMap::new(); // effName -> (machineName, statePath)
     let mut resource_map: BTreeMap<&str, &ResourceDecl> = BTreeMap::new();
+    let mut resource_scope: BTreeMap<&str, (String, String)> = BTreeMap::new(); // resName -> (machineName, statePath)
 
     // Expected local events that must be handled somewhere (zero dead wires!)
     let mut required_events: BTreeMap<EventRef, Span> = BTreeMap::new();
@@ -406,13 +433,23 @@ fn check_context(
             }
         }
         for f in &eff.ok_fields {
+            check_reserved_event_field(c, &format!("{}.ok", eff.name), f, diags);
             check_type_ref(c, &f.ty, f.span, &declared_types, diags);
         }
         for f in &eff.fail_fields {
+            check_reserved_event_field(c, &format!("{}.fail", eff.name), f, diags);
             check_type_ref(c, &f.ty, f.span, &declared_types, diags);
         }
         for em in &eff.emits {
+            if em.name == "ok" || em.name == "fail" {
+                diags.push(err(
+                    c,
+                    em.span,
+                    format!("effect '{}' cannot declare custom emit '{}' (reserved for built-in effect outcome)", eff.name, em.name),
+                ));
+            }
             for f in &em.fields {
+                check_reserved_event_field(c, &format!("{}.{}", eff.name, em.name), f, diags);
                 check_type_ref(c, &f.ty, f.span, &declared_types, diags);
             }
             required_events.insert(
@@ -483,6 +520,13 @@ fn check_context(
     }
 
     for res in &c.resources {
+        if effect_map.contains_key(res.name.as_str()) {
+            diags.push(err(
+                c,
+                res.span,
+                format!("resource '{}' collides with effect of the same name", res.name),
+            ));
+        }
         if resource_map.insert(res.name.as_str(), res).is_some() {
             diags.push(err(c, res.span, format!("duplicate resource '{}'", res.name)));
         }
@@ -492,8 +536,13 @@ fn check_context(
             }
         }
         if let Some(path) = &res.in_state {
-            if let Err(msg) = resolve_scoped_state(path, &machine_states) {
-                diags.push(err(c, res.span, format!("resource '{}' in: {msg}", res.name)));
+            match resolve_scoped_state(path, &machine_states) {
+                Ok((mname, sp)) => {
+                    resource_scope.insert(res.name.as_str(), (mname.to_string(), sp));
+                }
+                Err(msg) => {
+                    diags.push(err(c, res.span, format!("resource '{}' in: {msg}", res.name)));
+                }
             }
         }
         // Static rule 5: `each: view.X` must return K[] where K is string/u64/i64 or struct with `id: string`
@@ -516,6 +565,7 @@ fn check_context(
         }
         for em in &res.emits {
             for f in &em.fields {
+                check_reserved_event_field(c, &format!("{}.{}", res.name, em.name), f, diags);
                 check_type_ref(c, &f.ty, f.span, &declared_types, diags);
             }
             required_events.insert(
@@ -533,8 +583,24 @@ fn check_context(
         for tr in &eff.triggers {
             match tr {
                 TriggerAtom::Enter(sp) => {
-                    if let Err(msg) = resolve_scoped_state(sp, &machine_states) {
-                        diags.push(err(c, eff.span, format!("effect '{}' triggers on 'enter': {msg}", eff.name)));
+                    match resolve_scoped_state(sp, &machine_states) {
+                        Ok((trig_m, trig_s)) => {
+                            if let Some((in_m, in_s)) = effect_scope.get(eff.name.as_str()) {
+                                if trig_m != in_m.as_str() || !is_within_scope(&trig_s, in_s) {
+                                    diags.push(err(
+                                        c,
+                                        eff.span,
+                                        format!(
+                                            "effect '{}' triggers on enter '{trig_m}.{trig_s}' outside its declared scope `in: {in_m}.{in_s}`",
+                                            eff.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(msg) => {
+                            diags.push(err(c, eff.span, format!("effect '{}' triggers on 'enter': {msg}", eff.name)));
+                        }
                     }
                 }
                 TriggerAtom::Event(ev) => {
@@ -584,6 +650,7 @@ fn check_context(
                 &effect_map,
                 &effect_scope,
                 &resource_map,
+                &resource_scope,
                 &allow_set,
                 ctx_map,
                 &mut handled_events,
@@ -604,6 +671,7 @@ fn check_context(
                 &effect_map,
                 &effect_scope,
                 &resource_map,
+                &resource_scope,
                 &allow_set,
                 ctx_map,
                 &mut handled_events,
@@ -651,9 +719,27 @@ fn index_state<'a>(
     }
     state_parent.insert(full.clone(), prefix.map(|s| s.to_string()));
     for f in &st.fields {
+        if f.name == "state" {
+            diags.push(err(
+                c,
+                f.span,
+                format!("state '{full}' cannot declare field named 'state' (reserved for state discriminant)"),
+            ));
+        }
         check_type_ref(c, &f.ty, f.span, declared_types, diags);
         if let Some(def) = &f.default {
             check_field_default(c, &f.name, &f.ty, def, f.span, structs, enums, diags);
+        }
+    }
+    if st.terminal {
+        if !st.children.is_empty() {
+            diags.push(err(c, st.span, format!("terminal state '{full}' cannot have child states")));
+        }
+        if !st.transitions.is_empty() {
+            diags.push(err(c, st.span, format!("terminal state '{full}' cannot declare outgoing transitions")));
+        }
+        if !st.timers.is_empty() {
+            diags.push(err(c, st.span, format!("terminal state '{full}' cannot declare timers")));
         }
     }
     if !st.children.is_empty() {
@@ -693,6 +779,7 @@ fn check_state(
     effect_map: &BTreeMap<&str, &EffectDecl>,
     effect_scope: &BTreeMap<&str, (String, String)>,
     resource_map: &BTreeMap<&str, &ResourceDecl>,
+    resource_scope: &BTreeMap<&str, (String, String)>,
     allow_set: &BTreeSet<&str>,
     ctx_map: &BTreeMap<&str, &Context>,
     handled_events: &mut BTreeSet<EventRef>,
@@ -731,6 +818,7 @@ fn check_state(
             effect_map,
             effect_scope,
             resource_map,
+            resource_scope,
             allow_set,
             ctx_map,
             handled_events,
@@ -751,6 +839,7 @@ fn check_state(
             effect_map,
             effect_scope,
             resource_map,
+            resource_scope,
             allow_set,
             ctx_map,
             handled_events,
@@ -772,6 +861,7 @@ fn check_transition(
     effect_map: &BTreeMap<&str, &EffectDecl>,
     effect_scope: &BTreeMap<&str, (String, String)>,
     resource_map: &BTreeMap<&str, &ResourceDecl>,
+    resource_scope: &BTreeMap<&str, (String, String)>,
     allow_set: &BTreeSet<&str>,
     ctx_map: &BTreeMap<&str, &Context>,
     handled_events: &mut BTreeSet<EventRef>,
@@ -788,7 +878,7 @@ fn check_transition(
         check_event_ref(c, ev, t.span, in_facts, effect_map, resource_map, allow_set, ctx_map, diags);
         handled_events.insert(ev.clone());
 
-        // Static rule 2: Effect scope confinement!
+        // Static rule 2: Effect & Resource scope confinement!
         if let EventRef::Member { owner, variant } = ev {
             if let Some(eff) = effect_map.get(owner.as_str()) {
                 if let Some((scope_machine, scope_str)) = effect_scope.get(eff.name.as_str()) {
@@ -806,19 +896,19 @@ fn check_transition(
                             ),
                         ));
                     }
-                    // Progress event cannot exit its own effect's `in:` scope!
+                    // Progress event cannot exit OR self-re-enter its own effect's `in:` scope!
                     let is_progress = variant != "ok" && variant != "fail";
                     if is_progress {
                         for br in &t.targets {
                             if let TargetBranch::State { path, span, .. } = br {
                                 let resolved = resolve_target_in_machine(current_state, path, state_paths)
                                     .unwrap_or_else(|| path.join("."));
-                                if !is_within_scope(&resolved, scope_str) {
+                                if !is_within_scope(&resolved, scope_str) || resolved == *scope_str {
                                     diags.push(err(
                                         c,
                                         *span,
                                         format!(
-                                            "self-cancelling effect: progress event '{}' transitions to '{resolved}', exiting effect '{}' scope `in: {scope_str}`!",
+                                            "self-cancelling effect: progress event '{}' transitions to '{resolved}', exiting/re-entering effect '{}' scope `in: {scope_str}`!",
                                             ev.display(),
                                             eff.name
                                         ),
@@ -826,6 +916,23 @@ fn check_transition(
                                 }
                             }
                         }
+                    }
+                }
+            } else if let Some(res) = resource_map.get(owner.as_str()) {
+                if let Some((scope_machine, scope_str)) = resource_scope.get(res.name.as_str()) {
+                    let inside_scope = scope_machine == machine_name
+                        && current_state.is_some_and(|cs| is_within_scope(cs, scope_str));
+                    if !inside_scope {
+                        diags.push(err(
+                            c,
+                            t.span,
+                            format!(
+                                "scope violation: resource '{}' is scoped `in: {scope_str}`, so '{}' cannot be handled in '{}' (torn down on exit!)",
+                                res.name,
+                                ev.display(),
+                                current_state.unwrap_or("root")
+                            ),
+                        ));
                     }
                 }
             }
@@ -852,12 +959,9 @@ fn check_transition(
                 let has_effect_or_resource = effect_scope
                     .values()
                     .any(|(em, es)| em == machine_name && es == cs)
-                    || c.resources.iter().any(|r| {
-                        r.in_state.as_ref().is_some_and(|sp| {
-                            sp.join(".") == cs
-                                || sp.last().map(|s| s.as_str()) == Some(st.name.as_str())
-                        })
-                    });
+                    || resource_scope
+                        .values()
+                        .any(|(rm, rs)| rm == machine_name && rs == cs);
                 if !has_effect_or_resource {
                     diags.push(err(
                         c,
@@ -1116,6 +1220,16 @@ fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, 
     visited
 }
 
+fn check_reserved_event_field(c: &Context, owner: &str, fld: &Field, diags: &mut Vec<Diagnostic>) {
+    if matches!(fld.name.as_str(), "type" | "$id" | "$at") {
+        diags.push(err(
+            c,
+            fld.span,
+            format!("'{owner}' cannot declare field '{}' (reserved for runtime event envelope)", fld.name),
+        ));
+    }
+}
+
 fn check_value_import_specifier(
     context: &str,
     name: &str,
@@ -1130,6 +1244,7 @@ fn check_value_import_specifier(
         "child_process",
         "http",
         "https",
+        "http2",
         "net",
         "tls",
         "os",
@@ -1141,22 +1256,49 @@ fn check_value_import_specifier(
         "crypto",
         "stream",
         "url",
+        "vm",
+        "module",
+        "inspector",
+        "v8",
+        "async_hooks",
+        "perf_hooks",
+        "diagnostics_channel",
+        "tauri",
     ];
-    let trimmed = from.trim();
-    if trimmed.is_empty() {
+    if from.is_empty() || from != from.trim() {
         diags.push(Diagnostic {
             context: context.to_string(),
             span,
-            message: format!("value type '{name}' must specify a non-empty module path in `from \"...\"`"),
+            message: format!("value type '{name}' must specify a clean non-empty module path in `from \"...\"`"),
         });
         return;
     }
-    if trimmed.starts_with("node:") || FORBIDDEN.contains(&trimmed) {
+    let lower = from.to_ascii_lowercase();
+    if lower.starts_with("node:")
+        || lower.starts_with("bun:")
+        || lower.starts_with("deno:")
+        || lower.starts_with("@tauri-apps/")
+        || FORBIDDEN.contains(&lower.as_str())
+    {
         diags.push(Diagnostic {
             context: context.to_string(),
             span,
             message: format!(
-                "value type '{name}' cannot import from runtime/IO module '{trimmed}'; value types are strictly for pure data packages"
+                "value type '{name}' cannot import from runtime/IO module '{from}'; value types are strictly for pure data packages"
+            ),
+        });
+        return;
+    }
+    // Strict character whitelist blocks quotes, newlines, semicolons, spaces, URL schemes, and code injection!
+    if !from
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_'))
+    {
+        diags.push(Diagnostic {
+            context: context.to_string(),
+            span,
+            message: format!(
+                "value type '{name}' has invalid module specifier '{from}' (only ASCII package/relative paths with [A-Za-z0-9@/._-] are permitted)"
             ),
         });
     }

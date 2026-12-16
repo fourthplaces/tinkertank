@@ -583,7 +583,7 @@ mod tests {
             "forbidden impure/ambient identifier `setTimeout`",
             "forbidden impure/ambient identifier `Date`",
             "forbidden nondeterministic `Math.random`",
-            "forbidden dynamic code execution `eval(...)`",
+            "forbidden dynamic code execution identifier `eval`",
             "forbidden empty `catch {}`",
         ] {
             assert!(joined.contains(expected), "missing expected violation '{expected}' in:\n{joined}");
@@ -668,7 +668,7 @@ mod tests {
         let viols = ts_guard::check_ts_source("dropdown.pure.ts", "dropdown", ts_guard::FileRole::Pure, bad);
         let joined = viols.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("forbidden top-level mutable `let` binding"), "got:\n{joined}");
-        assert!(joined.contains("forbidden top-level mutable collection `new Map`"), "got:\n{joined}");
+        assert!(joined.contains("forbidden top-level mutable object `new Map`"), "got:\n{joined}");
 
         let ok = r#"
             import { defineDropdownPure } from './dropdown.gen.ts';
@@ -756,7 +756,8 @@ mod tests {
         assert!(rs.contains("pub fn auto_verify("), "missing Rust auto_verify chaos fuzzer:\n{rs}");
         assert!(rs.contains("pub fn bfs_verify("), "missing Rust exhaustive bfs_verify model checker:\n{rs}");
         assert!(rs.contains("pub struct RunsBfsReport"), "missing Rust BfsReport:\n{rs}");
-        assert!(!rs.contains("unsafe"), "generated Rust must never contain unsafe!");
+        assert!(rs.contains("#![forbid(unsafe_code)]"), "generated Rust must forbid unsafe_code:\n{rs}");
+        assert!(!rs.contains("unsafe ") && !rs.contains("unsafe{"), "generated Rust must never contain unsafe blocks!");
     }
 
     #[test]
@@ -837,7 +838,7 @@ mod tests {
         assert!(rs.contains("phase: Phase"), "unit enum must pass by value:\n{rs}");
         assert!(rs.contains("fn timer_retry_delay_ms(&self, state: &WorkerState, data: &WorkerData) -> u64;"), "missing dynamic timer trait method:\n{rs}");
         assert!(rs.contains("pure.timer_retry_delay_ms(&self.state, &self.data)"), "missing dynamic timer call in enter_chain:\n{rs}");
-        assert!(rs.contains("match (r as usize) % 3"), "auto_verify must synthesize all enum variants:\n{rs}");
+        assert!(rs.contains("match (next_u64() as usize) % 3"), "auto_verify must synthesize all enum variants:\n{rs}");
     }
 
     #[test]
@@ -1018,5 +1019,204 @@ mod tests {
             priv_diags.iter().any(|d| d.message.contains("cannot read private view")),
             "expected private view error, got: {priv_diags:?}"
         );
+    }
+
+    #[test]
+    fn red_team_ts_guard_seals_every_lexer_import_type_and_global_bypass() {
+        // 1. Regex literal containing backtick or brace MUST NOT desync lexer
+        let regex_bypass = r#"
+            import { defineHubClientPure } from './hubClient.gen.ts';
+            export const p = defineHubClientPure({
+              idle: {
+                tap: () => {
+                  const r = /\`/;
+                  const b = /{/;
+                  window.fetch('/pwn');
+                }
+              }
+            });
+            let hidden = 0;
+        "#;
+        let v1 = ts_guard::check_ts_source("hubClient.pure.ts", "hubClient", ts_guard::FileRole::Pure, regex_bypass);
+        let j1 = v1.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(j1.contains("forbidden impure/ambient identifier `window`"), "regex backtick hid window:\n{j1}");
+        assert!(j1.contains("forbidden top-level mutable `let`"), "regex brace corrupted brace_depth:\n{j1}");
+
+        // 2. Template `${"}" + fetch('/evil')}` MUST NOT close `${...}` early
+        let tmpl_bypass = r#"
+            import { defineHubClientPure } from './hubClient.gen.ts';
+            export const p = () => `${"}" + fetch('/evil')}`;
+        "#;
+        let v2 = ts_guard::check_ts_source("hubClient.pure.ts", "hubClient", ts_guard::FileRole::Pure, tmpl_bypass);
+        assert!(v2.iter().any(|v| v.message.contains("`fetch`")), "template string brace hid fetch: {v2:?}");
+
+        // 3. Unterminated block comment & Unicode identifier escape MUST fail closed
+        let unterm = "/* unterminated comment";
+        let v3 = ts_guard::check_ts_source("hubClient.pure.ts", "hubClient", ts_guard::FileRole::Pure, unterm);
+        assert!(v3.iter().any(|v| v.message.contains("unterminated block comment")), "got: {v3:?}");
+
+        let unicode_esc = "const x = win\\u0064ow;";
+        let v4 = ts_guard::check_ts_source("hubClient.pure.ts", "hubClient", ts_guard::FileRole::Pure, unicode_esc);
+        assert!(v4.iter().any(|v| v.message.contains("Unicode identifier escapes")), "got: {v4:?}");
+
+        // 4. Dynamic import, import type from, re-export, require, indirect eval, .constructor, ternary obj-key bypass, Math['random'], type A = any, hidden module state
+        let multi_bypass = r#"
+            import type from 'node:child_process';
+            export * from 'node:fs';
+            type Leak = any;
+            const cache = {};
+            const wrapped = (new Map());
+            class HiddenState { static n = 0; }
+            export const f = () => {
+              const dyn = import('node:fs');
+              const req = require('os');
+              const ev = (0, eval)('1');
+              const fnCtor = [].filter.constructor('return process')();
+              const tern = true ? 0 || fetch : null;
+              const rand = Math['random']();
+              const cast = <unknown>1;
+              return [dyn, req, ev, fnCtor, tern, rand, cast];
+            };
+        "#;
+        let v5 = ts_guard::check_ts_source("hubClient.pure.ts", "hubClient", ts_guard::FileRole::Pure, multi_bypass);
+        let j5 = v5.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        for expected in [
+            "forbidden import 'node:child_process'",
+            "forbidden re-export 'node:fs'",
+            "forbidden type escape `any`",
+            "forbidden top-level mutable object/array literal `const`",
+            "forbidden top-level mutable object `new Map`",
+            "forbidden top-level `class`",
+            "forbidden dynamic `import(...)`",
+            "forbidden impure/ambient identifier `require`",
+            "forbidden dynamic code execution identifier `eval`",
+            "forbidden `.constructor`",
+            "forbidden impure/ambient identifier `fetch`",
+            "forbidden computed `Math[...]`",
+            "forbidden angle-bracket cast escape `<unknown>`",
+        ] {
+            assert!(j5.contains(expected), "missing '{expected}' in:\n{j5}");
+        }
+
+        // 5. `FileRole::Gen` cannot smuggle executable imports or ambient globals
+        let bad_gen = "// GENERATED by `machine build --emit ts` — DO NOT EDIT\nimport fs from 'node:fs';\nexport const x = eval('1');\n";
+        let v6 = ts_guard::check_ts_source("hubClient.gen.ts", "hubClient", ts_guard::FileRole::Gen, bad_gen);
+        let j6 = v6.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(j6.contains("forbidden non-relative value import 'node:fs'"), "got:\n{j6}");
+        assert!(j6.contains("forbidden `eval`"), "got:\n{j6}");
+
+        // 6. Missing directory fails closed in check_context_dir
+        let missing = std::env::temp_dir().join("machine-definitely-does-not-exist-xyz");
+        let v7 = ts_guard::check_context_dir(&missing, &[]);
+        assert_eq!(v7.len(), 1);
+        assert!(v7[0].message.contains("unreadable or missing"), "got: {v7:?}");
+    }
+
+    #[test]
+    fn red_team_checker_and_emitters_seal_injection_and_soundness_holes() {
+        // 1. Code injection in `value type ... from "..."` rejected by checker
+        let inj_src = r#"
+            types evil {
+              value type X from "pkg'; import * as cp from 'node:child_process'; //"
+              value type Y from "NODE:fs"
+              value type Z from "@tauri-apps/api"
+            }
+        "#;
+        let FileAst::Types(inj_tf) = parser::parse_file(inj_src).unwrap() else { panic!() };
+        let diags = checker::check_all(None, &[inj_tf], &[]);
+        assert_eq!(diags.len(), 3, "expected all 3 evil value types rejected, got: {diags:?}");
+
+        // 2. Progress event self-re-entering its own scope state MUST be rejected
+        let self_reenter = r#"
+            context c (layer: domain, reaches: [net]) {
+              in start
+              machine m {
+                states initial idle {
+                  idle { on start -> running }
+                  running {
+                    on job.tick -> running
+                    on job.ok -> idle
+                    on job.fail -> idle
+                  }
+                }
+              }
+              effect job (in: running, uses: [net]) {
+                on enter running
+                emits tick()
+                ok ()
+                fail ()
+              }
+            }
+        "#;
+        let FileAst::Context(sr_ctx) = parser::parse_file(self_reenter).unwrap() else { panic!() };
+        let sr_diags = checker::check_all(None, &[], &[sr_ctx]);
+        assert!(
+            sr_diags.iter().any(|d| d.message.contains("self-cancelling effect")),
+            "progress -> scopeState must be rejected as self-cancelling, got: {sr_diags:?}"
+        );
+
+        // 3. Resource `in:` scope confinement + duplicate workspace layer + `allow` cycle
+        let res_escape = r#"
+            workspace w { layers [core, core] }
+        "#;
+        let FileAst::Workspace(bad_ws) = parser::parse_file(res_escape).unwrap() else { panic!() };
+        let ws_diags = checker::check_all(Some(&bad_ws), &[], &[]);
+        assert!(ws_diags.iter().any(|d| d.message.contains("duplicate workspace layer")), "got: {ws_diags:?}");
+
+        let res_scope_src = r#"
+            context rctx (layer: domain, reaches: [net]) {
+              in go
+              machine m {
+                states initial idle {
+                  idle {
+                    on go -> live
+                    on sock.msg
+                  }
+                  live { on go -> idle }
+                }
+              }
+              resource sock (in: live, uses: [net]) {
+                emits msg()
+              }
+            }
+        "#;
+        let FileAst::Context(rs_ctx) = parser::parse_file(res_scope_src).unwrap() else { panic!() };
+        let rs_diags = checker::check_all(None, &[], &[rs_ctx]);
+        assert!(
+            rs_diags.iter().any(|d| d.message.contains("scope violation: resource 'sock'")),
+            "resource event outside `in:` scope must be rejected, got: {rs_diags:?}"
+        );
+
+        // 4. Rust emitter includes variant-swap guard, strict effect/timer ownership fences, KeyedMachine counter sync, and BfsReport.truncated
+        let rust_src = r#"
+            context job (layer: domain, reaches: [net]) {
+              in start
+              in stop
+              machine m (each id: string) {
+                states initial idle {
+                  idle { on start -> busy }
+                  busy {
+                    after 500ms -> idle
+                    on stop -> idle
+                    on fetch.ok -> idle
+                    on fetch.fail -> idle
+                  }
+                }
+              }
+              effect fetch (in: busy, concurrency: latest, uses: [net]) {
+                on enter busy
+                ok ()
+                fail ()
+              }
+            }
+        "#;
+        let FileAst::Context(job_ctx) = parser::parse_file(rust_src).unwrap() else { panic!() };
+        let gen_rs = emit_rust::emit_rust_context(&job_ctx, &[job_ctx.clone()], &[]);
+        assert!(gen_rs.contains("Pure handler swapped state variant directly"), "missing &mut State guard:\n{gen_rs}");
+        assert!(gen_rs.contains("mismatched effect callback dropped"), "missing effect-ownership fence:\n{gen_rs}");
+        assert!(gen_rs.contains("timer does not belong to this state activation"), "missing timer-ownership fence:\n{gen_rs}");
+        assert!(gen_rs.contains("m.next_launch_id = m.next_launch_id.max(self.next_launch_id);"), "missing KeyedMachine counter sync down:\n{gen_rs}");
+        assert!(gen_rs.contains("pub fn new_with_pure("), "missing new_with_pure:\n{gen_rs}");
+        assert!(gen_rs.contains("pub truncated: bool"), "missing BfsReport.truncated:\n{gen_rs}");
     }
 }
