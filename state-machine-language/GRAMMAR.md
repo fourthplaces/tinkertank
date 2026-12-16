@@ -1,229 +1,154 @@
-# `.machine` v0 Closed Grammar & Runtime Semantics
+# `.machine` v0.2 Grammar & Static Rules
 
-> **Parser-Ready Contract:** Every lexical token and syntactic nonterminal used in [`EXAMPLES.md`](./EXAMPLES.md) is formally defined below. Zero undefined nonterminals, zero expressions, zero UI or target-language keywords.
-
----
-
-## 1. Lexical Grammar
-
-```ebnf
-Whitespace  := [ \t\r\n]+ ;
-LineComment := "//" [^\n]* ;                     (* discarded by lexer *)
-
-Ident       := [a-zA-Z_] [a-zA-Z0-9_]* ;
-IntLit      := [0-9]+ ;
-FloatLit    := [0-9]+ "." [0-9]+ ;
-DurationLit := [0-9]+ ( "ms" | "s" | "m" | "h" ) ;
-BoolLit     := "true" | "false" ;
-StringLit   := '"' ( [^"\\] | '\\' [ntr"\\] )* '"' ;
-
-(* Reserved keywords — cannot be used as plain Ident unless escaped *)
-Keyword     := "workspace" | "layers" | "not_there_yet" | "allow_once" | "reason"
-             | "context" | "layer" | "allow" | "reaches" | "in" | "pub" | "fact"
-             | "struct" | "enum" | "ephemeral" | "machine"
-             | "data" | "states" | "initial" | "terminal" | "on" | "on_enter"
-             | "on_exit" | "after" | "emit" | "enter" | "property" | "view"
-             | "reads" | "effect" | "concurrency" | "latest" | "leading"
-             | "leading_by" | "queue_by" | "uses" | "emits" | "ok" | "fail"
-             | "resource" | "each" | "stay" | "null" | "true" | "false" ;
-```
+> **Design rule:** Every construct below earns its place across 42+ live production contexts (Mothership + Dotwork). Zero expression language inside `.machine` — real domain logic lives in `*.pure.ts` / `*.pure.rs` or pure `kernels`. Zero `any`, zero `unsafe`, zero ambient I/O.
 
 ---
 
-## 2. Syntactic Grammar (Closed EBNF)
+## 1. File Kinds
+
+A `.machine` file contains **one** top-level declaration:
+
+1. **`workspace <name> { ... }`** — architectural layer DAG.
+2. **`types <name> { ... }`** — workspace-shared pure types (`struct`, `enum`, `value type`).
+3. **`context <name> (...) { ... }`** — one bounded behavioral unit (types, facts, machines, views, effects, resources).
+
+---
+
+## 2. EBNF Grammar
 
 ```ebnf
-File          := Workspace | Context ;
+File          := WorkspaceDecl | TypesDecl | ContextDecl ;
 
-(* ---- Workspace (Module DAG & Shrinking Debt Ratchet) ---- *)
-Workspace     := "workspace" Ident "{"
-                   "layers" "[" IdentList "]"
-                   NotThereYet?
-                 "}" ;
+WorkspaceDecl := "workspace" Ident "{" "layers" "[" IdentList "]" "}" ;
 
-NotThereYet   := "not_there_yet" "{" AllowOnce* "}" ;
-AllowOnce     := "allow_once" StringLit "->" Ident StringLit "reason" StringLit ;
+TypesDecl     := "types" Ident "{" TypeDecl* "}" ;
 
-(* ---- Context (Bounded DDD Module) ---- *)
-Context       := "context" Ident "("
-                   "layer:" Ident
-                   ("," "allow:" "[" IdentList "]")?
-                   ("," "reaches:" "[" IdentList "]")?
-                 ")" "{"
-                   ContextItem*
-                 "}" ;
+ContextDecl   := "context" Ident "(" ContextAttr ("," ContextAttr)* ","? ")" "{" ContextItem* "}" ;
+ContextAttr   := "layer"   ":" Ident
+               | "allow"   ":" "[" IdentList? "]"
+               | "reaches" ":" "[" IdentList? "]"
+               | "kernels" ":" "[" IdentList? "]" ;
 
-ContextItem   := TypeDecl | InFact | PubFact | Machine | View | Effect | Resource ;
+ContextItem   := TypeDecl | InFact | PubFact | MachineDecl | ViewDecl | EffectDecl | ResourceDecl ;
 
-TypeDecl      := StructDecl | EnumDecl ;
+TypeDecl      := StructDecl | EnumDecl | ValueImport ;
 StructDecl    := "struct" Ident "{" FieldList? "}" ;
-EnumDecl      := "enum" Ident "{" EnumVariant (","? EnumVariant)* ","? "}" ;
-EnumVariant   := Ident ( "(" FieldList ")" )? ;
+EnumDecl      := "enum" Ident "{" EnumVariant ("," EnumVariant)* ","? "}" ;
+EnumVariant   := Ident ("(" FieldList? ")")? ;
+ValueImport   := "value" "type" Ident "from" StringLit ;
 
-InFact        := "in" Ident ( "(" FieldList ")" )? ;
-PubFact       := "pub" "fact" Ident ( "(" FieldList ")" )? ;
+InFact        := "in" Ident ("(" FieldList? ")")? ;
+PubFact       := "pub" "fact" Ident ("(" FieldList? ")")? ;
 
-(* ---- Machine (Hierarchical Statechart) ---- *)
-Machine       := "ephemeral"? "machine" Ident "{"
-                   ("data" "{" FieldList? "}")?
-                   Transition*                           (* root transitions: valid from ANY state *)
-                   ("states" "initial" Ident "{" State+ "}")?
-                   PropertyDecl*
-                 "}" ;
-
-State         := Ident ( "(" FieldList ")" )? "terminal"? ( "{" StateMember* "}" )? ;
-StateMember   := ("on_enter" HookOrEmit)
-               | ("on_exit"  HookOrEmit)
-               | Timer
-               | Transition
-               | State ;                                 (* nested substate; composite states MUST declare `initial` *)
-
-(* Composite states with child `State`s must include `"initial" Ident` as their first StateMember: *)
-CompositeInit := "initial" Ident ;
-
-HookOrEmit    := Ident | ( "emit" "pub" Ident ( "(" ArgList? ")" )? ) ;
-
-Timer         := "after" DurationLit "->" TargetUnion ;
-Transition    := "on" EventPat ( "->" TargetUnion )? ;
-
-TargetUnion   := TargetBranch ( "|" TargetBranch )* ;
-TargetBranch  := "stay"
-               | ( StatePath ( "(" ArgList? ")" )? ( "emit" "pub" Ident ( "(" ArgList? ")" )? )? ) ;
-
+MachineDecl   := "ephemeral"? "machine" Ident ("(" "each" Ident ":" TypeRef ")")? "{" MachineItem* "}" ;
+MachineItem   := DataBlock | RootTrans | StatesBlock | PropertyDecl ;
+DataBlock     := "data" "{" FieldList? "}" ;
+StatesBlock   := "states" "initial" Ident "{" StateDecl* "}" ;
 PropertyDecl  := "property" StringLit ;
 
-(* ---- Views (Explicit Return Types!) ---- *)
-View          := "pub"? "view" Ident ":" TypeRef "reads" ReadPath ("," ReadPath)* ;
-ReadPath      := Ident "." StatePath ( "." "{" IdentList "}" )? ;
+StateDecl     := Ident ("(" FieldList? ")")? ("{" StateItem* "}")? ;
+StateItem     := "initial" Ident
+               | "on_enter" ("emit" "pub" Ident ("(" IdentList? ")")? | SetClause | Ident)
+               | "on_exit"  "emit" "pub" Ident ("(" IdentList? ")")?
+               | TimerDecl
+               | Transition
+               | StateDecl ;
 
-(* ---- Effects (Cancellable Edge-Triggered Tasks) ---- *)
-Effect        := "effect" Ident "("
-                   ("in:" StatePath ",")?
-                   ("concurrency:" Concurrency ",")?
-                   "uses:" "[" IdentList "]"
-                 ")" "{"
-                   "on" TriggerPat
-                   ("emits" EmitList)?                   (* optional streaming progress *)
-                   "ok"   "(" FieldList? ")"             (* mandatory success termination *)
-                   "fail" "(" FieldList? ")"             (* mandatory failure termination *)
-                 "}" ;
+TimerDecl     := "after" (DurationLit | Ident) "->" TargetUnion ;
+Transition    := "on" EventRef ("|" EventRef)* ("->" TargetUnion | SetClause?) ;
+RootTrans     := Transition ;
 
-Concurrency   := "latest" | "leading" | ( "leading_by" Ident ) | ( "queue_by" Ident ) ;
+TargetUnion   := TargetBranch ("|" TargetBranch)* ;
+TargetBranch  := "stay" SetClause?
+               | StatePath ("(" IdentList? ")")? SetClause? EmitPubClause? SetClause? ;
+EmitPubClause := "emit" "pub" Ident ("(" IdentList? ")")? ;
 
-(* ---- Resources (Keyed Level-Triggered Subscriptions) ---- *)
-Resource      := "resource" Ident "("
-                   ("in:" StatePath ",")?
-                   ("each:" "view." Ident ",")?          (* view must return `Key[]` where `Key` is string/u64 or struct with `id: string` *)
-                   "uses:" "[" IdentList "]"
-                 ")" "{"
-                   "emits" EmitList
-                 "}" ;
+SetClause     := "set" "{" (Ident ":" SetValue ","?)* "}" ;
+SetValue      := "ev" "." Ident | "state" "." Ident | "data" "." Ident | Literal ;
 
-(* ---- Shared Nonterminals ---- *)
-IdentList     := Ident ("," Ident)* ","? ;
-FieldList     := Field (","? Field)* ","? ;
-Field         := Ident ":" TypeRef ( "=" Literal )? ;
+ViewDecl      := "pub"? "view" Ident ":" TypeRef "reads" ReadPath ("," ReadPath)* ;
+ReadPath      := Ident "/" Ident                                        /* cross-context pub view */
+               | Ident ("." StatePath ("." "{" IdentList "}")?)? ;      /* local machine or state */
 
-TypeRef       := UnionType ;
-UnionType     := AtomType ( "|" AtomType )* ;
-AtomType      := PrimaryType ("?" | "[]")* ;             (* tightest precedence: `T?`, `T[]` bind before `|` *)
-PrimaryType   := "string" | "bool" | "i64" | "u64" | "f64" | "bytes"
-               | "Map" "<" TypeRef "," TypeRef ">"
-               | StringLit                               (* string-literal singleton type *)
-               | QualifiedIdent ;
+EffectDecl    := "effect" Ident "(" EffectAttr ("," EffectAttr)* ","? ")" "{" EffectItem* "}" ;
+EffectAttr    := "in" ":" StatePath
+               | "concurrency" ":" ("latest" | "leading" | "leading_by" "(" Ident ")" | "queue_by" "(" Ident ")")
+               | "uses" ":" "[" IdentList? "]" ;
+EffectItem    := "on" ("enter" StatePath | EventRef)
+               | "emits" Ident ("(" FieldList? ")")?
+               | "ok"   "(" FieldList? ")"
+               | "fail" "(" FieldList? ")" ;
 
-QualifiedIdent := Ident ("." Ident)? ;
+ResourceDecl  := "resource" Ident "(" ResourceAttr ("," ResourceAttr)* ","? ")" "{" ResourceItem* "}" ;
+ResourceAttr  := "in" ":" StatePath
+               | "each" ":" "view" "." Ident
+               | "uses" ":" "[" IdentList? "]" ;
+ResourceItem  := "emits" Ident ("(" FieldList? ")")? ;
 
-Literal       := StringLit | IntLit | FloatLit | BoolLit | "null" | "[]" | "{}" ;
-
-EventPat      := EventRef ( "|" EventRef )* ;
-TriggerPat    := TriggerAtom ( "|" TriggerAtom )* ;
-TriggerAtom   := ( "enter" StatePath ) | EventRef ;
-
-EventRef      := ( Ident "/" Ident )                     (* cross-context `pub fact`: context/fact *)
-               | ( Ident "." Ident )                     (* local effect/resource: name.ok | name.fail | name.variant *)
-               | Ident ;                                 (* local `in` fact *)
-
-EmitList      := EmitVariant ( "|" EmitVariant )* ;
-EmitVariant   := Ident ( "(" FieldList? ")" )? ;
+EventRef      := Ident "/" Ident    /* cross-context pub fact */
+               | Ident "." Ident    /* effect.ok | effect.fail | effect.variant | resource.variant */
+               | Ident ;            /* local `in` fact */
 
 StatePath     := Ident ("." Ident)* ;
-ArgList       := Ident ("," Ident)* ","? ;               (* positional or named bindings verified against target fields *)
+FieldList     := Field ("," Field)* ","? ;
+Field         := Ident ":" TypeRef ("=" Literal)? ;
+TypeRef       := TypeAtom ("|" TypeAtom)* ;
+TypeAtom      := ("string" | "bool" | "i64" | "u64" | "f64" | "bytes" | StringLit
+               |  "Map" "<" TypeRef "," TypeRef ">" | Ident) ("[" "]")* "?"? ;
+Literal       := StringLit | IntLit | FloatLit | "true" | "false" | "null" | "[]" | "{}"
+               | Ident "." Ident                                        /* unit enum variant */
+               | Ident "(" (Ident ":" Literal ("," Ident ":" Literal)* ","?)? ")" ; /* struct init */
 ```
 
 ---
 
-## 3. Exact Static Rules (`machine check` — Compile-Time Rejections)
+## 3. Uniform Generated TypeScript Shape (1 Rule for 1 or N Machines)
 
-These rules prevent the exact deadlocks and races exposed during blind dual-model review:
+Every context emits the **exact same shape** regardless of whether it declares 1 machine or 5 orthogonal machines:
 
-1. **Initial state constructibility:** Every `initial` state (at machine root or inside any composite state) must have **zero required parameters without defaults**.
-2. **Effect scope confinement (kills self-cancelling deadlocks):**
-   - Events emitted by an `effect` (`eff.ok`, `eff.fail`, `eff.<progress>`) may **only** be handled inside its declared `in:` state (or a substate of `in:`).
-   - A transition triggered by an `effect`'s progress event (`eff.<progress>`) **cannot** exit `eff`'s `in:` scope (compiler rejects self-cancelling happy paths!).
-3. **Zero dead wires & zero orphan events:**
-   - Every local `in` fact, `effect` (`ok`, `fail`, `emits`), and `resource` (`emits`) must have **≥ 1 handler** in a reachable state.
-   - Every referenced `context/fact`, `view.*`, `TypeRef`, and `StatePath` must resolve cleanly.
-4. **Strict layer & dependency DAG:**
-   - `layers [lowest, ..., highest]` defines an acyclic partial order; `context` `allow` edges may only point to the **same or lower** layer.
-   - Cross-context causal cycles (`A emits f1 -> B emits f2 -> A emits f1`) are compile errors.
-5. **View & Resource Key typing:**
-   - Every `view` declares an explicit return `TypeRef`.
-   - Every `resource` `each: view.X` requires `view.X` to return `K[]` where `K` is either a primitive (`string` | `u64`) or a `struct` with a stable `id: string` field (key equality compares `id`, never JS object reference identity!).
-6. **Composite state & handler precedence:**
-   - Leaf states take priority over ancestor superstates, which take priority over root transitions (standard Harel/Samek semantics).
-   - Duplicate `on <event>` within the same state is a compile error.
-   - Self-transitions (`connecting -> connecting`) are **external** (run `on_exit` → allocate new activation ID → run `on_enter` → abort previous `in: connecting` work). Passive in-state listeners (`on <event>` with no `->`) are **internal** (keep activation ID, keep scoped work alive).
-7. **Target constructor binding:**
-   - Single-target transitions (`-> target(a, b)`) bind arguments **strictly by field name** (from current state fields + event fields; ambiguity between state and event field name is a compile error requiring a pure branch handler).
-   - Multi-target transitions (`-> A | B | stay`) delegate branch choice to a generated `next.A({...}) | next.B({...}) | next.stay()` return type in `*.pure.*` (zero undeclared `stay` backdoors!).
-   - Per-branch `emit pub F` binds strictly to that specific branch; for shared exit/entry facts, use `on_enter` / `on_exit`.
+- **`PureContract`:** Always keyed by machine name (`{ guard: { idle: { ... }, properties: { ... } }, views: { ... } }`). Adding a 2nd machine later never breaks existing handlers or tests.
+- **`Snapshot`:** Always `{ readonly <machine>: State | Record<string, State>; readonly <machine>Data: Data }`.
+- **`initialData`:** Always `{ readonly <machine>?: Partial<Data> }`.
+- **`views` pure fn:**
+  - Single local machine read (`reads guard`): `(state, data[, kernels]) => Ret`
+  - Multi-machine or cross-context read (`reads guard, probes, hub/status`): `(reads[, kernels]) => Ret`
+- **Pure contexts (zero `effect`s and zero `resource`s):** Emit zero `IoContract`, zero `defineXIo`, zero `Ports`, and zero `io`/`ports` options on `createXContext`.
+- **Keyed `each` contexts:** Expose `pruneIdle(): number` on `ContextHandle`; `ephemeral machine (each ...)` also auto-prunes idle instances after every step.
+- **One snapshot reader:** `ctx.getSnapshot()` (memoized, React 19 `useSyncExternalStore`-safe).
+- **One coordinator:** `createMachineGroup({ clock })` owns the shared FIFO bus, clock, atomic `batch()`, cross-context `reads`, `inspect()`, 200-event flight recorder (`exportTrace()` / `replayTrace()`), and reverse-order `dispose()`. Passing both `group` and `clock` throws fast.
 
 ---
 
-## 4. Exact v0 Runtime Semantics
+## 4. Transition Inheritance & Expression-Free `set`
 
-### 4.1 Per-Context FIFO Run-to-Completion
-- Each `context` executes events through a strict FIFO queue. Re-entrant dispatches (e.g., `on_enter emit pub ...`) enqueue in deterministic order so all listeners observe one total causal order.
-- Unhandled active-launch events (an event arriving in a state with no matching `on` clause) are **safely ignored** (logged in dev trace, never throws).
-
-### 4.2 Launch-Token Fencing (Replaces Scalar State Epochs!)
-A single scalar state epoch breaks nested states, `concurrency: latest`, and keyed resource replacement. Instead, the runtime assigns **three monotonic IDs**:
-1. **`activationId`** — unique per active state node in the HSM stack (`running` and `running.streaming` have distinct activation IDs; leaving `running.streaming` invalidates `running.streaming` without disturbing `running`!).
-2. **`launchId`** — unique per `effect` invocation (invalidated immediately when superseded by `concurrency: latest` OR when its `in:` state's `activationId` exits!).
-3. **`handleId` + attached `key`** — unique per keyed `resource` instance. Every `emit` from a `resource` automatically carries `{ key, ...payload }` and is dropped if `handleId` was revoked/replaced.
-
-**Result:** A late snapshot from Thread A (after `threadSelected` switched `each:` to Thread B while staying inside `active`) has a revoked `handleId` **and** carries `ev.key = threadA`—making Thread A → Thread B corruption structurally impossible.
-
-### 4.3 Resource Cleanup Race Guarantee
-- Resource implementations return a cleanup function `() => void | Promise<void>`.
-- If a resource's key disappears (or its `in:` state exits) while its `async` startup is still awaiting, the reconciler marks `handleId` revoked immediately (suppressing all future `emit`s) and invokes the returned cleanup as soon as startup resolves.
-
-### 4.4 State-Scoped Timers (`after <duration> -> <target>`)
-- Scheduled through the injected `ClockPort` on entering the state and bound to that state's `activationId`.
-- Automatically cancelled on state exit; advances deterministically under a fake clock in `machine verify`.
-
-### 4.5 Purity & Capability Walls (`machine check`)
-Every context has **1 map + 2 native files**:
-- `<name>.machine` — the bones
-- `<name>.gen.ts` — generated types, transition runner, launch-fenced reconciler, and headless `<name>.views.*` + `<name>.in.*`
-- `<name>.pure.ts` — pure state handlers, views, and `property` predicates (AST-checked: zero `fetch`, `EventSource`, `WebSocket`, `localStorage`, `setTimeout`, `Date.now`, `Math.random`, `as any`, `as unknown as`, empty `catch {}`, or non-allowed imports)
-- `<name>.io.ts` — effects & resources receiving **only** declared `uses: [...]` ports + typed `ok()` / `fail()` / `emit.*()` helpers. Both TS (`--emit ts`) and future Rust (`--emit rust`) generate a thin **`IoRunner`** helper owning `AbortController`/`CancellationToken` maps and `launchId`/`handleId` stamping—so user/LLM I/O code never touches raw launch tokens or manual cancel maps, while state stays a plain value (zero `World` runtime).
-
-*(Closed-world rule: every `.ts` file inside `contexts/` must belong to a declared context; unlisted files fail `machine check`.)*
+- **Parent & Root Inheritance:** Events bubble from active leaf state → parent compound states → machine root (`rootTransitions`); first match wins. Put shared exits/resets on the parent state or machine root rather than repeating them across sibling states.
+- **Declarative `set { ... }`:** Supported on:
+  - transitions (`on ev -> target set { ... }`),
+  - explicit stays (`on ev -> stay set { ... }`),
+  - passive in-state updates (`on ev set { ... }`),
+  - state entry (`on_enter set { ... }`).
+  When a transition's target and fields are fully determined by `set` / auto-bind, its handler in `*.pure.ts` / `*.pure.rs` becomes optional.
 
 ---
 
-## 5. Honest Verification & Diffing (`machine check` / `verify` / `diff`)
+## 5. Static Checks (`machine check`)
+
+1. **Workspace DAG:** Every `allow` edge respects `layers` order and has zero cycles; cross-context `pub fact`s and `pub view` reads require `allow`.
+2. **Closed-World Scope:** Every `effect` / `resource` event is confined to its `in:` state; self-cancelling effect progress transitions are rejected; `reaches` capabilities are strictly enforced.
+3. **Constructibility & Reachability:** Initial states/children cannot require undefaulted params; unreachable states and pointless self-transitions are rejected; `extern type` is forbidden; `value type` forbids Node/IO modules.
+4. **Type-Checked `set` & Defaults:** Every `set` target field and RHS (`ev.*`, `state.*`, `data.*`, literal) and every struct/enum default is checked against exact field types.
+5. **Closed-World TS Guard (`--dir`):** Scans every file in the context directory — only `<ctx>.gen.ts`, `<ctx>.pure.ts`, `<ctx>.io.ts` (plus `types.gen.ts`) may exist. Bans `any`, `as`, `eval`, `fetch`, `Date.now`, `Math.random`, DOM/Node globals, timers, and top-level mutable state in `*.pure.ts`.
+6. **Rust Emitter Honesty (`--emit rust`):** Emits `#![forbid(unsafe_code)]`, zero-dep pure step engine + `auto_verify` + exhaustive `bfs_verify`. Fails fast if a context uses features Rust doesn't lower yet (`>1 machine`, `kernels`, `resource`, cross-context `reads`).
+
+---
+
+## 6. CLI Commands
 
 ```bash
-machine build --emit ts              # emits *.gen.ts
-machine check                        # parse + link + scope rules + AST purity & closed-world file lock
-machine verify                       # HSM reachability + 10k seeded property fuzzer + vacuity/mutation check
-machine diff --git-base origin/main  # Linear Statechart diff + EVERY changed pure/io/property slot
-machine view contexts/hub/hub.machine # renders Samek Linear Statechart outline
+machine check [--dir <contexts_dir>] <file.machine...>
+machine view <file.machine>
+machine build --emit ts|rust [--runtime <import>] --out <dir> <file.machine...>
+machine dev   --emit ts|rust [--runtime <import>] --out <dir> [--check-dir <dir>] [--interval-ms <ms>] <file.machine...>
 ```
 
-- **No misleading empty diffs:** `machine diff --git-base` always lists **both** `.machine` behavioral diffs **and** every modified handler/view/effect/property in `*.pure.ts` and `*.io.ts`.
-- **Anti-tautology guard on `property` tests:** `machine verify` tracks how often each `property` guard actually triggers during chaos fuzzing and fails any `property` that is **vacuously true** (never exercised or passes under seeded state mutations).
-- **No false liveness proofs:** `property` predicates check safety properties over `(before, after, event)` across deterministic chaos runs (including fake-clock timer expiry and simulated effect failures); temporal "eventually" claims are not claimed as proven.
+Default `--runtime` is `@fourthplaces/machine-runtime`.

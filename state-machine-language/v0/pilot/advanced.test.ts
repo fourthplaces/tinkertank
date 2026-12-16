@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { autoVerifyContext, createContextBus, createFakeClock, createMachineGroup } from '../runtime/index.ts';
+import { createContextRuntime, createMachineGroup } from '../runtime/index.ts';
 import { createMachineReactHooks } from '../runtime/react.ts';
+import { autoVerifyContext, createFakeClock } from '../runtime/testing.ts';
 import { AgentRunsSpec, createAgentRunsContext, defineAgentRunsIo } from './gen/agentRuns.gen.ts';
 import { agentRunsPure } from './gen/agentRuns.pure.ts';
 import { createDropdownContext, DropdownSpec } from './gen/dropdown.gen.ts';
@@ -18,8 +19,8 @@ function deferred<T>() {
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
 test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + Dynamic Exponential Backoff', async () => {
-  const bus = createContextBus();
   const clock = createFakeClock();
+  const group = createMachineGroup({ clock });
 
   const runs = new Map<
     string,
@@ -33,8 +34,7 @@ test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + D
   >();
 
   const ctx = createAgentRunsContext({
-    bus,
-    clock,
+    group,
     pure: agentRunsPure,
     io: defineAgentRunsIo({
       effects: {
@@ -58,20 +58,20 @@ test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + D
   });
 
   // Gap #1 pure on_enter hook ran on initial bootstrap!
-  assert.deepEqual(ctx.getState().workerData.hookLog, ['entered:ready']);
+  assert.deepEqual(ctx.getSnapshot().workerData.hookLog, ['entered:ready']);
 
   // Gap #4: Dynamic exponential backoff (attempt 1 -> 1s, attempt 2 -> 2s)
   ctx.in.workerDropped({ reason: 'tcp reset' });
-  assert.equal(ctx.getState().worker.state, 'backoff');
+  assert.equal(ctx.getSnapshot().worker.state, 'backoff');
   clock.advance(999);
-  assert.equal(ctx.getState().worker.state, 'backoff');
+  assert.equal(ctx.getSnapshot().worker.state, 'backoff');
   // Second drop while in backoff bumps attempt -> 2 (external self-transition cancels old 1s timer, schedules 2s!)
   ctx.in.workerDropped({ reason: 'still down' });
   clock.advance(1000);
-  assert.equal(ctx.getState().worker.state, 'backoff', 'attempt 2 must wait full 2000ms!');
+  assert.equal(ctx.getSnapshot().worker.state, 'backoff', 'attempt 2 must wait full 2000ms!');
   clock.advance(1000);
-  assert.equal(ctx.getState().worker.state, 'ready');
-  assert.deepEqual(ctx.getState().workerData.hookLog, ['entered:ready', 'entered:ready']);
+  assert.equal(ctx.getSnapshot().worker.state, 'ready');
+  assert.deepEqual(ctx.getSnapshot().workerData.hookLog, ['entered:ready', 'entered:ready']);
 
   // Gap #2 + #3: Two concurrent keyed thread runs operating orthogonally to `worker`!
   ctx.in.runRequested({ threadId: 't-A', prompt: 'hello A' });
@@ -89,7 +89,7 @@ test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + D
   // `running` stays alive: `streamRun` MUST NOT abort, and `runId` + `tokens` MUST be preserved!
   runA.emitApproval('ticket-42');
   assert.equal(runA.aborted, false, 'LCA sibling transition inside running MUST NOT abort streamRun!');
-  const sA1 = ctx.getState().threadRun['t-A'];
+  const sA1 = ctx.getSnapshot().threadRun['t-A'];
   assert.equal(sA1.state, 'running.waitingApproval');
   if (sA1.state === 'running.waitingApproval') {
     assert.equal(sA1.runId, 'run-t-A');
@@ -101,7 +101,7 @@ test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + D
   ctx.in.approvalResolved({ threadId: 't-A', approved: true });
   assert.equal(runA.aborted, false);
   runA.emitDelta('Done!');
-  const sA2 = ctx.getState().threadRun['t-A'];
+  const sA2 = ctx.getSnapshot().threadRun['t-A'];
   assert.equal(sA2.state, 'running.streaming');
   if (sA2.state === 'running.streaming') {
     assert.equal(sA2.tokens, 'Alpha Done!');
@@ -111,29 +111,31 @@ test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + D
   ctx.in.runCancelled({ threadId: 't-A' });
   assert.equal(runA.aborted, true);
   assert.equal(runB.aborted, false);
-  assert.equal(ctx.getState().threadRun['t-A'].state, 'idle');
-  assert.equal(ctx.getState().threadRun['t-B'].state, 'running.streaming');
+  assert.equal(ctx.getSnapshot().threadRun['t-A'].state, 'idle');
+  assert.equal(ctx.getSnapshot().threadRun['t-B'].state, 'running.streaming');
   assert.equal(ctx.views.activeRunCount(), 1);
 
   // Unkeyed cross-context broadcast `hubClient/left` aborts ALL remaining live thread runs!
-  bus.publish('hubClient/left', {});
+  group.bus.publish('hubClient/left', {});
   await flush();
   assert.equal(runB.aborted, true, 'hubClient/left broadcast must abort remaining thread runs!');
-  assert.equal(ctx.getState().threadRun['t-B'].state, 'idle');
+  assert.equal(ctx.getSnapshot().threadRun['t-B'].state, 'idle');
   assert.equal(ctx.views.activeRunCount(), 0);
+  // Typed keyed handle exposes `pruneIdle()` directly!
+  assert.equal(ctx.pruneIdle(), 2);
 
-  ctx.dispose();
+  group.dispose();
 });
 
 test('UI Kit Dropdown: keyboard wrap, 500ms typeahead reset, Escape auto-cancel, and chaos fuzzer + anti-vacuity', async () => {
   const clock = createFakeClock();
-  const bus = createContextBus();
+  const group = createMachineGroup({ clock });
   const picked: number[] = [];
-  bus.subscribe((fact, p) => {
+  group.bus.subscribe((fact, p) => {
     if (fact === 'dropdown/picked') picked.push(p.index as number);
   });
 
-  const menu = createDropdownContext({ pure: dropdownPure, clock, bus });
+  const menu = createDropdownContext({ pure: dropdownPure, group });
   assert.deepEqual(menu.views.ui(), { open: false, highlighted: -1, query: '' });
 
   // Open with 3 items & wrap highlight backward: 0 -> 2
@@ -146,14 +148,14 @@ test('UI Kit Dropdown: keyboard wrap, 500ms typeahead reset, Escape auto-cancel,
   menu.in.charTyped({ ch: 'c' });
   clock.advance(400);
   menu.in.charTyped({ ch: 'l' });
-  assert.equal(menu.getState().menu.state, 'open.typing');
+  assert.equal(menu.getSnapshot().menu.state, 'open.typing');
   assert.equal(menu.views.ui().query, 'cl');
 
   // 400ms later still typing (timer restarted); at 500ms returns to browsing with empty query
   clock.advance(400);
-  assert.equal(menu.getState().menu.state, 'open.typing');
+  assert.equal(menu.getSnapshot().menu.state, 'open.typing');
   clock.advance(100);
-  assert.equal(menu.getState().menu.state, 'open.browsing');
+  assert.equal(menu.getSnapshot().menu.state, 'open.browsing');
   assert.equal(menu.views.ui().query, '');
 
   // Pick emits pub fact and closes
@@ -166,8 +168,8 @@ test('UI Kit Dropdown: keyboard wrap, 500ms typeahead reset, Escape auto-cancel,
   menu.in.charTyped({ ch: 'g' });
   menu.in.dismissed();
   clock.advance(1000);
-  assert.equal(menu.getState().menu.state, 'closed');
-  menu.dispose();
+  assert.equal(menu.getSnapshot().menu.state, 'closed');
+  group.dispose();
 
   // Zero-boilerplate chaos fuzzer + anti-vacuity proof
   const report = await autoVerifyContext(DropdownSpec, dropdownPure, {
@@ -384,7 +386,7 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
         emits: [],
       },
     ],
-    views: [{ name: 'items', isPub: true, machine: 'worker', state: null }],
+    views: [{ name: 'items', isPub: true, reads: [{ kind: 'local', machine: 'worker', state: null }] }],
   };
 
   let throwFirst = true;
@@ -456,12 +458,12 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
 
   // 2. Ghost keyed suppression: `otherEvent` is not handled by `worker`, so passing `{ id: 'ghost' }` must NOT create an instance!
   rt.dispatch('otherEvent', { id: 'ghost' });
-  assert.deepEqual(Object.keys((rt.getState().worker as Record<string, unknown>) ?? {}), []);
+  assert.deepEqual(Object.keys((rt.getSnapshot().worker as Record<string, unknown>) ?? {}), []);
 
   // 3. `stay` writeback + resource reconciliation + `::` key collision freedom + throwing resource cleanup
   rt.dispatch('updateCount', { id: 'a::b', items: ['c', 'boom-res'] });
   rt.dispatch('updateCount', { id: 'a', items: ['b::c'] });
-  const wSnap = rt.getState().worker as Record<string, { count: number }>;
+  const wSnap = rt.getSnapshot().worker as Record<string, { count: number }>;
   assert.equal(wSnap['a::b']?.count, 1, 'stay transition must persist primitive state mutations');
   assert.ok(openedResources.includes('c'));
   assert.ok(openedResources.includes('b::c'));
@@ -482,7 +484,7 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
   assert.equal(rt.inspect().activeResources.length, 0);
   const pruned = rt.pruneIdle();
   assert.equal(pruned, 2);
-  assert.deepEqual(Object.keys((rt.getState().worker as Record<string, unknown>) ?? {}), []);
+  assert.deepEqual(Object.keys((rt.getSnapshot().worker as Record<string, unknown>) ?? {}), []);
   assert.ok(closedResources.length >= 2);
   rt.dispose();
 
@@ -536,9 +538,9 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
     { pure: {} },
   );
   ephRt.dispatch('start', { id: 'j1' });
-  assert.deepEqual(Object.keys((ephRt.getState().task as Record<string, unknown>) ?? {}), ['j1']);
+  assert.deepEqual(Object.keys((ephRt.getSnapshot().task as Record<string, unknown>) ?? {}), ['j1']);
   ephRt.dispatch('finish', { id: 'j1' });
-  assert.deepEqual(Object.keys((ephRt.getState().task as Record<string, unknown>) ?? {}), []);
+  assert.deepEqual(Object.keys((ephRt.getSnapshot().task as Record<string, unknown>) ?? {}), []);
   ephRt.dispose();
 
   // 7. Expression-free `set` bindings execute passive & active state+data updates with ZERO pure handlers!
@@ -619,18 +621,116 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
     { pure: {} },
   );
   setRt.dispatch('fail', { message: 'boom' });
-  assert.equal((setRt.getState().m as { error: string | null }).error, 'boom');
-  assert.equal((setRt.getState().data as { lastError: string | null }).lastError, 'boom');
+  assert.equal((setRt.getSnapshot().m as { error: string | null }).error, 'boom');
+  assert.equal((setRt.getSnapshot().mData as { lastError: string | null }).lastError, 'boom');
   setRt.dispatch('got', { holds: ['h1', 'h2'] });
-  assert.deepEqual((setRt.getState().m as { holds: string[]; error: string | null }), {
+  assert.deepEqual((setRt.getSnapshot().m as { holds: string[]; error: string | null }), {
     state: 'attached',
     holds: ['h1', 'h2'],
     error: null,
   });
   setRt.dispatch('clear');
-  assert.deepEqual(setRt.getState().m, { state: 'cleared', note: 'wiped' });
-  assert.equal((setRt.getState().data as { lastError: string | null }).lastError, null);
+  assert.deepEqual(setRt.getSnapshot().m, { state: 'cleared', note: 'wiped' });
+  assert.equal((setRt.getSnapshot().mData as { lastError: string | null }).lastError, null);
   setRt.dispose();
+
+  // 8. `on_enter set { ... }`, `-> stay set { ... }`, and `group`+`clock` conflict fail-fast!
+  const conflictGroup = createMachineGroup();
+  assert.throws(
+    () =>
+      createDropdownContext({
+        pure: dropdownPure,
+        group: conflictGroup,
+        clock: createFakeClock(),
+      }),
+    /Pass either 'group' or 'clock', not both/,
+  );
+  conflictGroup.dispose();
+
+  const enterStayRt = createContextRuntime(
+    {
+      name: 'enterStayDemo',
+      inFacts: ['filter', 'go', 'back'],
+      machines: [
+        {
+          name: 'm',
+          eachKey: null,
+          initialState: 'idle',
+          dataDefaults: () => ({ busy: true, query: '' }),
+          rootTransitions: [],
+          properties: [],
+          states: {
+            idle: {
+              path: 'idle',
+              parent: null,
+              initialChild: null,
+              ownFields: ['tag'],
+              defaults: () => ({ tag: 'init' }),
+              onEnterHooks: [],
+              onEnterSet: [{ field: 'busy', target: 'data', kind: 'lit', value: () => false }],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                {
+                  events: ['filter'],
+                  targets: ['stay'],
+                  emitPubs: [],
+                  autoBind: { target: 'stay', args: [] },
+                  set: [
+                    { field: 'query', target: 'data', kind: 'ev', source: 'query' },
+                    { field: 'tag', target: 'state', kind: 'ev', source: 'tag' },
+                  ],
+                },
+                {
+                  events: ['go'],
+                  targets: ['active'],
+                  emitPubs: [],
+                  autoBind: { target: 'active', args: [] },
+                  set: [{ field: 'busy', target: 'data', kind: 'lit', value: () => true }],
+                },
+              ],
+            },
+            active: {
+              path: 'active',
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                {
+                  events: ['back'],
+                  targets: ['idle'],
+                  emitPubs: [],
+                  autoBind: { target: 'idle', args: [] },
+                },
+              ],
+            },
+          },
+        },
+      ],
+      effects: [],
+      resources: [],
+      views: [],
+    },
+    { pure: {} },
+  );
+  // `on_enter set { busy: false }` ran on initial boot!
+  assert.equal((enterStayRt.getSnapshot().mData as { busy: boolean }).busy, false);
+  // `-> stay set` updates BOTH data and state fields without leaving `idle`!
+  enterStayRt.dispatch('filter', { query: 'abc', tag: 'filtered' });
+  assert.deepEqual(enterStayRt.getSnapshot().m, { state: 'idle', tag: 'filtered' });
+  assert.equal((enterStayRt.getSnapshot().mData as { query: string }).query, 'abc');
+  // Transition active -> idle re-fires `on_enter set { busy: false }`
+  enterStayRt.dispatch('go');
+  assert.equal((enterStayRt.getSnapshot().mData as { busy: boolean }).busy, true);
+  enterStayRt.dispatch('back');
+  assert.equal((enterStayRt.getSnapshot().mData as { busy: boolean }).busy, false);
+  enterStayRt.dispose();
 });
 
 test('autoVerifyContext synthesizes typed valueSamples for named opaque schemas', async () => {
@@ -685,17 +785,19 @@ test('autoVerifyContext synthesizes typed valueSamples for named opaque schemas'
       views: [],
     },
     {
-      ready: {
-        loaded: (
-          _state: unknown,
-          ev: { report: { daemonUrl: string }; tag: { label: string } },
-          data: { lastUrl: string },
-        ) => {
-          // Would throw TypeError if opaque synthesized `{}` instead of valueSamples!
-          const url = ev.report.daemonUrl.replace(/\/+$/, '');
-          assert.equal(typeof ev.tag.label, 'string');
-          seenUrls.push(url);
-          data.lastUrl = url;
+      m: {
+        ready: {
+          loaded: (
+            _state: unknown,
+            ev: { report: { daemonUrl: string }; tag: { label: string } },
+            data: { lastUrl: string },
+          ) => {
+            // Would throw TypeError if opaque synthesized `{}` instead of valueSamples!
+            const url = ev.report.daemonUrl.replace(/\/+$/, '');
+            assert.equal(typeof ev.tag.label, 'string');
+            seenUrls.push(url);
+            data.lastUrl = url;
+          },
         },
       },
     },
@@ -711,4 +813,51 @@ test('autoVerifyContext synthesizes typed valueSamples for named opaque schemas'
   assert.equal(report.context, 'opaqueSampleTest');
   assert.ok(seenUrls.length > 0);
   assert.ok(seenUrls.every((u) => u === 'http://127.0.0.1:7777' || u === 'http://localhost:8888'));
+});
+
+test('pilot/gen/*.gen.ts matches current release machine compiler output byte-for-byte', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+
+  const v0Dir = resolve(import.meta.dirname, '..');
+  const bin = join(v0Dir, 'target/release/machine');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-pilot-fresh-'));
+  try {
+    execFileSync(
+      bin,
+      [
+        'build',
+        '--emit',
+        'ts',
+        '--runtime',
+        '../../runtime/index.ts',
+        '--out',
+        tmp,
+        'pilot/workspace.machine',
+        'pilot/hub.machine',
+        'pilot/airail.machine',
+        'pilot/agentRuns.machine',
+        'pilot/canvasTool.machine',
+        'pilot/dropdown.machine',
+      ],
+      { cwd: v0Dir, stdio: 'pipe' },
+    );
+    for (const f of [
+      'hubClient.gen.ts',
+      'airail.gen.ts',
+      'agentRuns.gen.ts',
+      'canvasTool.gen.ts',
+      'dropdown.gen.ts',
+    ]) {
+      assert.equal(
+        readFileSync(join(v0Dir, 'pilot/gen', f), 'utf8'),
+        readFileSync(join(tmp, f), 'utf8'),
+        `pilot/gen/${f} is stale relative to current machine compiler!`,
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

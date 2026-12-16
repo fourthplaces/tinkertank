@@ -16,38 +16,6 @@ export interface ClockPort {
   setTimeout(fn: () => void, ms: number): () => void;
 }
 
-export function createFakeClock(startMs = 0): ClockPort & { advance(ms: number): void } {
-  let current = startMs;
-  let nextId = 1;
-  const timers = new Map<number, { at: number; fn: () => void }>();
-  return {
-    now: () => current,
-    setTimeout(fn, ms) {
-      const id = nextId++;
-      timers.set(id, { at: current + ms, fn });
-      return () => {
-        timers.delete(id);
-      };
-    },
-    advance(ms) {
-      const target = current + ms;
-      while (true) {
-        let earliest: { id: number; at: number; fn: () => void } | null = null;
-        for (const [id, t] of timers.entries()) {
-          if (t.at <= target && (!earliest || t.at < earliest.at)) {
-            earliest = { id, at: t.at, fn: t.fn };
-          }
-        }
-        if (!earliest) break;
-        timers.delete(earliest.id);
-        current = earliest.at;
-        earliest.fn();
-      }
-      current = target;
-    },
-  };
-}
-
 export const realClock: ClockPort = {
   now: () => Date.now(),
   setTimeout(fn, ms) {
@@ -61,7 +29,7 @@ export interface ContextBus {
   subscribe(listener: (fact: string, payload: Record<string, unknown>) => void): () => void;
 }
 
-export function createContextBus(): ContextBus {
+function createContextBus(): ContextBus {
   const listeners = new Set<(fact: string, payload: Record<string, unknown>) => void>();
   const queue: Array<{ fact: string; payload: Record<string, unknown> }> = [];
   let draining = false;
@@ -145,11 +113,10 @@ export interface SpecState {
   readonly path: string;
   readonly parent: string | null;
   readonly initialChild: string | null;
-  readonly terminal: boolean;
   readonly ownFields: readonly string[];
   readonly defaults: () => Record<string, unknown>;
   readonly onEnterHooks: readonly string[];
-  readonly onExitHooks: readonly string[];
+  readonly onEnterSet?: readonly SpecSetAssign[];
   readonly onEnterPub: readonly SpecEmitPub[];
   readonly onExitPub: readonly SpecEmitPub[];
   readonly timers: readonly SpecTimer[];
@@ -206,12 +173,7 @@ export type SpecViewRead =
 export interface SpecView {
   readonly name: string;
   readonly isPub: boolean;
-  readonly machine: string | null;
-  readonly state: string | null;
-  readonly compound?: boolean;
-  readonly machines?: readonly string[];
-  readonly crossViews?: ReadonlyArray<{ readonly context: string; readonly view: string }>;
-  readonly reads?: readonly SpecViewRead[];
+  readonly reads: readonly SpecViewRead[];
 }
 
 export type SpecTypeSchema =
@@ -334,14 +296,14 @@ function callFn(fn: UnknownFn, ...args: unknown[]): unknown {
   return (fn as (...a: unknown[]) => unknown)(...args);
 }
 
-function isStrictPlainObject(v: unknown): v is Record<string, unknown> {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
 
 /**
- * Shallow-safe structural clone used ONLY for property `before` snapshots and mutation testing.
+ * Shallow-safe structural clone used ONLY for property `before` snapshots and flight recorder.
  * Preserves opaque `value type` instances (`Uint8Array`, `Map`, `Set`, class instances) and
  * avoids `JSON.parse(JSON.stringify(...))` overhead/corruption.
  */
@@ -352,16 +314,12 @@ function cloneSnapshot<T>(v: T, depth = 0): T {
     for (let i = 0; i < v.length; i++) out[i] = cloneSnapshot(v[i], depth + 1);
     return out as unknown as T;
   }
-  if (!isStrictPlainObject(v)) return v;
+  if (!isPlainObject(v)) return v;
   const out: Record<string, unknown> = {};
   for (const [k, val] of Object.entries(v)) {
     out[k] = cloneSnapshot(val, depth + 1);
   }
   return out as T;
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function packArgs(fields: readonly string[], args: readonly unknown[]): Record<string, unknown> {
@@ -489,11 +447,10 @@ export interface MachineGroup {
 
 export function createMachineGroup(opts?: {
   readonly clock?: ClockPort;
-  readonly bus?: ContextBus;
   readonly maxTraceEvents?: number;
 }): MachineGroup {
   const clock = opts?.clock ?? realClock;
-  const rawBus = opts?.bus ?? createContextBus();
+  const rawBus = createContextBus();
   const maxTrace = opts?.maxTraceEvents ?? 200;
   const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
   const listeners = new Set<() => void>();
@@ -659,14 +616,12 @@ export interface RuntimeOptions {
   readonly ports?: Readonly<Record<string, unknown>>;
   readonly initialData?: Readonly<Record<string, unknown>>;
   readonly group?: MachineGroup;
-  readonly bus?: ContextBus;
   readonly clock?: ClockPort;
   readonly enforceProperties?: boolean;
   readonly onEvent?: (ev: Record<string, unknown>, state: Record<string, unknown>) => void;
 }
 
 export interface RuntimeInstance {
-  getState(): Record<string, unknown>;
   /** Referentially-stable snapshot for React 19 `useSyncExternalStore`. */
   getSnapshot(): Record<string, unknown>;
   /** Subscribe to committed state changes (React 19 `useSyncExternalStore` compatible). */
@@ -683,10 +638,15 @@ export interface RuntimeInstance {
 }
 
 export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): RuntimeInstance {
-  const clock = opts.clock ?? opts.group?.clock ?? realClock;
+  if (opts.group && opts.clock) {
+    throw new Error(
+      `[${spec.name}] Pass either 'group' or 'clock', not both (MachineGroup owns the shared clock)`,
+    );
+  }
+  const clock = opts.group?.clock ?? opts.clock ?? realClock;
   const ports: Readonly<Record<string, unknown>> = opts.ports ?? {};
   const kernels: Readonly<Record<string, unknown>> = opts.kernels ?? {};
-  const bus = opts.bus ?? opts.group?.bus ?? createContextBus();
+  const bus = opts.group?.bus ?? createContextBus();
   const pure = asRecord(opts.pure);
   const scheduleNotify = (fn: () => void) => {
     if (opts.group) {
@@ -698,7 +658,6 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   const io = asRecord(opts.io);
   const enforceProperties = opts.enforceProperties ?? true;
   const hasProperties = enforceProperties && spec.machines.some((m) => m.properties.length > 0);
-  const multiMachine = spec.machines.length > 1;
   const recentEvents: InspectionEventEntry[] = [];
   const MAX_RECENT_EVENTS = 50;
 
@@ -737,7 +696,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     machineHandledEvents.set(m.name, handled);
     const defaults = m.dataDefaults();
     if (opts.initialData) {
-      const initSrc = multiMachine ? asRecord(opts.initialData[m.name]) : opts.initialData;
+      const initSrc = asRecord(opts.initialData[m.name]);
       for (const [k, v] of Object.entries(initSrc)) {
         if (v !== undefined) defaults[k] = v;
       }
@@ -763,7 +722,6 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   });
 
   function pureForMachine(machineName: string): Record<string, unknown> {
-    if (!multiMachine) return pure;
     return asRecord(pure[machineName]);
   }
 
@@ -817,32 +775,15 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   function assembleSnapshot(): Record<string, unknown> {
     const out: Record<string, unknown> = {};
-    if (spec.machines.length === 1) {
-      const m = spec.machines[0];
-      out.data = machineDataSnaps.get(m.name) ?? {};
-    }
     for (const m of spec.machines) {
       out[m.name] = machineStateSnaps.get(m.name) ?? {};
-      if (multiMachine) {
-        out[`${m.name}Data`] = machineDataSnaps.get(m.name) ?? {};
-      }
+      out[`${m.name}Data`] = machineDataSnaps.get(m.name) ?? {};
     }
     return out;
   }
 
-  function snapshot(): Record<string, unknown> {
-    for (const m of spec.machines) {
-      refreshMachineSnap(m);
-    }
-    return assembleSnapshot();
-  }
-
   function propertySnapshot(): Record<string, unknown> {
     const out: Record<string, unknown> = {};
-    if (spec.machines.length === 1) {
-      const m = spec.machines[0];
-      out.data = cloneSnapshot(machineData.get(m.name) ?? {});
-    }
     for (const m of spec.machines) {
       const mInsts = instances.get(m.name)!;
       if (m.eachKey) {
@@ -855,9 +796,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const inst = mInsts.get('__singleton__');
         out[m.name] = inst ? cloneSnapshot(projectState(inst)) : {};
       }
-      if (multiMachine) {
-        out[`${m.name}Data`] = cloneSnapshot(machineData.get(m.name) ?? {});
-      }
+      out[`${m.name}Data`] = cloneSnapshot(machineData.get(m.name) ?? {});
     }
     return out;
   }
@@ -980,31 +919,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   for (const v of spec.views) {
     viewMetaMap.set(v.name, v);
-    const localMachines =
-      v.machines && v.machines.length > 0
-        ? v.machines
-        : v.machine
-          ? [v.machine]
-          : v.crossViews && v.crossViews.length > 0
-            ? []
-            : spec.machines[0]
-              ? [spec.machines[0].name]
-              : [];
-    for (const m of localMachines) {
-      const list = machineToViews.get(m) ?? [];
-      if (!list.includes(v.name)) list.push(v.name);
-      machineToViews.set(m, list);
-    }
-    if (v.crossViews) {
-      for (const cv of v.crossViews) {
-        let vm = crossDepToViews.get(cv.context);
+    for (const r of v.reads) {
+      if (r.kind === 'local') {
+        const list = machineToViews.get(r.machine) ?? [];
+        if (!list.includes(v.name)) list.push(v.name);
+        machineToViews.set(r.machine, list);
+      } else {
+        let vm = crossDepToViews.get(r.context);
         if (!vm) {
           vm = new Map();
-          crossDepToViews.set(cv.context, vm);
+          crossDepToViews.set(r.context, vm);
         }
-        const list = vm.get(cv.view) ?? [];
+        const list = vm.get(r.view) ?? [];
         if (!list.includes(v.name)) list.push(v.name);
-        vm.set(cv.view, list);
+        vm.set(r.view, list);
       }
     }
   }
@@ -1015,7 +943,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     const fn = getHandler(pure.views, viewName);
     if (!fn) return null;
 
-    if (vmeta.compound && vmeta.reads) {
+    const isSingleLocal = vmeta.reads.length === 1 && vmeta.reads[0].kind === 'local';
+    if (!isSingleLocal) {
       const readsObj: Record<string, unknown> = {};
       for (const r of vmeta.reads) {
         if (r.kind === 'cross') {
@@ -1048,12 +977,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       return callFn(fn, readsObj, kernels);
     }
 
-    const mname = vmeta.machine ?? spec.machines[0]?.name;
-    if (!mname) return null;
-    const mspec = machineMap.get(mname);
+    const r = vmeta.reads[0] as { readonly kind: 'local'; readonly machine: string; readonly state: string | null };
+    const mspec = machineMap.get(r.machine);
     if (!mspec) return null;
-    const data = machineData.get(mname) ?? {};
-    const mInsts = instances.get(mname)!;
+    const data = machineData.get(r.machine) ?? {};
+    const mInsts = instances.get(r.machine)!;
     if (mspec.eachKey) {
       const rec: Record<string, unknown> = {};
       for (const [k, inst] of mInsts.entries()) {
@@ -1063,7 +991,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
     const inst = mInsts.get('__singleton__');
     if (!inst) return null;
-    if (vmeta.state && !activeNodeFor(inst, vmeta.state)) return null;
+    if (r.state && !activeNodeFor(inst, r.state)) return null;
     return callFn(fn, projectState(inst), data, kernels);
   }
 
@@ -1403,7 +1331,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       if (u in ports) scopedPorts[u] = ports[u];
     }
     const effectData: unknown =
-      emeta.inMachine || !multiMachine
+      emeta.inMachine || spec.machines.length <= 1
         ? { ...(machineData.get(machineName) ?? {}) }
         : Object.fromEntries(spec.machines.map((m) => [m.name, { ...(machineData.get(m.name) ?? {}) }]));
     const ctx: Record<string, unknown> = {
@@ -1468,8 +1396,6 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   }
 
   function exitStackTo(mspec: SpecMachine, inst: MachineInstance, targetDepth: number) {
-    const mpure = pureForMachine(mspec.name);
-    const data = machineData.get(mspec.name) ?? {};
     while (inst.stack.length > targetDepth) {
       const node = inst.stack[inst.stack.length - 1];
       const smeta = mspec.states[node.path];
@@ -1478,15 +1404,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       abortEffectsInNode(mspec.name, inst.instanceKey, node.path, node.activationId);
       abortResourcesInNode(mspec.name, inst.instanceKey, node.path, node.activationId);
 
-      if (smeta) {
+      if (smeta && smeta.onExitPub.length > 0) {
         const projected = projectState(inst);
-        for (const hname of smeta.onExitHooks) {
-          const hfn = getHandler(mpure.hooks, hname);
-          if (hfn) {
-            callFn(hfn, projected, data, kernels);
-            writeBackState(mspec, inst, projected);
-          }
-        }
         for (const pub of smeta.onExitPub) {
           const payload: Record<string, unknown> = {};
           for (const a of pub.args) payload[a] = projected[a];
@@ -1525,6 +1444,19 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       entered.push({ path, actId });
 
       const projected = projectState(inst);
+      if (smeta.onEnterSet && smeta.onEnterSet.length > 0) {
+        const dataUpdates: Array<[string, unknown]> = [];
+        for (const a of smeta.onEnterSet) {
+          const val = evalSetAssignValue(a, {}, projected, data);
+          if (a.target === 'state') {
+            projected[a.field] = val;
+          } else {
+            dataUpdates.push([a.field, val]);
+          }
+        }
+        for (const [k, v] of dataUpdates) data[k] = v;
+        writeBackState(mspec, inst, projected);
+      }
       for (const hname of smeta.onEnterHooks) {
         const hfn = getHandler(mpure.hooks, hname);
         if (hfn) {
@@ -1755,7 +1687,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         if (res && res.__target !== 'stay') {
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
         } else {
-          if (handler) writeBackState(mspec, inst, projected);
+          if (handler) {
+            writeBackState(mspec, inst, projected);
+          } else if (res?.fields && Object.keys(res.fields).length > 0) {
+            writeBackState(mspec, inst, { ...projected, ...res.fields });
+          }
           invalidateMachineViews(mspec.name);
           reconcileResources();
         }
@@ -1831,7 +1767,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             bus.publish(`${spec.name}/${ep.fact}`, p);
           }
         } else {
-          if (handler) writeBackState(mspec, inst, projected);
+          if (handler) {
+            writeBackState(mspec, inst, projected);
+          } else if (res?.fields && Object.keys(res.fields).length > 0) {
+            writeBackState(mspec, inst, { ...projected, ...res.fields });
+          }
           invalidateMachineViews(mspec.name);
           reconcileResources();
         }
@@ -2024,10 +1964,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         bootstrapInstance(m, '__singleton__');
       }
     }
-    cachedSnapshot = snapshot();
+    for (const m of spec.machines) refreshMachineSnap(m);
+    cachedSnapshot = assembleSnapshot();
     reconcileResources();
     viewCache.clear();
-    cachedSnapshot = snapshot();
+    for (const m of spec.machines) refreshMachineSnap(m);
+    cachedSnapshot = assembleSnapshot();
     cachedInspection = null;
   } finally {
     draining = false;
@@ -2050,7 +1992,6 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   let unregisterFromGroup: (() => void) | null = null;
 
   const rtInstance: RuntimeInstance = {
-    getState: () => snapshot(),
     getSnapshot: () => cachedSnapshot,
     subscribe(listener: () => void) {
       subscribers.add(listener);
@@ -2219,544 +2160,3 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   return rtInstance;
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic Chaos Fuzzer + Mutation-Based Anti-Vacuity Verifier (`machine verify`)
-// ---------------------------------------------------------------------------
-
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function mutateSnapshotVariants(
-  snap: Record<string, unknown>,
-  ev: Record<string, unknown>,
-  spec?: RuntimeSpec,
-): Array<Record<string, unknown>> {
-  const variants: Array<Record<string, unknown>> = [];
-  const evStrings = Object.entries(ev)
-    .filter(([k, v]) => k !== 'type' && k !== '$id' && typeof v === 'string' && v.length > 0)
-    .map(([, v]) => v as string);
-  const keyedNames = new Set(
-    (spec?.machines ?? []).filter((m) => m.eachKey).map((m) => m.name),
-  );
-
-  const pushFieldMutations = (
-    recordObj: Record<string, unknown>,
-    getTarget: (cloned: Record<string, unknown>) => Record<string, unknown>,
-  ) => {
-    for (const [k, v] of Object.entries(recordObj)) {
-      if (k === 'state') {
-        const vs = cloneSnapshot(snap);
-        getTarget(vs).state = '__mutated_state__';
-        variants.push(vs);
-        continue;
-      }
-      if (Array.isArray(v)) {
-        const v1 = cloneSnapshot(snap);
-        getTarget(v1)[k] = v.length > 0 ? v.slice(1) : ['__mutated_item__'];
-        variants.push(v1);
-        const v2 = cloneSnapshot(snap);
-        getTarget(v2)[k] = [...v, evStrings[0] ?? '__mutated_extra__'];
-        variants.push(v2);
-        for (const s of evStrings.slice(1, 3)) {
-          const vs = cloneSnapshot(snap);
-          getTarget(vs)[k] = [...v, s];
-          variants.push(vs);
-        }
-      } else if (typeof v === 'boolean') {
-        const v1 = cloneSnapshot(snap);
-        getTarget(v1)[k] = !v;
-        variants.push(v1);
-      } else if (typeof v === 'string' || v === null) {
-        const v1 = cloneSnapshot(snap);
-        getTarget(v1)[k] = v === '__mutated__' ? '' : '__mutated__';
-        variants.push(v1);
-      } else if (typeof v === 'number') {
-        const v1 = cloneSnapshot(snap);
-        getTarget(v1)[k] = v + 999;
-        variants.push(v1);
-      } else if (isPlainObject(v)) {
-        const v1 = cloneSnapshot(snap);
-        const m = { ...(v as Record<string, unknown>), __mutated_key__: ['__mutated__'] };
-        getTarget(v1)[k] = m;
-        variants.push(v1);
-      }
-    }
-  };
-
-  for (const [topKey, topVal] of Object.entries(snap)) {
-    if (!isPlainObject(topVal)) continue;
-    const isKeyedMap =
-      keyedNames.has(topKey) ||
-      (!('state' in topVal) &&
-        Object.values(topVal).some((v) => isPlainObject(v) && typeof v.state === 'string'));
-
-    if (isKeyedMap) {
-      const entries = Object.entries(topVal);
-      // Mutate up to 3 existing keyed instances' states & fields
-      for (const [instKey, instVal] of entries.slice(0, 3)) {
-        if (!isPlainObject(instVal)) continue;
-        pushFieldMutations(
-          instVal,
-          (cloned) => (cloned[topKey] as Record<string, Record<string, unknown>>)[instKey],
-        );
-      }
-      // Drop an existing entry when non-empty
-      if (entries.length > 0) {
-        const vDrop = cloneSnapshot(snap);
-        delete (vDrop[topKey] as Record<string, unknown>)[entries[0][0]];
-        variants.push(vDrop);
-      }
-      // Inject synthetic mutated-state instance(s) so empty or reset maps also test invariants
-      const vInject = cloneSnapshot(snap);
-      (vInject[topKey] as Record<string, unknown>).__mutated_instance__ = {
-        state: '__mutated_state__',
-      };
-      variants.push(vInject);
-      if (evStrings[0]) {
-        const vInjectEv = cloneSnapshot(snap);
-        (vInjectEv[topKey] as Record<string, unknown>)[evStrings[0]] = {
-          state: '__mutated_state__',
-        };
-        variants.push(vInjectEv);
-      }
-      continue;
-    }
-
-    pushFieldMutations(topVal, (cloned) => cloned[topKey] as Record<string, unknown>);
-  }
-  return variants;
-}
-
-export interface VerifyContextOptions {
-  readonly steps?: number;
-  readonly seed?: number;
-  readonly io?: object;
-  readonly ports?: Readonly<Record<string, unknown>>;
-  readonly kernels?: Readonly<Record<string, unknown>>;
-  readonly step: (
-    rng: () => number,
-    rt: RuntimeInstance,
-    bus: ContextBus,
-    clock: ClockPort & { advance(ms: number): void },
-  ) => void;
-  readonly checkVacuity?: boolean;
-  readonly requiredStates?: readonly string[];
-}
-
-export interface VerifyContextReport {
-  readonly context: string;
-  readonly steps: number;
-  readonly seed: number;
-  readonly visitedStates: readonly string[];
-  readonly propertyChecks: Readonly<Record<string, number>>;
-  readonly propertyMutationCatches: Readonly<Record<string, number>>;
-}
-
-export async function verifyContext(
-  spec: RuntimeSpec,
-  pure: object,
-  opts: VerifyContextOptions,
-): Promise<VerifyContextReport> {
-  const steps = opts.steps ?? 500;
-  const seed = opts.seed ?? 1337;
-  const checkVacuity = opts.checkVacuity ?? true;
-  const rng = mulberry32(seed);
-  const clock = createFakeClock(1_000_000);
-  const bus = createContextBus();
-  const visitedStates = new Set<string>();
-  const propertyChecks: Record<string, number> = {};
-  const propertyMutationCatches: Record<string, number> = {};
-  const pureRec = asRecord(pure);
-  const multi = spec.machines.length > 1;
-
-  for (const m of spec.machines) {
-    for (const p of m.properties) {
-      propertyChecks[p] = 0;
-      propertyMutationCatches[p] = 0;
-    }
-  }
-
-  let prevSnap: Record<string, unknown> | null = null;
-  const history: string[] = [];
-
-  function recordStates(snap: Record<string, unknown>) {
-    for (const m of spec.machines) {
-      const val = snap[m.name];
-      if (!isPlainObject(val)) continue;
-      if (m.eachKey) {
-        const curKeys = Object.keys(val);
-        for (const instVal of Object.values(val)) {
-          if (isPlainObject(instVal) && typeof instVal.state === 'string') {
-            visitedStates.add(`${m.name}.${instVal.state}`);
-          }
-        }
-        if (m.autoPrune && m.initialState) {
-          const prevRaw = prevSnap ? prevSnap[m.name] : null;
-          const prevVal = isPlainObject(prevRaw) ? prevRaw : null;
-          const hadPruned =
-            curKeys.length === 0 || (prevVal !== null && Object.keys(prevVal).some((k) => !(k in val)));
-          if (hadPruned) {
-            let leaf = m.initialState;
-            while (m.states[leaf]?.initialChild) leaf = `${leaf}.${m.states[leaf].initialChild}`;
-            visitedStates.add(`${m.name}.${leaf}`);
-          }
-        }
-      } else if (typeof val.state === 'string') {
-        visitedStates.add(`${m.name}.${val.state}`);
-      }
-    }
-  }
-
-  const rt = createContextRuntime(spec, {
-    pure,
-    kernels: opts.kernels,
-    io: opts.io,
-    ports: opts.ports,
-    bus,
-    clock,
-    enforceProperties: true,
-    onEvent(ev, after) {
-      history.push(String(ev.type));
-      if (history.length > 25) history.shift();
-      recordStates(after);
-      const before = prevSnap ?? after;
-      if (checkVacuity) {
-        for (const m of spec.machines) {
-          const mpure = multi ? asRecord(pureRec[m.name]) : pureRec;
-          for (const propName of m.properties) {
-            propertyChecks[propName] = (propertyChecks[propName] ?? 0) + 1;
-            const fn = getHandler(mpure.properties, propName);
-            if (!fn) continue;
-            // Once a property has proven sensitive >= 5 times, skip extra mutation clones for speed
-            if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
-            for (const mutated of mutateSnapshotVariants(after, ev, spec)) {
-              const res = callFn(fn, before, mutated, ev, opts.kernels ?? {});
-              if (res === false) {
-                propertyMutationCatches[propName] = (propertyMutationCatches[propName] ?? 0) + 1;
-                break;
-              }
-            }
-          }
-        }
-      }
-      prevSnap = after;
-    },
-  });
-
-  prevSnap = rt.getState();
-  recordStates(prevSnap);
-
-  const deepStructEqual = (a: unknown, b: unknown, depth = 0): boolean => {
-    if (Object.is(a, b)) return true;
-    if (depth > 8 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-    if (Array.isArray(a) || Array.isArray(b)) {
-      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        if (!deepStructEqual(a[i], b[i], depth + 1)) return false;
-      }
-      return true;
-    }
-    if (!isStrictPlainObject(a) || !isStrictPlainObject(b)) return false;
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    for (const k of ka) {
-      if (!(k in b) || !deepStructEqual(a[k], b[k], depth + 1)) return false;
-    }
-    return true;
-  };
-
-  const verifyKernelViewDeterminism = () => {
-    if (!opts.kernels) return;
-    const snap = rt.getState();
-    const viewsTable = asRecord(pureRec.views);
-    for (const v of spec.views) {
-      if (v.crossViews && v.crossViews.length > 0) continue;
-      const fn = getHandler(viewsTable, v.name);
-      if (!fn) continue;
-      if (v.compound && v.reads) {
-        const readsObj: Record<string, unknown> = {};
-        let ready = true;
-        for (const r of v.reads) {
-          if (r.kind === 'cross') {
-            ready = false;
-            break;
-          }
-          const st = snap[r.machine];
-          const dataKey = spec.machines.length > 1 ? `${r.machine}Data` : 'data';
-          const data = snap[dataKey] ?? {};
-          readsObj[r.machine] = { state: st, data };
-        }
-        if (!ready) continue;
-        const first = callFn(fn, readsObj, opts.kernels);
-        const second = callFn(fn, readsObj, opts.kernels);
-        if (!deepStructEqual(first, second)) {
-          throw new Error(
-            `[machine verify] Non-deterministic kernel view '${v.name}' in '${spec.name}' (returned different outputs on identical snapshot!)`,
-          );
-        }
-      } else {
-        const mname = v.machine ?? spec.machines[0]?.name;
-        if (!mname) continue;
-        const st = snap[mname];
-        if (v.state && (!isPlainObject(st) || (st.state !== v.state && !String(st.state ?? '').startsWith(`${v.state}.`)))) {
-          continue;
-        }
-        const dataKey = spec.machines.length > 1 ? `${mname}Data` : 'data';
-        const data = snap[dataKey] ?? {};
-        const first = callFn(fn, st, data, opts.kernels);
-        const second = callFn(fn, st, data, opts.kernels);
-        if (!deepStructEqual(first, second)) {
-          throw new Error(
-            `[machine verify] Non-deterministic kernel view '${v.name}' in '${spec.name}' (returned different outputs on identical snapshot!)`,
-          );
-        }
-      }
-    }
-  };
-
-  try {
-    for (let i = 0; i < steps; i++) {
-      opts.step(rng, rt, bus, clock);
-      if (opts.kernels && i % 50 === 0) {
-        verifyKernelViewDeterminism();
-      }
-      if (i % 5 === 0) {
-        await Promise.resolve();
-      }
-    }
-    if (opts.kernels) verifyKernelViewDeterminism();
-    await Promise.resolve();
-  } catch (err) {
-    rt.dispose();
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `[machine verify] FAILED '${spec.name}' (seed=${seed}, recent=[${history.join(' -> ')}]): ${msg}`,
-    );
-  }
-
-  rt.dispose();
-
-  if (opts.requiredStates) {
-    for (const req of opts.requiredStates) {
-      if (!visitedStates.has(req)) {
-        throw new Error(
-          `[machine verify] '${spec.name}' never visited required state '${req}' in ${steps} steps (visited: ${Array.from(visitedStates).join(', ')})`,
-        );
-      }
-    }
-  }
-
-  if (checkVacuity) {
-    for (const [propName, catches] of Object.entries(propertyMutationCatches)) {
-      if (catches === 0) {
-        throw new Error(
-          `[machine verify] Vacuous property detected in '${spec.name}': "${propName}" passed every state mutation across ${steps} chaos steps (tautology or never exercised!)`,
-        );
-      }
-    }
-  }
-
-  return {
-    context: spec.name,
-    steps,
-    seed,
-    visitedStates: Array.from(visitedStates).sort(),
-    propertyChecks,
-    propertyMutationCatches,
-  };
-}
-
-const STRING_POOL = ['id-1', 'id-2', 'hub-a', 'host-a.example', 'host-b.example'] as const;
-
-function synthValue(
-  schema: SpecTypeSchema,
-  rng: () => number,
-  valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
-  depth = 0,
-): unknown {
-  if (depth > 3) return '';
-  switch (schema.kind) {
-    case 'string':
-      return STRING_POOL[Math.floor(rng() * STRING_POOL.length)];
-    case 'bool':
-      return rng() < 0.55;
-    case 'number':
-      return Math.floor(rng() * 5);
-    case 'opaque': {
-      if (
-        schema.name &&
-        valueSamples &&
-        Object.prototype.hasOwnProperty.call(valueSamples, schema.name)
-      ) {
-        const entry = valueSamples[schema.name];
-        if (typeof entry === 'function') return entry(rng);
-        if (Array.isArray(entry) && entry.length > 0) {
-          return entry[Math.floor(rng() * entry.length)];
-        }
-      }
-      return {};
-    }
-    case 'literal':
-      return schema.value;
-    case 'optional':
-      return rng() < 0.3 ? null : synthValue(schema.inner, rng, valueSamples, depth + 1);
-    case 'list': {
-      const len = Math.floor(rng() * 3);
-      const arr: unknown[] = [];
-      for (let i = 0; i < len; i++) arr.push(synthValue(schema.inner, rng, valueSamples, depth + 1));
-      return arr;
-    }
-    case 'map': {
-      const out: Record<string, unknown> = {};
-      if (rng() < 0.6) {
-        const k = STRING_POOL[Math.floor(rng() * STRING_POOL.length)];
-        out[k] = synthValue(schema.value, rng, valueSamples, depth + 1);
-      }
-      return out;
-    }
-    case 'union':
-      return schema.parts.length === 0
-        ? null
-        : synthValue(schema.parts[Math.floor(rng() * schema.parts.length)], rng, valueSamples, depth + 1);
-    case 'struct': {
-      const obj: Record<string, unknown> = {};
-      for (const [k, s] of Object.entries(schema.fields)) {
-        obj[k] = synthValue(s, rng, valueSamples, depth + 1);
-      }
-      return obj;
-    }
-  }
-}
-
-function synthFields(
-  fields: SpecFieldSchemas | undefined,
-  rng: () => number,
-  valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  if (!fields) return out;
-  for (const [k, s] of Object.entries(fields)) {
-    out[k] = synthValue(s, rng, valueSamples, 0);
-  }
-  return out;
-}
-
-export type ValueSampleGenerator = (rng: () => number) => unknown;
-
-export interface AutoVerifyOptions {
-  readonly steps?: number;
-  readonly seed?: number;
-  readonly checkVacuity?: boolean;
-  readonly requiredStates?: readonly string[];
-  readonly kernels?: Readonly<Record<string, unknown>>;
-  /**
-   * Typed sample generators (or sample value arrays) keyed by `value type` name for
-   * `{ kind: 'opaque', name }` fields so `autoVerifyContext` fuzzes realistic organ payloads
-   * instead of empty `{}` objects.
-   */
-  readonly valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
-}
-
-/**
- * Zero-boilerplate deterministic chaos fuzzer + mutation anti-vacuity verifier.
- * Synthesizes typed random `in` facts, cross-context `pub fact`s, chaotic delayed/failing/succeeding
- * effects, resource emits, and fake-clock timer jumps purely from `spec.schemas`!
- */
-export async function autoVerifyContext(
-  spec: RuntimeSpec,
-  pure: object,
-  opts: AutoVerifyOptions = {},
-): Promise<VerifyContextReport> {
-  const seed = opts.seed ?? 1337;
-  const steps = opts.steps ?? 1000;
-  const ioRng = mulberry32(seed ^ 0x9e3779b9);
-  const schemas = spec.schemas;
-  const valueSamples = opts.valueSamples;
-
-  const autoEffects: Record<string, unknown> = {};
-  for (const eff of spec.effects) {
-    const effSchema = schemas?.effects[eff.name];
-    autoEffects[eff.name] = async (input: Record<string, unknown>, ctx: Record<string, unknown>) => {
-      const emitTable = asRecord(ctx.emit);
-      for (const em of eff.emits) {
-        if (ioRng() < 0.45) {
-          const fn = getHandler(emitTable, em.name);
-          if (fn) {
-            const p = synthFields(effSchema?.emits[em.name], ioRng, valueSamples);
-            callFn(fn, ...em.fields.map((f) => p[f]));
-          }
-        }
-      }
-      const r = ioRng();
-      if (r < 0.12) {
-        // Occasionally hang until aborted or state timer expires
-        return new Promise(() => {});
-      }
-      if (r < 0.58) {
-        const okFn = getHandler(ctx, 'ok');
-        const p = synthFields(effSchema?.ok, ioRng, valueSamples);
-        // Echo matching key fields (e.g. holdId / host / clientMsgId / dirPath) from input when present!
-        for (const f of eff.okFields) {
-          if (f in input && input[f] !== undefined) p[f] = input[f];
-        }
-        return okFn ? callFn(okFn, ...eff.okFields.map((f) => p[f])) : { __effect: eff.name, __kind: 'ok', args: [] };
-      }
-      const failFn = getHandler(ctx, 'fail');
-      const p = synthFields(effSchema?.fail, ioRng, valueSamples);
-      for (const f of eff.failFields) {
-        if (f in input && input[f] !== undefined) p[f] = input[f];
-      }
-      return failFn ? callFn(failFn, ...eff.failFields.map((f) => p[f])) : { __effect: eff.name, __kind: 'fail', args: [] };
-    };
-  }
-
-  const autoResources: Record<string, unknown> = {};
-  for (const res of spec.resources) {
-    const resSchema = schemas?.resources[res.name];
-    autoResources[res.name] = (_item: unknown, ctx: Record<string, unknown>) => {
-      const emitTable = asRecord(ctx.emit);
-      for (const em of res.emits) {
-        if (ioRng() < 0.5) {
-          const fn = getHandler(emitTable, em.name);
-          if (fn) {
-            const p = synthFields(resSchema?.emits[em.name], ioRng, valueSamples);
-            callFn(fn, ...em.fields.map((f) => p[f]));
-          }
-        }
-      }
-      return () => {};
-    };
-  }
-
-  const inNames = spec.inFacts;
-  const crossNames = Object.keys(schemas?.crossFacts ?? {});
-
-  return verifyContext(spec, pure, {
-    steps,
-    seed,
-    checkVacuity: opts.checkVacuity ?? true,
-    requiredStates: opts.requiredStates,
-    kernels: opts.kernels,
-    io: { effects: autoEffects, resources: autoResources },
-    step(rng, rt, bus, clock) {
-      const r = rng();
-      if (r < 0.14) {
-        clock.advance(rng() < 0.5 ? 200 : 10_000);
-      } else if (crossNames.length > 0 && r < 0.28) {
-        const cf = crossNames[Math.floor(rng() * crossNames.length)];
-        bus.publish(cf, synthFields(schemas?.crossFacts[cf], rng, valueSamples));
-      } else if (inNames.length > 0) {
-        const inf = inNames[Math.floor(rng() * inNames.length)];
-        rt.dispatch(inf, synthFields(schemas?.inFacts[inf], rng, valueSamples));
-      }
-    },
-  });
-}

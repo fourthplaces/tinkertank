@@ -11,40 +11,6 @@ pub enum FileAst {
     Workspace(Workspace),
     Types(TypesFile),
     Context(Context),
-    Protocol(ProtocolDecl),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolOpKind {
-    Call,
-    Stream,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProtocolOp {
-    pub kind: ProtocolOpKind,
-    pub name: String,
-    pub params: Vec<Field>,
-    pub ok_fields: Vec<Field>,
-    pub err_fields: Vec<Field>,
-    pub next_state: Option<String>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProtocolState {
-    pub name: String,
-    pub initial: bool,
-    pub ops: Vec<ProtocolOp>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProtocolDecl {
-    pub name: String,
-    pub span: Span,
-    pub types: Vec<TypeDecl>,
-    pub states: Vec<ProtocolState>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,16 +25,6 @@ pub struct Workspace {
     pub name: String,
     pub span: Span,
     pub layers: Vec<String>,
-    pub not_there_yet: Vec<AllowOnce>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AllowOnce {
-    pub subject: String,
-    pub kind: String,
-    pub target: String,
-    pub reason: String,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +134,6 @@ pub struct Machine {
 pub struct StateDecl {
     pub name: String,
     pub fields: Vec<Field>,
-    pub terminal: bool,
     pub span: Span,
     pub initial_child: Option<String>,
     pub on_enter: Vec<HookOrEmit>,
@@ -192,6 +147,7 @@ pub struct StateDecl {
 pub enum HookOrEmit {
     Hook { name: String, span: Span },
     EmitPub { fact: String, args: Vec<String>, span: Span },
+    Set { assigns: Vec<SetAssign>, span: Span },
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +204,7 @@ pub struct Transition {
 
 #[derive(Debug, Clone)]
 pub enum TargetBranch {
-    Stay { span: Span },
+    Stay { set: Vec<SetAssign>, span: Span },
     State {
         path: Vec<String>,
         args: Vec<String>,

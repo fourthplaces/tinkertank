@@ -15,7 +15,7 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use ast::{Context, FileAst, ProtocolDecl, TypesFile, Workspace};
+use ast::{Context, FileAst, TypesFile, Workspace};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -41,27 +41,21 @@ fn main() {
                     }
                 }
             }
-            let (ws, shared_types, ctxs, protos) = load_files(&files);
-            let mut diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
-            diags.extend(checker::check_protocols(&protos, &shared_types));
+            let (ws, shared_types, ctxs) = load_files(&files);
+            let diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
             let mut ts_viols = Vec::new();
             if let Some(dir) = &check_dir {
                 ts_viols = ts_guard::check_context_dir(dir, &ctxs);
             }
             if diags.is_empty() && ts_viols.is_empty() {
-                let proto_suffix = if protos.is_empty() {
-                    String::new()
-                } else {
-                    format!(", {} protocol(s)", protos.len())
-                };
                 if let Some(dir) = &check_dir {
                     println!(
-                        "machine check: OK ({} context(s){proto_suffix}, closed-world dir '{}' verified)",
+                        "machine check: OK ({} context(s), closed-world dir '{}' verified)",
                         ctxs.len(),
                         dir.display()
                     );
                 } else {
-                    println!("machine check: OK ({} context(s){proto_suffix})", ctxs.len());
+                    println!("machine check: OK ({} context(s))", ctxs.len());
                 }
             } else {
                 for d in &diags {
@@ -86,7 +80,6 @@ fn main() {
                 Ok(FileAst::Context(c)) => print!("{}", view::render_linear_statechart(&c)),
                 Ok(FileAst::Workspace(w)) => println!("workspace {} (layers: {:?})", w.name, w.layers),
                 Ok(FileAst::Types(tf)) => println!("types {} ({} declarations)", tf.name, tf.types.len()),
-                Ok(FileAst::Protocol(p)) => println!("protocol {} ({} states)", p.name, p.states.len()),
                 Err(e) => {
                     eprintln!("parse error in {path}: {e}");
                     process::exit(1);
@@ -95,7 +88,7 @@ fn main() {
         }
         "build" => {
             let mut emit_lang = "ts".to_string();
-            let mut runtime_import = "../runtime/index.mjs".to_string();
+            let mut runtime_import = "@fourthplaces/machine-runtime".to_string();
             let mut out_dir = PathBuf::from(".");
             let mut files = Vec::new();
             let mut i = 1;
@@ -126,7 +119,7 @@ fn main() {
         }
         "dev" => {
             let mut emit_lang = "ts".to_string();
-            let mut runtime_import = "../runtime/index.mjs".to_string();
+            let mut runtime_import = "@fourthplaces/machine-runtime".to_string();
             let mut out_dir = PathBuf::from(".");
             let mut check_dir: Option<PathBuf> = None;
             let mut interval_ms: u64 = 150;
@@ -206,9 +199,8 @@ fn run_build_and_check(
     check_dir: Option<&Path>,
     files: &[String],
 ) -> Result<String, String> {
-    let (ws, shared_types, ctxs, protos) = try_load_files(files)?;
-    let mut diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
-    diags.extend(checker::check_protocols(&protos, &shared_types));
+    let (ws, shared_types, ctxs) = try_load_files(files)?;
+    let diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
     if !diags.is_empty() {
         return Err(diags.iter().map(|d| format!("ERROR {d}")).collect::<Vec<_>>().join("\n"));
     }
@@ -224,15 +216,8 @@ fn run_build_and_check(
                 emitted += 1;
             }
             for c in &ctxs {
-                let rs = emit_rust::emit_rust_context(c, &ctxs, &shared_types);
+                let rs = emit_rust::emit_rust_context(c, &ctxs, &shared_types)?;
                 let out_file = out_dir.join(format!("{}_gen.rs", emit_rust::to_snake(&c.name)));
-                write_if_changed(&out_file, &rs)?;
-                println!("emitted {}", out_file.display());
-                emitted += 1;
-            }
-            for p in &protos {
-                let rs = emit_rust::emit_rust_protocol(p, &shared_types);
-                let out_file = out_dir.join(format!("{}_proto_gen.rs", emit_rust::to_snake(&p.name)));
                 write_if_changed(&out_file, &rs)?;
                 println!("emitted {}", out_file.display());
                 emitted += 1;
@@ -249,13 +234,6 @@ fn run_build_and_check(
             for c in &ctxs {
                 let ts = emit_ts::emit_ts_context(c, &ctxs, &shared_types, runtime_import);
                 let out_file = out_dir.join(format!("{}.gen.ts", c.name));
-                write_if_changed(&out_file, &ts)?;
-                println!("emitted {}", out_file.display());
-                emitted += 1;
-            }
-            for p in &protos {
-                let ts = emit_ts::emit_ts_protocol(p, &shared_types);
-                let out_file = out_dir.join(format!("{}.proto.gen.ts", p.name));
                 write_if_changed(&out_file, &ts)?;
                 println!("emitted {}", out_file.display());
                 emitted += 1;
@@ -317,29 +295,26 @@ fn snapshot_watch_mtimes(files: &[String], check_dir: Option<&Path>) -> BTreeMap
 
 fn try_load_files(
     paths: &[String],
-) -> Result<(Option<Workspace>, Vec<TypesFile>, Vec<Context>, Vec<ProtocolDecl>), String> {
+) -> Result<(Option<Workspace>, Vec<TypesFile>, Vec<Context>), String> {
     let mut ws = None;
     let mut shared_types = Vec::new();
     let mut ctxs = Vec::new();
-    let mut protos = Vec::new();
     for p in paths {
         let src = fs::read_to_string(Path::new(p)).map_err(|e| format!("failed to read {p}: {e}"))?;
         match parser::parse_file(&src) {
             Ok(FileAst::Workspace(w)) => ws = Some(w),
             Ok(FileAst::Types(tf)) => shared_types.push(tf),
             Ok(FileAst::Context(c)) => ctxs.push(c),
-            Ok(FileAst::Protocol(pr)) => protos.push(pr),
             Err(e) => return Err(format!("parse error in {p}: {e}")),
         }
     }
-    Ok((ws, shared_types, ctxs, protos))
+    Ok((ws, shared_types, ctxs))
 }
 
-fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Context>, Vec<ProtocolDecl>) {
+fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Context>) {
     let mut ws = None;
     let mut shared_types = Vec::new();
     let mut ctxs = Vec::new();
-    let mut protos = Vec::new();
     for p in paths {
         let src = fs::read_to_string(Path::new(p)).unwrap_or_else(|e| {
             eprintln!("failed to read {p}: {e}");
@@ -349,14 +324,13 @@ fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Conte
             Ok(FileAst::Workspace(w)) => ws = Some(w),
             Ok(FileAst::Types(tf)) => shared_types.push(tf),
             Ok(FileAst::Context(c)) => ctxs.push(c),
-            Ok(FileAst::Protocol(pr)) => protos.push(pr),
             Err(e) => {
                 eprintln!("parse error in {p}: {e}");
                 process::exit(1);
             }
         }
     }
-    (ws, shared_types, ctxs, protos)
+    (ws, shared_types, ctxs)
 }
 
 #[cfg(test)]
@@ -397,7 +371,7 @@ mod tests {
         for (idx, b) in blocks.iter().enumerate() {
             match parser::parse_file(b) {
                 Ok(FileAst::Workspace(w)) => ws = Some(w),
-                Ok(FileAst::Types(_)) | Ok(FileAst::Protocol(_)) => {}
+                Ok(FileAst::Types(_)) => {}
                 Ok(FileAst::Context(c)) => ctxs.push(c),
                 Err(e) => panic!("EXAMPLES.md block #{idx} failed to parse: {e}\n---\n{b}"),
             }
@@ -427,7 +401,7 @@ mod tests {
                     on claimAndRun.ok -> settled
                     on claimAndRun.fail -> held
                   }
-                  settled terminal
+                  settled {}
                 }
               }
               effect claimAndRun (in: held, concurrency: leading, uses: [db]) {
@@ -768,7 +742,7 @@ mod tests {
             }
         "#;
         let FileAst::Context(c) = parser::parse_file(keyed_src).unwrap() else { panic!() };
-        let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[]);
+        let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[]).expect("emit rust");
         assert!(rs.contains("pub fn to_active_waiting(&self, reason: String) -> Option<Self>"), "missing sibling builder:\n{rs}");
         assert!(rs.contains("pub fn to_active_streaming(&self) -> Option<Self>"), "missing sibling builder:\n{rs}");
         assert!(rs.contains("pub fn active_fields(&self) -> Option<RunsActiveFieldsRef<'_>>"), "missing compound fields ref:\n{rs}");
@@ -865,7 +839,7 @@ mod tests {
         let FileAst::Context(good) = parser::parse_file(enum_and_dyn_src).unwrap() else { panic!() };
         let good_diags = checker::check_all(None, &[], &[good.clone()]);
         assert!(good_diags.is_empty(), "valid enum + dynamic timer should pass check: {good_diags:?}");
-        let rs = emit_rust::emit_rust_context(&good, &[good.clone()], &[]);
+        let rs = emit_rust::emit_rust_context(&good, &[good.clone()], &[]).expect("emit rust");
         assert!(rs.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub enum Phase"), "unit enum must derive Copy:\n{rs}");
         assert!(rs.contains("phase: Phase"), "unit enum must pass by value:\n{rs}");
         assert!(rs.contains("fn timer_retry_delay_ms(&self, state: &WorkerState, data: &WorkerData) -> u64;"), "missing dynamic timer trait method:\n{rs}");
@@ -919,7 +893,7 @@ mod tests {
         let viols = ts_guard::check_ts_source("canvas.gen.ts", "canvas", ts_guard::FileRole::Gen, &ctx_ts);
         assert!(viols.is_empty(), "ts_guard failed on emitted canvas.gen.ts: {viols:?}");
 
-        let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[tf.clone()]);
+        let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[tf.clone()]).expect("emit rust");
         assert!(rs.contains("camera: Camera { x: 0, y: 0, zoom: 1 }"), "{rs}");
         assert!(rs.contains("tool: Tool::Select"), "{rs}");
 
@@ -1021,7 +995,7 @@ mod tests {
         assert!(doc_ts.contains(", data: DocStoreData) =>"), "active transitions must receive 4th data arg:\n{doc_ts}");
         assert!(doc_ts.contains("readonly data: Readonly<DocStoreData>;"), "effect ctx must receive readonly data:\n{doc_ts}");
         assert!(doc_ts.contains("readonly subscribeView:"), "{doc_ts}");
-        assert!(doc_ts.contains("readonly initialData?: Partial<DocStoreData>;"), "{doc_ts}");
+        assert!(doc_ts.contains("readonly initialData?: { readonly store?: Partial<DocStoreData> };"), "{doc_ts}");
 
         let vp_ts = emit_ts::emit_ts_context(&vp, &all, &[], "../runtime");
         assert!(vp_ts.contains("import type { DocSummary } from './doc.gen.ts';"), "{vp_ts}");
@@ -1243,7 +1217,7 @@ mod tests {
             }
         "#;
         let FileAst::Context(job_ctx) = parser::parse_file(rust_src).unwrap() else { panic!() };
-        let gen_rs = emit_rust::emit_rust_context(&job_ctx, &[job_ctx.clone()], &[]);
+        let gen_rs = emit_rust::emit_rust_context(&job_ctx, &[job_ctx.clone()], &[]).expect("emit rust");
         assert!(gen_rs.contains("Pure handler swapped state variant directly"), "missing &mut State guard:\n{gen_rs}");
         assert!(gen_rs.contains("mismatched effect callback dropped"), "missing effect-ownership fence:\n{gen_rs}");
         assert!(gen_rs.contains("timer does not belong to this state activation"), "missing timer-ownership fence:\n{gen_rs}");
@@ -1272,7 +1246,7 @@ mod tests {
         assert!(ro_ts.contains("readonly tags: ReadonlyArray<string>;"), "missing ReadonlyArray:\n{ro_ts}");
         assert!(ro_ts.contains("readonly meta: Readonly<Record<string, string>>;"), "missing Readonly<Record>:\n{ro_ts}");
         assert!(ro_ts.contains("autoPrune: true,"), "missing autoPrune on ephemeral keyed machine:\n{ro_ts}");
-        let ro_rs = emit_rust::emit_rust_context(&ro_ctx, &[ro_ctx.clone()], &[]);
+        let ro_rs = emit_rust::emit_rust_context(&ro_ctx, &[ro_ctx.clone()], &[]).expect("emit rust");
         assert!(ro_rs.contains("let _ = self.prune_idle();"), "missing auto prune_idle in Rust ephemeral KeyedMachine:\n{ro_rs}");
     }
 
@@ -1312,7 +1286,7 @@ mod tests {
         assert!(ts.contains("set: [{ field: 'holds', target: 'state', kind: 'ev', source: 'holds' }"), "{ts}");
         assert!(ts_guard::check_ts_source("guard.gen.ts", "guard", ts_guard::FileRole::Gen, &ts).is_empty());
 
-        let rs = emit_rust::emit_rust_context(&ctx, &[ctx.clone()], &[]);
+        let rs = emit_rust::emit_rust_context(&ctx, &[ctx.clone()], &[]).expect("emit rust");
         assert!(rs.contains("fn on_attached_got_holds("), "{rs}");
         assert!(rs.contains("_data.last_error = Some(message.to_string());"), "missing data set in Rust:\n{rs}");
         assert!(rs.contains("GuardClearedFields { note: String::from(\"wiped\") }"), "missing target field set in Rust:\n{rs}");
@@ -1337,49 +1311,101 @@ mod tests {
     }
 
     #[test]
-    fn stateful_protocol_emits_session_typed_ts_mcp_and_forbid_unsafe_rust() {
+    fn microscope_uniform_shapes_stay_set_on_enter_set_pure_io_omission_and_rust_fail_fast() {
+        // 1. `on_enter set { ... }`, `-> stay set { ... }`, pure context omits IoContract/defineIo/Ports, uniform Snapshot/PureContract/initialData
         let src = r#"
-            protocol hubApi {
-              initial state idle {
-                call startSession(folder: string) -> (sessionId: string) | err(message: string) => active
+            context airail (layer: domain) {
+              in filterChanged(query: string)
+              in entered
+              in left
+              machine guard {
+                data {
+                  query: string = ""
+                  busy: bool = false
+                }
+                states initial idle {
+                  idle {
+                    on_enter set { busy: false }
+                    on filterChanged -> stay set { query: ev.query }
+                    on entered -> active set { busy: true }
+                  }
+                  active {
+                    on left -> idle
+                  }
+                }
               }
-              state active {
-                call sendPrompt(nodeId: string, text: string) -> (turnId: string) | err(message: string)
-                call closeSession() -> () | err(message: string) => idle
-                stream events(sinceSeq: u64) -> (seq: u64, kind: string)
+              pub view ui: string reads guard
+            }
+        "#;
+        let FileAst::Context(ctx) = parser::parse_file(src).expect("parse") else { panic!() };
+        let diags = checker::check_all(None, &[], &[ctx.clone()]);
+        assert!(diags.is_empty(), "diags: {diags:?}");
+
+        let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "@fourthplaces/machine-runtime");
+        assert!(ts.contains("readonly guard: AirailGuardState;\n  readonly guardData: AirailGuardData;"), "uniform Snapshot:\n{ts}");
+        assert!(ts.contains("export interface AirailPureContract {\n  readonly guard: {"), "uniform PureContract:\n{ts}");
+        assert!(ts.contains("readonly initialData?: { readonly guard?: Partial<AirailGuardData> };"), "uniform initialData:\n{ts}");
+        assert!(ts.contains("onEnterSet: [{ field: 'busy', target: 'data', kind: 'lit', value: () => (false) }]"), "missing onEnterSet:\n{ts}");
+        assert!(ts.contains("autoBind: { target: 'stay', args: [] }, set: [{ field: 'query', target: 'data', kind: 'ev', source: 'query' }]"), "missing stay set:\n{ts}");
+        assert!(!ts.contains("AirailIoContract"), "pure context must omit IoContract:\n{ts}");
+        assert!(!ts.contains("defineAirailIo"), "pure context must omit defineIo:\n{ts}");
+        assert!(!ts.contains("AirailPorts"), "pure context must omit Ports:\n{ts}");
+        assert!(!ts.contains("getState:"), "duplicate getState must be gone:\n{ts}");
+        assert!(!ts.contains("propertyStats:"), "propertyStats must be gone from ContextHandle:\n{ts}");
+        assert!(!ts.contains("pruneIdle"), "non-keyed context must omit pruneIdle:\n{ts}");
+        assert!(!ts.contains("bus?:"), "opts.bus must be gone:\n{ts}");
+        assert!(ts_guard::check_ts_source("airail.gen.ts", "airail", ts_guard::FileRole::Gen, &ts).is_empty());
+
+        // Rust emitter lowers both `on_enter set` and `-> stay set` cleanly
+        let rs = emit_rust::emit_rust_context(&ctx, &[ctx.clone()], &[]).expect("emit rust");
+        assert!(rs.contains("self.data.busy = __v;"), "missing on_enter set in Rust:\n{rs}");
+        assert!(rs.contains("_data.query = query.to_string();"), "missing stay set in Rust:\n{rs}");
+
+        // `machine view` renders `set` and `views`
+        let chart = view::render_linear_statechart(&ctx);
+        assert!(chart.contains("enter:set{busy}"), "view missing on_enter set:\n{chart}");
+        assert!(chart.contains("stay set{query}"), "view missing stay set:\n{chart}");
+        assert!(chart.contains("pub view ui reads guard"), "view missing views section:\n{chart}");
+
+        // 2. Keyed context exposes `pruneIdle()` on handle
+        let keyed_src = r#"
+            context jobs (layer: domain) {
+              in start
+              in stop
+              machine runner (each id: string) {
+                states initial idle {
+                  idle { on start -> active }
+                  active { on stop -> idle }
+                }
               }
             }
         "#;
-        let FileAst::Protocol(proto) = parser::parse_file(src).expect("parse protocol") else { panic!() };
-        let diags = checker::check_protocols(&[proto.clone()], &[]);
-        assert!(diags.is_empty(), "valid protocol must check cleanly: {diags:?}");
+        let FileAst::Context(kctx) = parser::parse_file(keyed_src).unwrap() else { panic!() };
+        let kts = emit_ts::emit_ts_context(&kctx, &[kctx.clone()], &[], "@fourthplaces/machine-runtime");
+        assert!(kts.contains("readonly pruneIdle: () => number;"), "keyed handle must expose pruneIdle:\n{kts}");
 
-        let ts = emit_ts::emit_ts_protocol(&proto, &[]);
-        assert!(ts.contains("export interface HubApiIdleClient"), "{ts}");
-        assert!(ts.contains("readonly client: HubApiActiveClient"), "startSession must transition client to Active:\n{ts}");
-        assert!(ts.contains("export interface HubApiActiveClient"), "{ts}");
-        assert!(ts.contains("export const HUB_API_MCP_TOOLS = ["), "missing MCP tool schemas:\n{ts}");
-        assert!(ts.contains("name: 'hubApi_sendPrompt'"), "{ts}");
-        assert!(ts_guard::check_ts_source("hubApi.proto.gen.ts", "hubApi", ts_guard::FileRole::Gen, &ts).is_empty());
-
-        let rs = emit_rust::emit_rust_protocol(&proto, &[]);
-        assert!(rs.contains("#![forbid(unsafe_code)]"), "{rs}");
-        assert!(rs.contains("pub enum HubApiProtocolState"), "{rs}");
-        assert!(rs.contains("(Self::Idle, \"startSession\") => Self::Active,"), "{rs}");
-        assert!(rs.contains("pub trait HubApiServer"), "{rs}");
-        assert!(rs.contains("pub const HUB_API_ROUTES:"), "{rs}");
-
-        // Reject unknown transition target state
-        let bad_proto_src = r#"
-            protocol badApi {
-              state idle {
-                call boom() -> () => nowhere
+        // 3. `on_exit <hook>` (non-emit) rejected at parse time
+        let bad_exit = r#"
+            context bad (layer: domain) {
+              machine m {
+                states initial idle {
+                  idle { on_exit cleanupHook }
+                }
               }
             }
         "#;
-        let FileAst::Protocol(bad) = parser::parse_file(bad_proto_src).unwrap() else { panic!() };
-        let bad_diags = checker::check_protocols(&[bad], &[]);
-        assert!(bad_diags.iter().any(|d| d.message.contains("unknown protocol state 'nowhere'")), "got: {bad_diags:?}");
+        assert!(parser::parse_file(bad_exit).is_err(), "non-emit on_exit hook must be rejected");
+
+        // 4. Rust emitter fails fast on multi-machine, kernels, resources, and cross-context reads
+        let multi_src = r#"
+            context multi (layer: domain) {
+              machine a { states initial idle { idle {} } }
+              machine b { states initial idle { idle {} } }
+            }
+        "#;
+        let FileAst::Context(mctx) = parser::parse_file(multi_src).unwrap() else { panic!() };
+        let err_multi = emit_rust::emit_rust_context(&mctx, &[mctx.clone()], &[]).unwrap_err();
+        assert!(err_multi.contains("single-machine contexts only"), "got: {err_multi}");
     }
 
     #[test]

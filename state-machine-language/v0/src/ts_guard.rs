@@ -664,7 +664,8 @@ pub fn check_ts_source(file_label: &str, ctx_name: &str, role: FileRole, src: &s
                     });
                 } else if let Some((is_type_import, import_path)) = parse_import_clause(&toks, i) {
                     let is_rel = import_path.starts_with("./") || import_path.starts_with("../");
-                    if !is_type_import && !is_rel {
+                    let is_runtime_pkg = import_path == "@fourthplaces/machine-runtime";
+                    if !is_type_import && !is_rel && !is_runtime_pkg {
                         violations.push(TsViolation {
                             file: file_label.to_string(),
                             line: tok.line,

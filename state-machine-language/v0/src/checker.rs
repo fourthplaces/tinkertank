@@ -15,115 +15,6 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 
-pub fn check_protocols(protocols: &[ProtocolDecl], shared_types: &[TypesFile]) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    let mut shared_names: BTreeSet<&str> = BTreeSet::new();
-    for tf in shared_types {
-        for td in &tf.types {
-            match td {
-                TypeDecl::Struct { name, .. }
-                | TypeDecl::Enum { name, .. }
-                | TypeDecl::ValueImport { name, .. } => {
-                    shared_names.insert(name.as_str());
-                }
-            }
-        }
-    }
-    let mut seen_protos: BTreeSet<&str> = BTreeSet::new();
-    for p in protocols {
-        if !seen_protos.insert(p.name.as_str()) {
-            diags.push(Diagnostic {
-                context: format!("protocol:{}", p.name),
-                span: p.span,
-                message: format!("duplicate protocol '{}'", p.name),
-            });
-        }
-        let dummy_ctx = Context {
-            name: format!("protocol:{}", p.name),
-            span: p.span,
-            layer: String::new(),
-            allow: Vec::new(),
-            reaches: Vec::new(),
-            kernels: Vec::new(),
-            types: Vec::new(),
-            in_facts: Vec::new(),
-            pub_facts: Vec::new(),
-            machines: Vec::new(),
-            views: Vec::new(),
-            effects: Vec::new(),
-            resources: Vec::new(),
-        };
-        let mut declared_types = shared_names.clone();
-        for td in &p.types {
-            match td {
-                TypeDecl::Struct { name, span, .. } | TypeDecl::Enum { name, span, .. } => {
-                    if !declared_types.insert(name.as_str()) {
-                        diags.push(err(&dummy_ctx, *span, format!("duplicate type '{name}'")));
-                    }
-                }
-                TypeDecl::ValueImport { name, from, span } => {
-                    if !declared_types.insert(name.as_str()) {
-                        diags.push(err(&dummy_ctx, *span, format!("duplicate type '{name}'")));
-                    }
-                    check_value_import_specifier(&dummy_ctx.name, name, from, *span, &mut diags);
-                }
-            }
-        }
-        for td in &p.types {
-            match td {
-                TypeDecl::Struct { fields, .. } => {
-                    for f in fields {
-                        check_type_ref(&dummy_ctx, &f.ty, f.span, &declared_types, &mut diags);
-                    }
-                }
-                TypeDecl::Enum { variants, .. } => {
-                    for v in variants {
-                        for f in &v.fields {
-                            check_type_ref(&dummy_ctx, &f.ty, f.span, &declared_types, &mut diags);
-                        }
-                    }
-                }
-                TypeDecl::ValueImport { .. } => {}
-            }
-        }
-        if p.states.is_empty() {
-            diags.push(err(&dummy_ctx, p.span, format!("protocol '{}' must declare at least one `state`", p.name)));
-            continue;
-        }
-        let mut state_names: BTreeSet<&str> = BTreeSet::new();
-        for s in &p.states {
-            if !state_names.insert(s.name.as_str()) {
-                diags.push(err(&dummy_ctx, s.span, format!("duplicate protocol state '{}'", s.name)));
-            }
-        }
-        for s in &p.states {
-            let mut seen_ops: BTreeSet<&str> = BTreeSet::new();
-            for op in &s.ops {
-                if !seen_ops.insert(op.name.as_str()) {
-                    diags.push(err(
-                        &dummy_ctx,
-                        op.span,
-                        format!("duplicate operation '{}' in protocol state '{}'", op.name, s.name),
-                    ));
-                }
-                if let Some(ns) = &op.next_state {
-                    if !state_names.contains(ns.as_str()) {
-                        diags.push(err(
-                            &dummy_ctx,
-                            op.span,
-                            format!("operation '{}' transitions to unknown protocol state '{ns}'", op.name),
-                        ));
-                    }
-                }
-                for f in op.params.iter().chain(op.ok_fields.iter()).chain(op.err_fields.iter()) {
-                    check_type_ref(&dummy_ctx, &f.ty, f.span, &declared_types, &mut diags);
-                }
-            }
-        }
-    }
-    diags
-}
-
 pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], contexts: &[Context]) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut ctx_map: BTreeMap<&str, &Context> = BTreeMap::new();
@@ -850,17 +741,6 @@ fn index_state<'a>(
             check_field_default(c, &f.name, &f.ty, def, f.span, structs, enums, diags);
         }
     }
-    if st.terminal {
-        if !st.children.is_empty() {
-            diags.push(err(c, st.span, format!("terminal state '{full}' cannot have child states")));
-        }
-        if !st.transitions.is_empty() {
-            diags.push(err(c, st.span, format!("terminal state '{full}' cannot declare outgoing transitions")));
-        }
-        if !st.timers.is_empty() {
-            diags.push(err(c, st.span, format!("terminal state '{full}' cannot declare timers")));
-        }
-    }
     if !st.children.is_empty() {
         match &st.initial_child {
             None => diags.push(err(c, st.span, format!("composite state '{full}' must declare `initial <child>`"))),
@@ -1545,9 +1425,14 @@ fn check_machine_sets(
             check_set_assigns(c, m, cur, cur, &t.events, &t.set, state_paths, structs, enums, ctx_map, diags);
         } else {
             for br in &t.targets {
-                if let TargetBranch::State { path, set, .. } = br {
-                    if let Some(resolved) = resolve_target_in_machine(cur, path, state_paths) {
-                        check_set_assigns(c, m, cur, Some(&resolved), &t.events, set, state_paths, structs, enums, ctx_map, diags);
+                match br {
+                    TargetBranch::Stay { set, .. } => {
+                        check_set_assigns(c, m, cur, cur, &t.events, set, state_paths, structs, enums, ctx_map, diags);
+                    }
+                    TargetBranch::State { path, set, .. } => {
+                        if let Some(resolved) = resolve_target_in_machine(cur, path, state_paths) {
+                            check_set_assigns(c, m, cur, Some(&resolved), &t.events, set, state_paths, structs, enums, ctx_map, diags);
+                        }
                     }
                 }
             }
@@ -1557,14 +1442,24 @@ fn check_machine_sets(
         check_trans(None, t, diags);
     }
     for (sp, st) in state_paths {
+        for h in &st.on_enter {
+            if let HookOrEmit::Set { assigns, .. } = h {
+                check_set_assigns(c, m, Some(sp.as_str()), Some(sp.as_str()), &[], assigns, state_paths, structs, enums, ctx_map, diags);
+            }
+        }
         for t in &st.transitions {
             check_trans(Some(sp.as_str()), t, diags);
         }
         for tm in &st.timers {
             for br in &tm.targets {
-                if let TargetBranch::State { path, set, .. } = br {
-                    if let Some(resolved) = resolve_target_in_machine(Some(sp.as_str()), path, state_paths) {
-                        check_set_assigns(c, m, Some(sp.as_str()), Some(&resolved), &[], set, state_paths, structs, enums, ctx_map, diags);
+                match br {
+                    TargetBranch::Stay { set, .. } => {
+                        check_set_assigns(c, m, Some(sp.as_str()), Some(sp.as_str()), &[], set, state_paths, structs, enums, ctx_map, diags);
+                    }
+                    TargetBranch::State { path, set, .. } => {
+                        if let Some(resolved) = resolve_target_in_machine(Some(sp.as_str()), path, state_paths) {
+                            check_set_assigns(c, m, Some(sp.as_str()), Some(&resolved), &[], set, state_paths, structs, enums, ctx_map, diags);
+                        }
                     }
                 }
             }

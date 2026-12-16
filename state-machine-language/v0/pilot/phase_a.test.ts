@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  autoVerifyContext,
   createContextRuntime,
-  createFakeClock,
   createMachineGroup,
   type RuntimeSpec,
 } from '../runtime/index.ts';
 import { createMachineReactHooks } from '../runtime/react.ts';
+import { autoVerifyContext, createFakeClock } from '../runtime/testing.ts';
 
 test('Phase A: 120fps zero-JSON-clone hot path + selective per-view subscriptions + Uint8Array preservation', () => {
   const group = createMachineGroup();
@@ -62,11 +61,6 @@ test('Phase A: 120fps zero-JSON-clone hot path + selective per-view subscription
       {
         name: 'activeDoc',
         isPub: true,
-        machine: 'store',
-        state: null,
-        compound: false,
-        machines: ['store'],
-        crossViews: [],
         reads: [{ kind: 'local', machine: 'store', state: null }],
       },
     ],
@@ -75,12 +69,14 @@ test('Phase A: 120fps zero-JSON-clone hot path + selective per-view subscription
   const docRt = createContextRuntime(docSpec, {
     group,
     enforceProperties: false,
-    initialData: { doc: initialDoc, version: 1 },
+    initialData: { store: { doc: initialDoc, version: 1 } },
     pure: {
-      ready: {
-        loaded(_st: unknown, ev: { doc: typeof initialDoc }, data: { doc: typeof initialDoc | null; version: number }) {
-          data.doc = ev.doc;
-          data.version += 1;
+      store: {
+        ready: {
+          loaded(_st: unknown, ev: { doc: typeof initialDoc }, data: { doc: typeof initialDoc | null; version: number }) {
+            data.doc = ev.doc;
+            data.version += 1;
+          },
         },
       },
       views: {
@@ -152,31 +148,16 @@ test('Phase A: 120fps zero-JSON-clone hot path + selective per-view subscription
       {
         name: 'cameraView',
         isPub: false,
-        machine: 'camera',
-        state: null,
-        compound: false,
-        machines: ['camera'],
-        crossViews: [],
         reads: [{ kind: 'local', machine: 'camera', state: null }],
       },
       {
         name: 'toolView',
         isPub: false,
-        machine: 'tool',
-        state: null,
-        compound: false,
-        machines: ['tool'],
-        crossViews: [],
         reads: [{ kind: 'local', machine: 'tool', state: null }],
       },
       {
         name: 'hudView',
         isPub: false,
-        machine: null,
-        state: null,
-        compound: true,
-        machines: ['camera', 'tool'],
-        crossViews: [{ context: 'doc', view: 'activeDoc' }],
         reads: [
           { kind: 'cross', context: 'doc', view: 'activeDoc' },
           { kind: 'local', machine: 'camera', state: null },
@@ -423,44 +404,46 @@ test('Phase A: active transition 4th arg `data` + effect `ctx.data` + composite 
   };
 
   const pure = {
-    idle: {
-      enqueue(_st: unknown, _ev: unknown, next: { committing: () => unknown }, data: { pendingCount: number }) {
-        data.pendingCount = 1;
-        return next.committing();
+    queue: {
+      idle: {
+        enqueue(_st: unknown, _ev: unknown, next: { committing: () => unknown }, data: { pendingCount: number }) {
+          data.pendingCount = 1;
+          return next.committing();
+        },
       },
-    },
-    committing: {
-      enqueue(_st: unknown, _ev: unknown, data: { pendingCount: number }) {
-        data.pendingCount += 1;
+      committing: {
+        enqueue(_st: unknown, _ev: unknown, data: { pendingCount: number }) {
+          data.pendingCount += 1;
+        },
+        'commit.ok'(
+          _st: unknown,
+          _ev: unknown,
+          next: { idle: () => unknown; committing: () => unknown },
+          data: { pendingCount: number; committedTotal: number },
+        ) {
+          data.committedTotal += 1;
+          data.pendingCount = Math.max(0, data.pendingCount - 1);
+          return data.pendingCount > 0 ? next.committing() : next.idle();
+        },
+        'commit.fail'(_st: unknown, _ev: unknown, next: { idle: () => unknown }, data: { pendingCount: number }) {
+          data.pendingCount = 0;
+          return next.idle();
+        },
       },
-      'commit.ok'(
-        _st: unknown,
-        _ev: unknown,
-        next: { idle: () => unknown; committing: () => unknown },
-        data: { pendingCount: number; committedTotal: number },
-      ) {
-        data.committedTotal += 1;
-        data.pendingCount = Math.max(0, data.pendingCount - 1);
-        return data.pendingCount > 0 ? next.committing() : next.idle();
+      'committing.normal': {
+        undoRequested: (_st: unknown, _ev: unknown, next: { drainingForUndo: () => unknown }) => next.drainingForUndo(),
+        exportRequested: (_st: unknown, _ev: unknown, next: { drainingForExport: () => unknown }) =>
+          next.drainingForExport(),
       },
-      'commit.fail'(_st: unknown, _ev: unknown, next: { idle: () => unknown }, data: { pendingCount: number }) {
-        data.pendingCount = 0;
-        return next.idle();
-      },
-    },
-    'committing.normal': {
-      undoRequested: (_st: unknown, _ev: unknown, next: { drainingForUndo: () => unknown }) => next.drainingForUndo(),
-      exportRequested: (_st: unknown, _ev: unknown, next: { drainingForExport: () => unknown }) =>
-        next.drainingForExport(),
-    },
-    properties: {
-      'pendingCount is non-negative and zero when idle'(
-        _before: unknown,
-        after: { queue: { state: string }; data: { pendingCount: number } },
-      ) {
-        if (after.data.pendingCount < 0) return false;
-        if (after.queue.state === 'idle' && after.data.pendingCount !== 0) return false;
-        return true;
+      properties: {
+        'pendingCount is non-negative and zero when idle'(
+          _before: unknown,
+          after: { queue: { state: string }; queueData: { pendingCount: number } },
+        ) {
+          if (after.queueData.pendingCount < 0) return false;
+          if (after.queue.state === 'idle' && after.queueData.pendingCount !== 0) return false;
+          return true;
+        },
       },
     },
   };
@@ -498,7 +481,7 @@ test('Phase A: active transition 4th arg `data` + effect `ctx.data` + composite 
   await Promise.resolve();
   await Promise.resolve();
   assert.equal((rt.getSnapshot() as { queue: { state: string } }).queue.state, 'idle');
-  assert.equal((rt.getSnapshot() as { data: { committedTotal: number } }).data.committedTotal, 1);
+  assert.equal((rt.getSnapshot() as { queueData: { committedTotal: number } }).queueData.committedTotal, 1);
   rt.dispose();
 
   // 2. Chaos fuzz editCommit for 1,000 steps with anti-vacuity verification!
@@ -551,11 +534,6 @@ test('Phase B: pure kernels forwarding + referential transparency check in autoV
       {
         name: 'ui',
         isPub: true,
-        machine: 'calc',
-        state: null,
-        compound: false,
-        machines: ['calc'],
-        crossViews: [],
         reads: [{ kind: 'local', machine: 'calc', state: null }],
       },
     ],
@@ -568,20 +546,22 @@ test('Phase B: pure kernels forwarding + referential transparency check in autoV
   };
 
   const pure = {
-    ready: {
-      step(_st: unknown, ev: { delta: number }, data: { total: number }, kernels: { math: { add: (a: number, b: number) => number } }) {
-        data.total = Math.max(0, kernels.math.add(data.total, ev.delta));
+    calc: {
+      ready: {
+        step(_st: unknown, ev: { delta: number }, data: { total: number }, kernels: { math: { add: (a: number, b: number) => number } }) {
+          data.total = Math.max(0, kernels.math.add(data.total, ev.delta));
+        },
       },
-    },
-    properties: {
-      'total advances monotonically by delta': (
-        before: { data: { total: number } },
-        after: { data: { total: number } },
-        ev: { type: string; delta?: number },
-      ) =>
-        ev.type === 'step'
-          ? after.data.total === Math.max(0, before.data.total + (ev.delta ?? 0))
-          : after.data.total === before.data.total,
+      properties: {
+        'total advances monotonically by delta': (
+          before: { calcData: { total: number } },
+          after: { calcData: { total: number } },
+          ev: { type: string; delta?: number },
+        ) =>
+          ev.type === 'step'
+            ? after.calcData.total === Math.max(0, before.calcData.total + (ev.delta ?? 0))
+            : after.calcData.total === before.calcData.total,
+      },
     },
     views: {
       ui: (_st: unknown, data: { total: number }, kernels: { math: { label: (n: number) => string } }) => ({
@@ -772,14 +752,16 @@ test('Phase B: FIFO ContextBus causal ordering + atomic MachineGroup.batch() sub
   const rtC = createContextRuntime(specC, {
     group,
     pure: {
-      idle: {
-        'ctxA/first'(_st: unknown, _ev: unknown, data: { count: number }) {
-          seenByC.push('ctxA/first');
-          data.count += 1;
-        },
-        'ctxB/second'(_st: unknown, _ev: unknown, data: { count: number }) {
-          seenByC.push('ctxB/second');
-          data.count += 1;
+      m: {
+        idle: {
+          'ctxA/first'(_st: unknown, _ev: unknown, data: { count: number }) {
+            seenByC.push('ctxA/first');
+            data.count += 1;
+          },
+          'ctxB/second'(_st: unknown, _ev: unknown, data: { count: number }) {
+            seenByC.push('ctxB/second');
+            data.count += 1;
+          },
         },
       },
     },
@@ -792,7 +774,7 @@ test('Phase B: FIFO ContextBus causal ordering + atomic MachineGroup.batch() sub
     groupNotifyCount += 1;
     const aSt = (rtA.getSnapshot() as { m: { state: string } }).m.state;
     const bSt = (rtB.getSnapshot() as { m: { state: string } }).m.state;
-    const cCount = (rtC.getSnapshot() as { data: { count: number } }).data.count;
+    const cCount = (rtC.getSnapshot() as { mData: { count: number } }).mData.count;
     if (aSt !== 'done' || bSt !== 'done' || cCount !== 2) {
       sawTornSnapshot = true;
     }

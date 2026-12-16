@@ -1,6 +1,6 @@
-//! Thin 1-line React 19 hooks for `.machine` contexts (zero hidden state, memoized snapshots).
+//! Thin React 19 hooks for `.machine` contexts (zero hidden state, memoized selective views).
 
-import type { ContextInspection, MachineGroup } from './index';
+import type { ContextInspection, MachineGroup } from './index.ts';
 
 export interface SubscribableContext<
   TSnapshot = unknown,
@@ -25,8 +25,8 @@ const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_INSPECTION: Record<string, ContextInspection> = Object.freeze({});
 
 /**
- * Creates strongly-typed `useMachineView`, `useMachineSnapshot`, `useMachineInspector`,
- * and `bindContextHooks` bound to your app's `React.useSyncExternalStore`
+ * Creates strongly-typed `useMachineView`, `useMachineSnapshot`, and `useMachineInspector`
+ * bound to your app's `React.useSyncExternalStore`
  * (zero hard React import in the core runtime; no silent missing-context fallbacks).
  */
 export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalStoreFn) {
@@ -79,27 +79,9 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
     return useSyncExternalStore(group ? group.subscribe : NOOP_SUBSCRIBE, getSnap, getSnap);
   }
 
-  /**
-   * Binds a `.machine` context once into a lightweight `{ useView, useSnapshot, in }` bundle
-   * so React apps can wire any new context in 1 line with full TypeScript inference.
-   */
-  function bindContextHooks<
-    TSnapshot,
-    TViews extends object,
-    TIn extends object,
-  >(ctx: SubscribableContext<TSnapshot, TViews> & { readonly in: TIn }) {
-    return {
-      useView: <TKey extends keyof TViews & string>(viewName: TKey): ViewReturn<TViews, TKey> =>
-        useMachineView(ctx, viewName),
-      useSnapshot: (): TSnapshot => useMachineSnapshot(ctx),
-      in: ctx.in,
-    } as const;
-  }
-
   return {
     useMachineView,
     useMachineSnapshot,
     useMachineInspector,
-    bindContextHooks,
   };
 }

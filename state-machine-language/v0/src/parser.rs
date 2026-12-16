@@ -98,102 +98,13 @@ impl Parser {
             Ok(FileAst::Types(self.parse_types_file()?))
         } else if self.is_kw("context") {
             Ok(FileAst::Context(self.parse_context()?))
-        } else if self.is_kw("protocol") {
-            Ok(FileAst::Protocol(self.parse_protocol()?))
         } else {
             let t = self.peek();
             Err(format!(
-                "{}:{}: expected 'workspace', 'types', 'context', or 'protocol', found {:?}",
+                "{}:{}: expected 'workspace', 'types', or 'context', found {:?}",
                 t.span.line, t.span.col, t.kind
             ))
         }
-    }
-
-    fn parse_protocol(&mut self) -> Result<ProtocolDecl, String> {
-        let span = self.expect_kw("protocol")?;
-        let (name, _) = self.expect_ident()?;
-        self.expect_kind(TokenKind::LBrace)?;
-        let mut types = Vec::new();
-        let mut states = Vec::new();
-        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-            if self.is_kw("struct") {
-                types.push(self.parse_struct()?);
-            } else if self.is_kw("enum") {
-                types.push(self.parse_enum()?);
-            } else if self.is_kw("value") {
-                types.push(self.parse_value_import()?);
-            } else if self.is_kw("initial") || self.is_kw("state") {
-                let initial = self.eat_kw("initial");
-                let sspan = self.expect_kw("state")?;
-                let (sname, _) = self.expect_ident()?;
-                self.expect_kind(TokenKind::LBrace)?;
-                let mut ops = Vec::new();
-                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-                    let (kind, ospan) = if self.is_kw("call") {
-                        (ProtocolOpKind::Call, self.expect_kw("call")?)
-                    } else if self.is_kw("stream") {
-                        (ProtocolOpKind::Stream, self.expect_kw("stream")?)
-                    } else {
-                        let t = self.peek();
-                        return Err(format!(
-                            "{}:{}: expected 'call' or 'stream' in protocol state '{sname}', found {:?}",
-                            t.span.line, t.span.col, t.kind
-                        ));
-                    };
-                    let (op_name, _) = self.expect_ident()?;
-                    let params = if self.eat_kind(TokenKind::LParen) {
-                        self.parse_field_list(TokenKind::RParen)?
-                    } else {
-                        Vec::new()
-                    };
-                    self.expect_kind(TokenKind::Arrow)?;
-                    self.expect_kind(TokenKind::LParen)?;
-                    let ok_fields = self.parse_field_list(TokenKind::RParen)?;
-                    let err_fields = if self.eat_kind(TokenKind::Pipe) {
-                        self.expect_kw("err")?;
-                        self.expect_kind(TokenKind::LParen)?;
-                        self.parse_field_list(TokenKind::RParen)?
-                    } else {
-                        Vec::new()
-                    };
-                    let next_state = if self.eat_kind(TokenKind::FatArrow) {
-                        let (ns, _) = self.expect_ident()?;
-                        Some(ns)
-                    } else {
-                        None
-                    };
-                    ops.push(ProtocolOp {
-                        kind,
-                        name: op_name,
-                        params,
-                        ok_fields,
-                        err_fields,
-                        next_state,
-                        span: ospan,
-                    });
-                }
-                self.expect_kind(TokenKind::RBrace)?;
-                states.push(ProtocolState {
-                    name: sname,
-                    initial,
-                    ops,
-                    span: sspan,
-                });
-            } else {
-                let t = self.peek();
-                return Err(format!(
-                    "{}:{}: unexpected token in protocol '{name}': {:?}",
-                    t.span.line, t.span.col, t.kind
-                ));
-            }
-        }
-        self.expect_kind(TokenKind::RBrace)?;
-        Ok(ProtocolDecl {
-            name,
-            span,
-            types,
-            states,
-        })
     }
 
     fn parse_types_file(&mut self) -> Result<TypesFile, String> {
@@ -228,32 +139,18 @@ impl Parser {
         let (name, _) = self.expect_ident()?;
         self.expect_kind(TokenKind::LBrace)?;
         let mut layers = Vec::new();
-        let mut not_there_yet = Vec::new();
 
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             if self.eat_kw("layers") {
                 self.expect_kind(TokenKind::LBracket)?;
                 layers = self.parse_ident_list(TokenKind::RBracket)?;
-            } else if self.eat_kw("not_there_yet") {
-                self.expect_kind(TokenKind::LBrace)?;
-                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-                    let aspan = self.expect_kw("allow_once")?;
-                    let (subject, _) = self.expect_string()?;
-                    self.expect_kind(TokenKind::Arrow)?;
-                    let (kind, _) = self.expect_ident()?;
-                    let (target, _) = self.expect_string()?;
-                    self.expect_kw("reason")?;
-                    let (reason, _) = self.expect_string()?;
-                    not_there_yet.push(AllowOnce { subject, kind, target, reason, span: aspan });
-                }
-                self.expect_kind(TokenKind::RBrace)?;
             } else {
                 let t = self.peek();
                 return Err(format!("{}:{}: unexpected item in workspace: {:?}", t.span.line, t.span.col, t.kind));
             }
         }
         self.expect_kind(TokenKind::RBrace)?;
-        Ok(Workspace { name, span, layers, not_there_yet })
+        Ok(Workspace { name, span, layers })
     }
 
     fn parse_context(&mut self) -> Result<Context, String> {
@@ -463,12 +360,10 @@ impl Parser {
         } else {
             Vec::new()
         };
-        let terminal = self.eat_kw("terminal");
 
         let mut st = StateDecl {
             name,
             fields,
-            terminal,
             span,
             initial_child: None,
             on_enter: Vec::new(),
@@ -484,9 +379,9 @@ impl Parser {
                     let (init, _) = self.expect_ident()?;
                     st.initial_child = Some(init);
                 } else if self.eat_kw("on_enter") {
-                    st.on_enter.push(self.parse_hook_or_emit()?);
+                    st.on_enter.push(self.parse_on_enter()?);
                 } else if self.eat_kw("on_exit") {
-                    st.on_exit.push(self.parse_hook_or_emit()?);
+                    st.on_exit.push(self.parse_on_exit()?);
                 } else if self.is_kw("after") {
                     st.timers.push(self.parse_timer()?);
                 } else if self.is_kw("on") {
@@ -500,7 +395,28 @@ impl Parser {
         Ok(st)
     }
 
-    fn parse_hook_or_emit(&mut self) -> Result<HookOrEmit, String> {
+    fn parse_on_enter(&mut self) -> Result<HookOrEmit, String> {
+        if self.is_kw("emit") {
+            let span = self.expect_kw("emit")?;
+            self.expect_kw("pub")?;
+            let (fact, _) = self.expect_ident()?;
+            let args = if self.eat_kind(TokenKind::LParen) {
+                self.parse_ident_list(TokenKind::RParen)?
+            } else {
+                Vec::new()
+            };
+            Ok(HookOrEmit::EmitPub { fact, args, span })
+        } else if self.is_kw("set") {
+            let span = self.peek().span;
+            let assigns = self.parse_set_clause()?;
+            Ok(HookOrEmit::Set { assigns, span })
+        } else {
+            let (name, span) = self.expect_ident()?;
+            Ok(HookOrEmit::Hook { name, span })
+        }
+    }
+
+    fn parse_on_exit(&mut self) -> Result<HookOrEmit, String> {
         if self.is_kw("emit") {
             let span = self.expect_kw("emit")?;
             self.expect_kw("pub")?;
@@ -512,8 +428,11 @@ impl Parser {
             };
             Ok(HookOrEmit::EmitPub { fact, args, span })
         } else {
-            let (name, span) = self.expect_ident()?;
-            Ok(HookOrEmit::Hook { name, span })
+            let t = self.peek();
+            Err(format!(
+                "{}:{}: `on_exit` only supports `emit pub <fact>` (arbitrary exit hooks are not supported)",
+                t.span.line, t.span.col
+            ))
         }
     }
 
@@ -595,7 +514,8 @@ impl Parser {
     fn parse_target_branch(&mut self) -> Result<TargetBranch, String> {
         if self.is_kw("stay") {
             let span = self.expect_kw("stay")?;
-            return Ok(TargetBranch::Stay { span });
+            let set = self.parse_set_clause()?;
+            return Ok(TargetBranch::Stay { set, span });
         }
         let span = self.peek().span;
         let path = self.parse_state_path()?;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createContextBus, createFakeClock } from '../runtime/index.ts';
+import { createMachineGroup } from '../runtime/index.ts';
+import { createFakeClock } from '../runtime/testing.ts';
 import {
   createAirailContext,
   defineAirailIo,
@@ -53,7 +54,7 @@ test('Bug #1: Late snapshot from Thread A NEVER overwrites Thread B (launch-toke
 
   hub.in.hubSelected({ url: 'http://hub-a', token: 'tA' });
   await flush();
-  const s1 = hub.getState().session;
+  const s1 = hub.getSnapshot().session;
   assert.equal(s1.state, 'active');
 
   hub.in.threadSelected({ threadId: 'thread-A' });
@@ -71,7 +72,7 @@ test('Bug #1: Late snapshot from Thread A NEVER overwrites Thread B (launch-toke
     ['Hello B'],
     'Thread A stale snapshot must be dropped by handleId fence!',
   );
-  const s2 = hub.getState().session;
+  const s2 = hub.getSnapshot().session;
   assert.equal(s2.state, 'active');
   if (s2.state === 'active') {
     assert.equal(s2.transcripts['thread-A'], undefined);
@@ -80,14 +81,14 @@ test('Bug #1: Late snapshot from Thread A NEVER overwrites Thread B (launch-toke
 });
 
 test('Bug #2: Switching Hubs (active -> connecting) drops Hub A transcripts/pending AND detaches airail holds', async () => {
-  const bus = createContextBus();
+  const group = createMachineGroup();
   const connectA = deferred<GraphSnapshot>();
   const connectB = deferred<GraphSnapshot>();
   let connectCall = 0;
   let emitHolds!: (holds: PendingHold[]) => void;
 
   const hub = createHubClientContext({
-    bus,
+    group,
     pure: hubPure,
     io: defineHubClientIo({
       effects: {
@@ -105,7 +106,7 @@ test('Bug #2: Switching Hubs (active -> connecting) drops Hub A transcripts/pend
   });
 
   const airail = createAirailContext({
-    bus,
+    group,
     pure: airailPure,
     io: defineAirailIo({
       effects: {
@@ -126,25 +127,25 @@ test('Bug #2: Switching Hubs (active -> connecting) drops Hub A transcripts/pend
   connectA.resolve({ rev: 1, surfaces: [] });
   await flush();
 
-  assert.equal(airail.getState().guard.state, 'attached');
+  assert.equal(airail.getSnapshot().guard.state, 'attached');
   emitHolds([{ id: 'hold-A', host: 'secret-a.internal', reason: 'Hub A hold' }]);
   hub.in.threadSelected({ threadId: 't1' });
   hub.in.messageSubmitted({ nodeId: 'n1', threadId: 't1', clientMsgId: 'c1', text: 'Hub A msg' });
   assert.equal(airail.views.banner()?.holds.length, 1);
 
   hub.in.hubSelected({ url: 'http://hub-b', token: 'tB' });
-  assert.equal(airail.getState().guard.state, 'detached');
+  assert.equal(airail.getSnapshot().guard.state, 'detached');
   assert.equal(airail.views.banner(), null);
 
   connectB.resolve({ rev: 1, surfaces: [] });
   await flush();
-  const hubState = hub.getState().session;
+  const hubState = hub.getSnapshot().session;
   assert.equal(hubState.state, 'active');
   if (hubState.state === 'active') {
     assert.deepEqual(hubState.pending, {});
     assert.deepEqual(hubState.transcripts, {});
   }
-  assert.equal(airail.getState().guard.state, 'attached');
+  assert.equal(airail.getSnapshot().guard.state, 'attached');
   assert.deepEqual(airail.views.banner()?.holds, [], 'Hub A holds must NOT leak into Hub B!');
 
   hub.dispose();
@@ -192,7 +193,7 @@ test('Bug #3: surfaceRelay aborted mid-open runs cleanup immediately and suppres
   await flush();
 
   assert.deepEqual(closedIds, ['surf-1'], 'Stale open must immediately invoke returned cleanup!');
-  const s = hub.getState().session;
+  const s = hub.getSnapshot().session;
   assert.equal(s.state, 'active');
   if (s.state === 'active') {
     assert.deepEqual(s.relayUrls, {}, 'Stale ready emit must be suppressed!');
@@ -201,7 +202,7 @@ test('Bug #3: surfaceRelay aborted mid-open runs cleanup immediately and suppres
 });
 
 test('Bug #4 & #5: concurrency:latest drops stale refreshStatus, queue_by serializes decideHold, unblock fail never lies', async () => {
-  const bus = createContextBus();
+  const group = createMachineGroup();
   const status1 = deferred<{ enabled: boolean; domains: string[] }>();
   const status2 = deferred<{ enabled: boolean; domains: string[] }>();
   let statusCall = 0;
@@ -212,7 +213,7 @@ test('Bug #4 & #5: concurrency:latest drops stale refreshStatus, queue_by serial
   let holdCall = 0;
 
   const airail = createAirailContext({
-    bus,
+    group,
     pure: airailPure,
     io: defineAirailIo({
       effects: {
@@ -238,7 +239,7 @@ test('Bug #4 & #5: concurrency:latest drops stale refreshStatus, queue_by serial
     }),
   });
 
-  bus.publish('hubClient/connected', { url: 'http://hub-a' });
+  group.bus.publish('hubClient/connected', { url: 'http://hub-a' });
   airail.in.refreshTriggered();
 
   status2.resolve({ enabled: true, domains: ['blocked.example'] });
@@ -293,16 +294,16 @@ test('Bug #6: State-scoped `after 2s` retry timer auto-cancels when user switche
 
   hub.in.hubSelected({ url: 'http://hub-flaky', token: 't1' });
   await flush();
-  assert.equal(hub.getState().session.state, 'retrying');
+  assert.equal(hub.getSnapshot().session.state, 'retrying');
 
   clock.advance(1000);
   hub.in.hubSelected({ url: 'http://hub-good', token: 't2' });
   await flush();
-  assert.equal(hub.getState().session.state, 'active');
+  assert.equal(hub.getSnapshot().session.state, 'active');
 
   clock.advance(10_000);
   await flush();
   assert.deepEqual(attemptedUrls, ['http://hub-flaky', 'http://hub-good']);
-  assert.equal(hub.getState().session.state, 'active');
+  assert.equal(hub.getSnapshot().session.state, 'active');
   hub.dispose();
 });

@@ -1,0 +1,11 @@
+{
+  "name": "@fourthplaces/machine-runtime",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./react": "./react.ts",
+    "./testing": "./testing.ts"
+  }
+}

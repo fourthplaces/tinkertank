@@ -30,6 +30,22 @@ pub fn render_linear_statechart(ctx: &Context) -> String {
             render_state(ctx, st, "", &st.name, m.initial_state.as_deref() == Some(st.name.as_str()), last, "    ", &mut out);
         }
     }
+    if !ctx.views.is_empty() {
+        out.push_str("  views\n");
+        for v in &ctx.views {
+            let vis = if v.is_pub { "pub view" } else { "view" };
+            let reads: Vec<String> = v
+                .reads
+                .iter()
+                .map(|r| match &r.context {
+                    Some(c) => format!("{c}/{}", r.machine),
+                    None if r.state_path.is_empty() => r.machine.clone(),
+                    None => format!("{}.{}", r.machine, r.state_path.join(".")),
+                })
+                .collect();
+            out.push_str(&format!("    {vis} {} reads {}\n", v.name, reads.join(", ")));
+        }
+    }
     out
 }
 
@@ -50,9 +66,6 @@ fn render_state(
     let mut tags = Vec::new();
     if is_initial {
         tags.push("initial".to_string());
-    }
-    if st.terminal {
-        tags.push("terminal".to_string());
     }
     for e in &ctx.effects {
         if e.in_state.as_ref().is_some_and(|p| p.join(".") == full_path) {
@@ -111,13 +124,26 @@ fn fmt_hook(h: &HookOrEmit) -> String {
     match h {
         HookOrEmit::Hook { name, .. } => name.clone(),
         HookOrEmit::EmitPub { fact, .. } => format!("pub:{fact}"),
+        HookOrEmit::Set { assigns, .. } => {
+            let fs: Vec<&str> = assigns.iter().map(|a| a.field.as_str()).collect();
+            format!("set{{{}}}", fs.join(","))
+        }
+    }
+}
+
+fn fmt_set(assigns: &[SetAssign]) -> String {
+    if assigns.is_empty() {
+        String::new()
+    } else {
+        let fs: Vec<&str> = assigns.iter().map(|a| a.field.as_str()).collect();
+        format!(" set{{{}}}", fs.join(","))
     }
 }
 
 fn fmt_transition(t: &Transition) -> String {
     let evs: Vec<String> = t.events.iter().map(EventRef::display).collect();
     if t.targets.is_empty() {
-        format!("on {} (in-state)", evs.join(" | "))
+        format!("on {} (in-state){}", evs.join(" | "), fmt_set(&t.set))
     } else {
         let tgts: Vec<String> = t.targets.iter().map(fmt_target).collect();
         format!("on {} ──► {}", evs.join(" | "), tgts.join(" | "))
@@ -126,9 +152,9 @@ fn fmt_transition(t: &Transition) -> String {
 
 fn fmt_target(br: &TargetBranch) -> String {
     match br {
-        TargetBranch::Stay { .. } => "stay".into(),
-        TargetBranch::State { path, emit_pub, .. } => {
-            let mut s = path.join(".");
+        TargetBranch::Stay { set, .. } => format!("stay{}", fmt_set(set)),
+        TargetBranch::State { path, set, emit_pub, .. } => {
+            let mut s = format!("{}{}", path.join("."), fmt_set(set));
             if let Some((f, _)) = emit_pub {
                 s.push_str(&format!(" +pub:{f}"));
             }
