@@ -754,6 +754,8 @@ mod tests {
         assert!(rs.contains("pub fn prune_idle(&mut self) -> usize"), "missing prune_idle():\n{rs}");
         assert!(rs.contains("pub fn step_fenced(&mut self, key: &str,"), "missing &str step_fenced():\n{rs}");
         assert!(rs.contains("pub fn auto_verify("), "missing Rust auto_verify chaos fuzzer:\n{rs}");
+        assert!(rs.contains("pub fn bfs_verify("), "missing Rust exhaustive bfs_verify model checker:\n{rs}");
+        assert!(rs.contains("pub struct RunsBfsReport"), "missing Rust BfsReport:\n{rs}");
         assert!(!rs.contains("unsafe"), "generated Rust must never contain unsafe!");
     }
 

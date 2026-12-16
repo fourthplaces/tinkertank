@@ -422,17 +422,36 @@ export interface ContextInspection {
   readonly recentEvents: readonly InspectionEventEntry[];
 }
 
+export interface FlightTraceEntry {
+  readonly seq: number;
+  readonly at: number;
+  readonly context: string;
+  readonly type: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
 export interface MachineGroup {
   readonly clock: ClockPort;
   readonly bus: ContextBus;
   /** Internal registration hook called by `createContextRuntime` when `group` is passed. */
   readonly register: (name: string, rt: RuntimeInstance) => () => void;
+  /** Internal flight-recorder hook called on every committed event across contexts in this group. */
+  readonly recordEvent: (context: string, at: number, type: string, payload: Record<string, unknown>) => void;
   /** Look up a registered context runtime by its declared name (for acyclic cross-context `reads`). */
   readonly getContext: (name: string) => RuntimeInstance | undefined;
   /** Subscribe to future context registrations in this group (supports order-independent cross-context `reads`). */
   readonly onRegister: (listener: (name: string, rt: RuntimeInstance) => void) => () => void;
   /** Memoized snapshot inspection across every live machine registered in this group (React 19 `useSyncExternalStore`-safe). */
   readonly inspect: () => Record<string, ContextInspection>;
+  /** Export the bounded causal flight-recorder ring buffer (default 200 events) for 1-click deterministic repro. */
+  readonly exportTrace: () => readonly FlightTraceEntry[];
+  /** Clear the recorded flight-recorder ring buffer. */
+  readonly clearTrace: () => void;
+  /** Deterministically replay a recorded trace across registered contexts (advancing fake clock if provided). */
+  readonly replayTrace: (
+    trace: readonly FlightTraceEntry[],
+    replayClock?: ClockPort & { advance(ms: number): void },
+  ) => number;
   /** Names of all currently registered contexts in registration order. */
   readonly names: () => readonly string[];
   /** Number of currently registered contexts. */
@@ -446,12 +465,16 @@ export interface MachineGroup {
 export function createMachineGroup(opts?: {
   readonly clock?: ClockPort;
   readonly bus?: ContextBus;
+  readonly maxTraceEvents?: number;
 }): MachineGroup {
   const clock = opts?.clock ?? realClock;
   const bus = opts?.bus ?? createContextBus();
+  const maxTrace = opts?.maxTraceEvents ?? 200;
   const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
   const listeners = new Set<() => void>();
   const regListeners = new Set<(name: string, rt: RuntimeInstance) => void>();
+  const flightTrace: FlightTraceEntry[] = [];
+  let traceSeq = 0;
   let cachedInspection: Record<string, ContextInspection> | null = null;
   const notify = () => {
     cachedInspection = null;
@@ -480,6 +503,19 @@ export function createMachineGroup(opts?: {
         }
       };
     },
+    recordEvent(context, at, type, payload) {
+      if (maxTrace <= 0) return;
+      flightTrace.push({
+        seq: ++traceSeq,
+        at,
+        context,
+        type,
+        payload: { ...payload },
+      });
+      if (flightTrace.length > maxTrace) {
+        flightTrace.shift();
+      }
+    },
     getContext(name) {
       return members.get(name)?.rt;
     },
@@ -497,6 +533,32 @@ export function createMachineGroup(opts?: {
       }
       cachedInspection = Object.freeze(out);
       return cachedInspection;
+    },
+    exportTrace() {
+      return Object.freeze(flightTrace.slice());
+    },
+    clearTrace() {
+      flightTrace.length = 0;
+    },
+    replayTrace(trace, replayClock) {
+      let replayed = 0;
+      let prevAt: number | null = null;
+      for (const entry of trace) {
+        if (replayClock && prevAt !== null && entry.at > prevAt) {
+          replayClock.advance(entry.at - prevAt);
+        }
+        prevAt = entry.at;
+        // Skip internal effect/timer/cross-context events during external input replay
+        if (entry.type.includes('.') || entry.type.includes('/') || entry.type.startsWith('after:')) {
+          continue;
+        }
+        const member = members.get(entry.context);
+        if (member) {
+          member.rt.dispatch(entry.type, { ...entry.payload });
+          replayed += 1;
+        }
+      }
+      return replayed;
     },
     names() {
       return Array.from(members.keys());
@@ -1560,6 +1622,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     const stamped: Record<string, unknown> = { type, ...payload, $id: `${spec.name}-${++seq}`, $at: clock.now() };
     recentEvents.push({ at: stamped.$at as number, type });
     if (recentEvents.length > MAX_RECENT_EVENTS) recentEvents.shift();
+    if (opts.group) {
+      opts.group.recordEvent(spec.name, stamped.$at as number, type, payload);
+    }
 
     const dirtyMachines = new Set<string>();
     for (const mspec of spec.machines) {

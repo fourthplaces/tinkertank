@@ -271,3 +271,30 @@ test('autoVerifyContext anti-vacuity mutates keyed machine instance states and e
     /Vacuous property detected/,
   );
 });
+
+test('MachineGroup 200-event flight recorder exports and deterministically replays across timers', () => {
+  const clock1 = createFakeClock(10_000);
+  const group1 = createMachineGroup({ clock: clock1 });
+  const menu1 = createDropdownContext({ pure: dropdownPure, group: group1 });
+
+  menu1.in.triggerClicked({ itemCount: 5 });
+  clock1.advance(100);
+  menu1.in.charTyped({ ch: 'a' });
+  clock1.advance(200);
+  menu1.in.charTyped({ ch: 'b' });
+  clock1.advance(600); // fires 500ms typeahead reset -> open.browsing
+  menu1.in.arrowMoved({ delta: 1 });
+  const expectedSnap = menu1.views.ui();
+  const trace = group1.exportTrace();
+  assert.ok(trace.length >= 4);
+  group1.dispose();
+
+  // Replay into a brand-new MachineGroup + FakeClock -> MUST land on exact same state!
+  const clock2 = createFakeClock(10_000);
+  const group2 = createMachineGroup({ clock: clock2 });
+  const menu2 = createDropdownContext({ pure: dropdownPure, group: group2 });
+  const replayed = group2.replayTrace(trace, clock2);
+  assert.equal(replayed, 4);
+  assert.deepEqual(menu2.views.ui(), expectedSnap);
+  group2.dispose();
+});
