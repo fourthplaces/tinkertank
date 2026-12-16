@@ -75,9 +75,9 @@ jobs:
       - name: Pack npm tarball
         working-directory: state-machine-language/v0/runtime
         run: |
-          mkdir -p ../../../../release-out
-          npm pack --pack-destination ../../../../release-out
-          ls -lh ../../../../release-out
+          mkdir -p ../../../release-out
+          npm pack --pack-destination ../../../release-out
+          ls -lh ../../../release-out
 
       - name: Upload runtime artifact
         uses: actions/upload-artifact@v4
