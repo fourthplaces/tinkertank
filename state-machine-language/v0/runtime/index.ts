@@ -754,7 +754,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   }
 
   function isStateActive(inst: MachineInstance, scopeState: string | null): number | null {
-    if (!scopeState) return inst.stack[0]?.activationId ?? 0;
+    // Unscoped effects/resources (scopeState === null) live for the context/instance
+    // lifetime, not for whichever top-level state happens to be active on stack[0].
+    if (!scopeState) return 0;
     const node = activeNodeFor(inst, scopeState);
     return node ? node.activationId : null;
   }
@@ -1278,8 +1280,14 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       if (busy) {
         const q = effectQueues.get(qKey) ?? [];
         q.push(() => {
-          if (!disposed && isStateActive(inst, scopeState) === actId) {
+          if (
+            !disposed &&
+            instances.get(machineName)?.get(instKey) === inst &&
+            isStateActive(inst, scopeState) === actId
+          ) {
             runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey);
+          } else {
+            effectQueues.delete(qKey);
           }
         });
         effectQueues.set(qKey, q);

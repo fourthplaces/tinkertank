@@ -935,6 +935,118 @@ test('concurrency: queue_by preserves strict FIFO and mutual exclusion when ok s
   assert.equal(eagerCalls, callsBeforeDispose);
 });
 
+test('unscoped queue_by effect survives top-level machine[0] state transitions', async () => {
+  const clock = createFakeClock(0);
+  const started: string[] = [];
+  const resolvers: Array<() => void> = [];
+
+  const rt = createContextRuntime(
+    {
+      name: 'unscoped_queue_transition',
+      inFacts: ['req'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'm',
+          eachKey: null,
+          initialState: 'ready',
+          dataDefaults: () => ({}),
+          states: {
+            ready: {
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                { events: ['req'], targets: [], emitPubs: [] },
+                { events: ['work.ok'], targets: ['reloading'], emitPubs: [] },
+              ],
+            },
+            reloading: {
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                { events: ['req'], targets: [], emitPubs: [] },
+                { events: ['work.ok'], targets: ['ready'], emitPubs: [] },
+              ],
+            },
+          },
+          rootTransitions: [],
+          properties: [],
+        },
+      ],
+      views: [],
+      effects: [
+        {
+          name: 'work',
+          triggers: ['req'],
+          inMachine: null,
+          inState: null,
+          concurrency: { kind: 'queue_by', field: 'k' },
+          okFields: [],
+          failFields: ['msg'],
+          emits: [],
+          uses: [],
+        },
+      ],
+      resources: [],
+    },
+    {
+      pure: {
+        m: {
+          ready: {
+            req: () => {},
+            'work.ok': (_s: any, _e: any, next: any) => next.reloading(),
+          },
+          reloading: {
+            req: () => {},
+            'work.ok': (_s: any, _e: any, next: any) => next.ready(),
+          },
+        },
+      },
+      io: {
+        effects: {
+          work: (input: { label: string }, ctx: any) =>
+            new Promise((resolve) => {
+              started.push(input.label);
+              resolvers.push(() => resolve(ctx.ok()));
+            }),
+        },
+        resources: {},
+      },
+      clock,
+    },
+  );
+
+  rt.dispatch('req', { k: 'same', label: 'A' });
+  rt.dispatch('req', { k: 'same', label: 'B' });
+  assert.deepEqual(started, ['A']);
+
+  // Completing A transitions machines[0] from ready -> reloading;
+  // unscoped effect B must still drain from the FIFO queue!
+  resolvers.shift()!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal((rt.getSnapshot().m as { state: string }).state, 'reloading');
+  assert.deepEqual(started, ['A', 'B']);
+
+  resolvers.shift()!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal((rt.getSnapshot().m as { state: string }).state, 'ready');
+  rt.dispose();
+});
+
 test('pilot/gen/*.gen.ts matches current release machine compiler output byte-for-byte', async () => {
   const { execFileSync } = await import('node:child_process');
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
