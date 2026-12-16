@@ -738,6 +738,11 @@ mod tests {
         let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[]);
         assert!(rs.contains("pub fn to_active_waiting(&self, reason: String) -> Option<Self>"), "missing sibling builder:\n{rs}");
         assert!(rs.contains("pub fn to_active_streaming(&self) -> Option<Self>"), "missing sibling builder:\n{rs}");
+        assert!(rs.contains("pub fn active_fields(&self) -> Option<RunsActiveFieldsRef<'_>>"), "missing compound fields ref:\n{rs}");
+        assert!(rs.contains("pub fn active_fields_mut(&mut self) -> Option<RunsActiveFieldsMut<'_>>"), "missing compound fields mut:\n{rs}");
+        assert!(rs.contains("fn on_idle_started(&self, _state: &mut RunsState, _data: &mut RunsData, run_id: &str) -> RunsActiveStreamingFields {"), "missing auto-bound on_idle_started:\n{rs}");
+        assert!(rs.contains("fn property_0(&self, before: &RunsState, after: &RunsState, event: &RunsEvent) -> bool;"), "property_0 must be compile-time required:\n{rs}");
+        assert!(!rs.contains("fn transition("), "untyped catch-all transition() must be gone:\n{rs}");
         assert!(rs.contains("fn view_is_running(&self, state: &RunsState, data: &RunsData) -> bool;"), "missing Rust pure view method:\n{rs}");
         assert!(rs.contains("pub fn view_is_running(&self, pure: &impl RunsPure) -> bool"), "missing Rust machine view method:\n{rs}");
         assert!(rs.contains("pub struct RunsKeyedMachine"), "missing KeyedMachine:\n{rs}");

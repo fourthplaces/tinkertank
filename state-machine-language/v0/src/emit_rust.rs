@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
-use crate::checker::resolve_scoped_state;
+use crate::checker::{resolve_scoped_state, resolve_target_in_machine};
 
 #[derive(Clone)]
 struct RustFlatState<'a> {
@@ -176,6 +176,10 @@ pub fn emit_rust_context(
     out.push_str("    pub fn is_in_scope(&self, scope: &str) -> bool {\n");
     out.push_str("        let p = self.path();\n");
     out.push_str("        p == scope || (p.starts_with(scope) && p.as_bytes().get(scope.len()) == Some(&b'.'))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    pub fn leaf_name(&self) -> &'static str {\n");
+    out.push_str("        let p = self.path();\n");
+    out.push_str("        p.rsplit('.').next().unwrap_or(p)\n");
     out.push_str("    }\n");
 
     // Parent-field auto-carry sibling transition builders (e.g. `state.to_running_waiting_approval(approval_id)`)
@@ -248,7 +252,78 @@ pub fn emit_rust_context(
         }
         out.push_str("            _ => None,\n        }\n    }\n");
     }
+
+    // Compound parent scope field accessors (`<parent>_fields()` & `<parent>_fields_mut()`)
+    let mut compound_field_structs = String::new();
+    for comp in flat.iter().filter(|fs| !fs.decl.children.is_empty() && !fs.all_fields.is_empty()) {
+        let cp = path_to_pascal(&comp.full_path);
+        let cs = to_snake(&comp.full_path.replace('.', "_"));
+        let desc_leaves: Vec<&RustFlatState<'_>> = leaves
+            .iter()
+            .copied()
+            .filter(|l| {
+                l.full_path.starts_with(&comp.full_path)
+                    && l.full_path.as_bytes().get(comp.full_path.len()) == Some(&b'.')
+            })
+            .collect();
+        if desc_leaves.is_empty() {
+            continue;
+        }
+        let ref_struct = format!("{pascal}{cp}FieldsRef");
+        let mut_struct = format!("{pascal}{cp}FieldsMut");
+        compound_field_structs.push_str("#[derive(Debug)]\n");
+        compound_field_structs.push_str(&format!("pub struct {ref_struct}<'a> {{\n"));
+        for f in &comp.all_fields {
+            compound_field_structs.push_str(&format!(
+                "    pub {}: &'a {},\n",
+                to_snake(&f.name),
+                rust_type(&f.ty)
+            ));
+        }
+        compound_field_structs.push_str("}\n\n#[derive(Debug)]\n");
+        compound_field_structs.push_str(&format!("pub struct {mut_struct}<'a> {{\n"));
+        for f in &comp.all_fields {
+            compound_field_structs.push_str(&format!(
+                "    pub {}: &'a mut {},\n",
+                to_snake(&f.name),
+                rust_type(&f.ty)
+            ));
+        }
+        compound_field_structs.push_str("}\n\n");
+
+        let fnames: Vec<String> = comp.all_fields.iter().map(|f| to_snake(&f.name)).collect();
+        let pats: Vec<String> = desc_leaves
+            .iter()
+            .map(|dl| {
+                let dvp = path_to_pascal(&dl.full_path);
+                if dl.all_fields.len() == comp.all_fields.len() {
+                    format!("Self::{dvp} {{ {} }}", fnames.join(", "))
+                } else {
+                    format!("Self::{dvp} {{ {}, .. }}", fnames.join(", "))
+                }
+            })
+            .collect();
+        out.push_str(&format!(
+            "\n    /// Borrowed view of compound `{}` fields across all child states.\n",
+            comp.full_path
+        ));
+        out.push_str(&format!(
+            "    pub fn {cs}_fields(&self) -> Option<{ref_struct}<'_>> {{\n        match self {{\n            {} => Some({ref_struct} {{ {} }}),\n            _ => None,\n        }}\n    }}\n",
+            pats.join(" | "),
+            fnames.join(", ")
+        ));
+        out.push_str(&format!(
+            "\n    /// Mutable view of compound `{}` fields across all child states.\n",
+            comp.full_path
+        ));
+        out.push_str(&format!(
+            "    pub fn {cs}_fields_mut(&mut self) -> Option<{mut_struct}<'_>> {{\n        match self {{\n            {} => Some({mut_struct} {{ {} }}),\n            _ => None,\n        }}\n    }}\n",
+            pats.join(" | "),
+            fnames.join(", ")
+        ));
+    }
     out.push_str("}\n\n");
+    out.push_str(&compound_field_structs);
 
     // 3. Data struct
     out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
@@ -355,15 +430,301 @@ pub fn emit_rust_context(
     }
     out.push_str("}\n\n");
 
-    // 6. Pure handler trait (zero I/O, deterministic!)
+    // 6. Compile-time graph-enforced Pure handler trait + Auto-Bind + Required Properties
+    struct RustEdge<'a> {
+        scope: String, // "" for root, or full state path
+        ev_key: String,
+        ev_variant: String,
+        ev_fields: Vec<Field>,
+        method_name: String,
+        targets: Vec<String>, // resolved leaf paths (empty => in-place)
+        allows_stay: bool,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+
+    let ev_lookup: BTreeMap<String, (String, Vec<Field>)> = ev_variants
+        .iter()
+        .map(|(k, vn, fs)| (k.clone(), (vn.clone(), fs.clone())))
+        .collect();
+
+    let mut edges: Vec<RustEdge<'_>> = Vec::new();
+    let mut seen_edges: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let mut add_edge = |scope: &str, ev_key: &str, raw_targets: &[TargetBranch]| {
+        if !seen_edges.insert((scope.to_string(), ev_key.to_string())) {
+            return;
+        }
+        let Some((ev_variant, ev_fields)) = ev_lookup.get(ev_key).cloned() else {
+            return;
+        };
+        let scope_prefix = if scope.is_empty() {
+            String::new()
+        } else {
+            format!("{}_", to_snake(&scope.replace('.', "_")))
+        };
+        let method_name = format!("on_{scope_prefix}{}", to_snake(&ev_variant));
+        let mut resolved = Vec::new();
+        let mut allows_stay = false;
+        for t in raw_targets {
+            match t {
+                TargetBranch::Stay { .. } => {
+                    allows_stay = true;
+                }
+                TargetBranch::State { path, .. } => {
+                    if let Some(rp) = resolve_target_in_machine(
+                        if scope.is_empty() { None } else { Some(scope) },
+                        path,
+                        &decl_map,
+                    ) {
+                        let leaf = rust_descend_leaf(&flat, &idx_map, &rp);
+                        if !resolved.contains(&leaf) {
+                            resolved.push(leaf);
+                        }
+                    }
+                }
+            }
+        }
+        edges.push(RustEdge {
+            scope: scope.to_string(),
+            ev_key: ev_key.to_string(),
+            ev_variant,
+            ev_fields,
+            method_name,
+            targets: resolved,
+            allows_stay,
+            _marker: std::marker::PhantomData,
+        });
+    };
+
+    for t in &m.root_transitions {
+        for ev in &t.events {
+            add_edge("", &ev.display(), &t.targets);
+        }
+    }
+    for fs in &flat {
+        for t in &fs.decl.transitions {
+            for ev in &t.events {
+                add_edge(&fs.full_path, &ev.display(), &t.targets);
+            }
+        }
+        for tm in &fs.decl.timers {
+            add_edge(&fs.full_path, &tm.delay.key(), &tm.targets);
+        }
+    }
+
+    // Emit shared `<Pascal><Leaf>Fields` structs (for full entry into leaf states with fields)
+    // and edge-specific `Args` / `Next` enums ONLY where needed.
+    let mut emitted_leaf_structs: BTreeSet<String> = BTreeSet::new();
+    let mut edge_ret_types: Vec<Option<String>> = Vec::with_capacity(edges.len());
+    let mut edge_auto_bind_bodies: Vec<Option<String>> = Vec::with_capacity(edges.len());
+
+    let shared_anc_count = |scope: &str, target_leaf: &str| -> usize {
+        if scope.is_empty() {
+            return 0;
+        }
+        let sc = rust_chain_of(scope, &flat, &idx_map);
+        let tc = rust_chain_of(target_leaf, &flat, &idx_map);
+        let mut lca = 0usize;
+        while lca < sc.len() && lca < tc.len() && sc[lca] == tc[lca] {
+            // Stop before target_leaf itself (self-transition on a leaf exits/re-enters the leaf!)
+            if lca + 1 == tc.len() {
+                break;
+            }
+            lca += 1;
+        }
+        if lca == 0 {
+            0
+        } else {
+            idx_map
+                .get(tc[lca - 1])
+                .map(|&i| flat[i].all_fields.len())
+                .unwrap_or(0)
+        }
+    };
+
+    for edge in &edges {
+        if edge.targets.is_empty() {
+            edge_ret_types.push(None);
+            edge_auto_bind_bodies.push(Some(String::new()));
+            continue;
+        }
+        if edge.targets.len() == 1 && !edge.allows_stay {
+            let tleaf = &edge.targets[0];
+            let tfs = &flat[idx_map[tleaf]];
+            let anc_n = shared_anc_count(&edge.scope, tleaf);
+            let new_fields = &tfs.all_fields[anc_n..];
+            if new_fields.is_empty() {
+                edge_ret_types.push(None);
+                edge_auto_bind_bodies.push(Some(String::new()));
+            } else {
+                let struct_name = if anc_n == 0 {
+                    let sname = format!("{pascal}{}Fields", path_to_pascal(tleaf));
+                    if emitted_leaf_structs.insert(sname.clone()) {
+                        out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+                        out.push_str(&format!("pub struct {sname} {{\n"));
+                        for f in new_fields {
+                            out.push_str(&format!(
+                                "    pub {}: {},\n",
+                                to_snake(&f.name),
+                                rust_type(&f.ty)
+                            ));
+                        }
+                        out.push_str("}\n\n");
+                    }
+                    sname
+                } else {
+                    let sname = format!("{pascal}{}Args", to_pascal(&edge.method_name));
+                    out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+                    out.push_str(&format!("pub struct {sname} {{\n"));
+                    for f in new_fields {
+                        out.push_str(&format!(
+                            "    pub {}: {},\n",
+                            to_snake(&f.name),
+                            rust_type(&f.ty)
+                        ));
+                    }
+                    out.push_str("}\n\n");
+                    sname
+                };
+                // Check if EVERY field in `new_fields` can be auto-bound from event fields or defaults
+                let mut auto_inits = Vec::new();
+                let mut all_auto = true;
+                for f in new_fields {
+                    let fname = to_snake(&f.name);
+                    if let Some(ef) = edge
+                        .ev_fields
+                        .iter()
+                        .find(|ef| ef.name == f.name && rust_type(&ef.ty) == rust_type(&f.ty))
+                    {
+                        let p = safe_param_name(&ef.name);
+                        auto_inits.push(format!("{fname}: {}", rust_auto_bind_expr(&ef.ty, &p)));
+                    } else if f.default.is_some() {
+                        auto_inits.push(format!("{fname}: {}", rust_default(&f.ty, &f.default)));
+                    } else {
+                        all_auto = false;
+                        break;
+                    }
+                }
+                edge_ret_types.push(Some(struct_name.clone()));
+                if all_auto {
+                    edge_auto_bind_bodies.push(Some(format!(
+                        "{struct_name} {{ {} }}",
+                        auto_inits.join(", ")
+                    )));
+                } else {
+                    edge_auto_bind_bodies.push(None);
+                }
+            }
+        } else {
+            // Multi-target enum: ONLY declared targets are representable at compile time!
+            let scope_p = if edge.scope.is_empty() {
+                String::new()
+            } else {
+                path_to_pascal(&edge.scope)
+            };
+            let enum_name = format!("{pascal}{scope_p}{}Next", edge.ev_variant);
+            out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+            out.push_str(&format!("pub enum {enum_name} {{\n"));
+            for tleaf in &edge.targets {
+                let tfs = &flat[idx_map[tleaf]];
+                let anc_n = shared_anc_count(&edge.scope, tleaf);
+                let new_fields = &tfs.all_fields[anc_n..];
+                let vp = path_to_pascal(tleaf);
+                if new_fields.is_empty() {
+                    out.push_str(&format!("    {vp},\n"));
+                } else {
+                    let fs: Vec<String> = new_fields
+                        .iter()
+                        .map(|f| format!("{}: {}", to_snake(&f.name), rust_type(&f.ty)))
+                        .collect();
+                    out.push_str(&format!("    {vp} {{ {} }},\n", fs.join(", ")));
+                }
+            }
+            if edge.allows_stay {
+                out.push_str("    Stay,\n");
+            }
+            out.push_str("}\n\n");
+            edge_ret_types.push(Some(enum_name));
+            edge_auto_bind_bodies.push(None);
+        }
+    }
+
     out.push_str(&format!("pub trait {pascal}Pure {{\n"));
-    out.push_str(&format!(
-        "    fn transition(&self, state: &mut {pascal}State, data: &mut {pascal}Data, event: &{pascal}Event) -> Option<{pascal}State>;\n"
-    ));
+    for (idx, edge) in edges.iter().enumerate() {
+        let mut params = vec![
+            "&self".to_string(),
+            format!("_state: &mut {pascal}State"),
+            format!("_data: &mut {pascal}Data"),
+        ];
+        for ef in &edge.ev_fields {
+            let p = safe_param_name(&ef.name);
+            params.push(format!("{p}: {}", rust_param_type(&ef.ty)));
+        }
+        let ret_sig = match &edge_ret_types[idx] {
+            Some(rt) => format!(" -> {rt}"),
+            None => String::new(),
+        };
+        let scope_doc = if edge.scope.is_empty() {
+            "<root>".to_string()
+        } else {
+            edge.scope.clone()
+        };
+        let targets_doc = if edge.targets.is_empty() {
+            "(in-place)".to_string()
+        } else {
+            format!("-> {}", edge.targets.join(" | "))
+        };
+        out.push_str(&format!(
+            "    /// `{scope_doc}` on `{}` {targets_doc}\n",
+            edge.ev_key
+        ));
+        match &edge_auto_bind_bodies[idx] {
+            Some(body) if body.is_empty() => {
+                out.push_str(&format!(
+                    "    fn {}({}){ret_sig} {{}}\n",
+                    edge.method_name,
+                    params.join(", ")
+                ));
+            }
+            Some(body) => {
+                out.push_str(&format!(
+                    "    fn {}({}){ret_sig} {{\n        {body}\n    }}\n",
+                    edge.method_name,
+                    params.join(", ")
+                ));
+            }
+            None => {
+                out.push_str(&format!(
+                    "    fn {}({}){ret_sig};\n",
+                    edge.method_name,
+                    params.join(", ")
+                ));
+            }
+        }
+    }
+    // Collect unique pure `on_enter` / `on_exit` hooks
+    let mut hook_names: Vec<String> = Vec::new();
+    let mut seen_hooks: BTreeSet<String> = BTreeSet::new();
+    for fs in &flat {
+        for h in fs.decl.on_enter.iter().chain(fs.decl.on_exit.iter()) {
+            if let HookOrEmit::Hook { name, .. } = h {
+                if seen_hooks.insert(name.clone()) {
+                    hook_names.push(name.clone());
+                }
+            }
+        }
+    }
+
+    for hname in &hook_names {
+        let hfn = format!("hook_{}", to_snake(hname));
+        out.push_str(&format!(
+            "    /// Hook `{hname}`\n    fn {hfn}(&self, state: &mut {pascal}State, data: &mut {pascal}Data);\n"
+        ));
+    }
     for (idx, (prop, _)) in m.properties.iter().enumerate() {
         out.push_str(&format!("    /// Property: {prop}\n"));
         out.push_str(&format!(
-            "    fn property_{idx}(&self, _before: &{pascal}State, _after: &{pascal}State, _event: &{pascal}Event) -> bool {{ true }}\n"
+            "    fn property_{idx}(&self, before: &{pascal}State, after: &{pascal}State, event: &{pascal}Event) -> bool;\n"
         ));
     }
     for v in &ctx.views {
@@ -427,7 +788,7 @@ pub fn emit_rust_context(
     out.push_str("        };\n");
     out.push_str("        let init_path = m.state.path();\n");
     out.push_str("        let mut cmds = Vec::new();\n");
-    out.push_str("        m.enter_chain(init_path, 0, &mut cmds);\n");
+    out.push_str("        m.enter_chain_init(init_path, 0, &mut cmds);\n");
     out.push_str("        (m, cmds)\n    }\n\n");
 
     // `step` (un-fenced external / `in` fact)
@@ -482,13 +843,106 @@ pub fn emit_rust_context(
     out.push_str("        }\n");
     out.push_str("        self.apply_event(event, pure)\n    }\n\n");
 
-    // `apply_event` with LCA exit/enter + effect scope cancellation + property assertions!
+    // `apply_event` with compile-time graph-enforced dispatch + LCA exit/enter + effect cancellation + properties!
     out.push_str(&format!(
         "    fn apply_event(&mut self, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<{pascal}EffectCmd> {{\n"
     ));
     out.push_str("        let before = self.state.clone();\n");
     out.push_str("        let mut cmds = Vec::new();\n");
-    out.push_str("        if let Some(next_state) = pure.transition(&mut self.state, &mut self.data, &event) {\n");
+    out.push_str(&format!(
+        "        let next_state: Option<{pascal}State> = match (self.state.path(), &event) {{\n"
+    ));
+    let edge_by_scope_ev: BTreeMap<(&str, &str), usize> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ((e.scope.as_str(), e.ev_key.as_str()), i))
+        .collect();
+    for leaf in &leaves {
+        let mut chain = rust_chain_of(&leaf.full_path, &flat, &idx_map);
+        chain.reverse(); // leaf -> parent -> ...
+        for (ev_key, ev_variant, ev_fields) in &ev_variants {
+            let mut chosen_idx: Option<usize> = None;
+            for &sc in &chain {
+                if let Some(&i) = edge_by_scope_ev.get(&(sc, ev_key.as_str())) {
+                    chosen_idx = Some(i);
+                    break;
+                }
+            }
+            if chosen_idx.is_none() {
+                if let Some(&i) = edge_by_scope_ev.get(&("", ev_key.as_str())) {
+                    chosen_idx = Some(i);
+                }
+            }
+            let Some(eidx) = chosen_idx else {
+                continue;
+            };
+            let edge = &edges[eidx];
+            let ev_pat = if ev_fields.is_empty() {
+                format!("{pascal}Event::{ev_variant}")
+            } else {
+                let binds: Vec<String> = ev_fields
+                    .iter()
+                    .map(|ef| {
+                        let sn = to_snake(&ef.name);
+                        let p = safe_param_name(&ef.name);
+                        if sn == p { sn } else { format!("{sn}: {p}") }
+                    })
+                    .collect();
+                format!("{pascal}Event::{ev_variant} {{ {} }}", binds.join(", "))
+            };
+            let mut call_args = vec!["&mut self.state".to_string(), "&mut self.data".to_string()];
+            for ef in ev_fields {
+                let p = safe_param_name(&ef.name);
+                call_args.push(rust_param_pass_expr(&ef.ty, &p));
+            }
+            let call = format!("pure.{}({})", edge.method_name, call_args.join(", "));
+            out.push_str(&format!("            ({:?}, {ev_pat}) => {{\n", leaf.full_path));
+            if edge.targets.is_empty() {
+                out.push_str(&format!("                {call};\n                None\n"));
+            } else if edge.targets.len() == 1 && !edge.allows_stay {
+                let tleaf = &edge.targets[0];
+                let anc_n = shared_anc_count(&edge.scope, tleaf);
+                let tfs = &flat[idx_map[tleaf]];
+                let new_fields = &tfs.all_fields[anc_n..];
+                if new_fields.is_empty() {
+                    out.push_str(&format!("                {call};\n"));
+                    let build = emit_build_target_expr(&pascal, leaf, tfs, anc_n, None);
+                    out.push_str(&format!("                {build}\n"));
+                } else {
+                    out.push_str(&format!("                let __next_args = {call};\n"));
+                    let build = emit_build_target_expr(&pascal, leaf, tfs, anc_n, Some("__next_args."));
+                    out.push_str(&format!("                {build}\n"));
+                }
+            } else {
+                let enum_name = edge_ret_types[eidx].as_deref().unwrap();
+                out.push_str(&format!("                match {call} {{\n"));
+                for tleaf in &edge.targets {
+                    let anc_n = shared_anc_count(&edge.scope, tleaf);
+                    let tfs = &flat[idx_map[tleaf]];
+                    let new_fields = &tfs.all_fields[anc_n..];
+                    let vp = path_to_pascal(tleaf);
+                    let pat = if new_fields.is_empty() {
+                        format!("{enum_name}::{vp}")
+                    } else {
+                        let bs: Vec<String> = new_fields
+                            .iter()
+                            .map(|f| format!("{}: __nf_{}", to_snake(&f.name), to_snake(&f.name)))
+                            .collect();
+                        format!("{enum_name}::{vp} {{ {} }}", bs.join(", "))
+                    };
+                    let build = emit_build_target_expr(&pascal, leaf, tfs, anc_n, Some("__nf_"));
+                    out.push_str(&format!("                    {pat} => {build},\n"));
+                }
+                if edge.allows_stay {
+                    out.push_str(&format!("                    {enum_name}::Stay => None,\n"));
+                }
+                out.push_str("                }\n");
+            }
+            out.push_str("            }\n");
+        }
+    }
+    out.push_str("            _ => None,\n        };\n");
+    out.push_str("        if let Some(next_state) = next_state {\n");
     out.push_str("            let cur_chain = Self::chain_of(self.state.path());\n");
     out.push_str("            let next_chain = Self::chain_of(next_state.path());\n");
     out.push_str("            let mut lca = 0usize;\n");
@@ -499,9 +953,9 @@ pub fn emit_rust_context(
     out.push_str("                    lca += 1;\n");
     out.push_str("                }\n");
     out.push_str("            }\n");
-    out.push_str("            self.exit_to(lca, &mut cmds);\n");
+    out.push_str("            self.exit_to(lca, pure, &mut cmds);\n");
     out.push_str("            self.state = next_state;\n");
-    out.push_str("            self.enter_chain(self.state.path(), lca, &mut cmds);\n");
+    out.push_str("            self.enter_chain(self.state.path(), lca, pure, &mut cmds);\n");
     out.push_str("        }\n");
 
     // Trigger event-driven effects
@@ -540,6 +994,25 @@ pub fn emit_rust_context(
     }
 
     // Property assertions in debug/test builds
+    // Collect unique pure `on_enter` / `on_exit` hooks
+    let mut hook_names: Vec<String> = Vec::new();
+    let mut seen_hooks: BTreeSet<String> = BTreeSet::new();
+    for fs in &flat {
+        for h in fs.decl.on_enter.iter().chain(fs.decl.on_exit.iter()) {
+            if let HookOrEmit::Hook { name, .. } = h {
+                if seen_hooks.insert(name.clone()) {
+                    hook_names.push(name.clone());
+                }
+            }
+        }
+    }
+
+    for hname in &hook_names {
+        let hfn = format!("hook_{}", to_snake(hname));
+        out.push_str(&format!(
+            "    /// Hook `{hname}`\n    fn {hfn}(&self, state: &mut {pascal}State, data: &mut {pascal}Data);\n"
+        ));
+    }
     for (idx, (prop, _)) in m.properties.iter().enumerate() {
         out.push_str(&format!(
             "        assert!(pure.property_{idx}(&before, &self.state, &event), \"Property violated: {}\");\n",
@@ -570,7 +1043,7 @@ pub fn emit_rust_context(
         .map(|fs| fs.full_path.as_str())
         .collect();
     out.push_str(&format!(
-        "    fn exit_to(&mut self, target_depth: usize, cmds: &mut Vec<{pascal}EffectCmd>) {{\n"
+        "    fn exit_to(&mut self, target_depth: usize, pure: &impl {pascal}Pure, cmds: &mut Vec<{pascal}EffectCmd>) {{\n"
     ));
     out.push_str("        while self.active_stack.len() > target_depth {\n");
     out.push_str("            if let Some((path, aid)) = self.active_stack.pop() {\n");
@@ -589,7 +1062,7 @@ pub fn emit_rust_context(
     out.push_str("                    self.active_launches.remove(&lid);\n");
     out.push_str(&format!("                    cmds.push({pascal}EffectCmd::CancelEffect {{ launch_id: lid }});\n"));
     out.push_str("                }\n");
-    // Emit on_exit pub facts
+    // Emit on_exit pub facts & pure hooks
     for fs in &flat {
         let exit_pubs: Vec<&str> = fs
             .decl
@@ -600,8 +1073,23 @@ pub fn emit_rust_context(
                 _ => None,
             })
             .collect();
-        if !exit_pubs.is_empty() {
+        let exit_hooks: Vec<&str> = fs
+            .decl
+            .on_exit
+            .iter()
+            .filter_map(|h| match h {
+                HookOrEmit::Hook { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !exit_pubs.is_empty() || !exit_hooks.is_empty() {
             out.push_str(&format!("                if path == {:?} {{\n", fs.full_path));
+            for hn in exit_hooks {
+                out.push_str(&format!(
+                    "                    pure.hook_{}(&mut self.state, &mut self.data);\n",
+                    to_snake(hn)
+                ));
+            }
             for pf in exit_pubs {
                 out.push_str(&format!(
                     "                    cmds.push({pascal}EffectCmd::Publish{});\n",
@@ -613,81 +1101,106 @@ pub fn emit_rust_context(
     }
     out.push_str("            }\n        }\n    }\n\n");
 
-    // Helper: enter_chain (pushes nodes outermost-in, schedules timers, emits enter pub facts & enter effects!)
-    out.push_str(&format!(
-        "    fn enter_chain(&mut self, leaf_path: &'static str, start_idx: usize, cmds: &mut Vec<{pascal}EffectCmd>) {{\n"
-    ));
-    out.push_str("        let chain = Self::chain_of(leaf_path);\n");
-    out.push_str("        for &path in &chain[start_idx..] {\n");
-    out.push_str("            let aid = self.next_activation_id;\n");
-    out.push_str("            self.next_activation_id += 1;\n");
-    out.push_str("            self.active_stack.push((path, aid));\n");
-    for fs in &flat {
-        let enter_pubs: Vec<&str> = fs
-            .decl
-            .on_enter
-            .iter()
-            .filter_map(|h| match h {
-                HookOrEmit::EmitPub { fact, .. } => Some(fact.as_str()),
-                _ => None,
-            })
-            .collect();
-        let fixed_timers: Vec<(String, u64)> = fs
-            .decl
-            .timers
-            .iter()
-            .filter_map(|tm| match &tm.delay {
-                TimerDelay::Fixed { ms, .. } => Some((tm.delay.key(), *ms)),
-                TimerDelay::Dynamic { .. } => None,
-            })
-            .collect();
-        let enter_effects: Vec<(&str, String)> = ctx
-            .effects
-            .iter()
-            .filter_map(|eff| {
-                let triggers_enter = eff.triggers.iter().any(|tr| match tr {
-                    TriggerAtom::Enter(sp) => {
-                        resolve_scoped_state(sp, &machine_decl_maps)
-                            .ok()
-                            .is_some_and(|(_, s)| s == fs.full_path)
+    // Helper: enter_chain_init (initial state boot) + enter_chain (with pure on_enter hooks!)
+    let emit_enter_body = |out: &mut String, with_pure: bool| {
+        out.push_str("        let chain = Self::chain_of(leaf_path);\n");
+        out.push_str("        for &path in &chain[start_idx..] {\n");
+        out.push_str("            let aid = self.next_activation_id;\n");
+        out.push_str("            self.next_activation_id += 1;\n");
+        out.push_str("            self.active_stack.push((path, aid));\n");
+        for fs in &flat {
+            let enter_pubs: Vec<&str> = fs
+                .decl
+                .on_enter
+                .iter()
+                .filter_map(|h| match h {
+                    HookOrEmit::EmitPub { fact, .. } => Some(fact.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let enter_hooks: Vec<&str> = if with_pure {
+                fs.decl
+                    .on_enter
+                    .iter()
+                    .filter_map(|h| match h {
+                        HookOrEmit::Hook { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let fixed_timers: Vec<(String, u64)> = fs
+                .decl
+                .timers
+                .iter()
+                .filter_map(|tm| match &tm.delay {
+                    TimerDelay::Fixed { ms, .. } => Some((tm.delay.key(), *ms)),
+                    TimerDelay::Dynamic { .. } => None,
+                })
+                .collect();
+            let enter_effects: Vec<(&str, String)> = ctx
+                .effects
+                .iter()
+                .filter_map(|eff| {
+                    let triggers_enter = eff.triggers.iter().any(|tr| match tr {
+                        TriggerAtom::Enter(sp) => {
+                            resolve_scoped_state(sp, &machine_decl_maps)
+                                .ok()
+                                .is_some_and(|(_, s)| s == fs.full_path)
+                        }
+                        _ => false,
+                    });
+                    if triggers_enter {
+                        let scope = eff
+                            .in_state
+                            .as_ref()
+                            .and_then(|sp| resolve_scoped_state(sp, &machine_decl_maps).ok().map(|(_, s)| s))
+                            .unwrap_or_else(|| fs.full_path.clone());
+                        Some((eff.name.as_str(), scope))
+                    } else {
+                        None
                     }
-                    _ => false,
-                });
-                if triggers_enter {
-                    let scope = eff
-                        .in_state
-                        .as_ref()
-                        .and_then(|sp| resolve_scoped_state(sp, &machine_decl_maps).ok().map(|(_, s)| s))
-                        .unwrap_or_else(|| fs.full_path.clone());
-                    Some((eff.name.as_str(), scope))
-                } else {
-                    None
+                })
+                .collect();
+            if !enter_pubs.is_empty() || !enter_hooks.is_empty() || !fixed_timers.is_empty() || !enter_effects.is_empty() {
+                out.push_str(&format!("            if path == {:?} {{\n", fs.full_path));
+                for hn in enter_hooks {
+                    out.push_str(&format!(
+                        "                pure.hook_{}(&mut self.state, &mut self.data);\n",
+                        to_snake(hn)
+                    ));
                 }
-            })
-            .collect();
-        if !enter_pubs.is_empty() || !fixed_timers.is_empty() || !enter_effects.is_empty() {
-            out.push_str(&format!("            if path == {:?} {{\n", fs.full_path));
-            for pf in enter_pubs {
-                out.push_str(&format!(
-                    "                cmds.push({pascal}EffectCmd::Publish{});\n",
-                    to_pascal(pf)
-                ));
+                for pf in enter_pubs {
+                    out.push_str(&format!(
+                        "                cmds.push({pascal}EffectCmd::Publish{});\n",
+                        to_pascal(pf)
+                    ));
+                }
+                for (tk, ms) in fixed_timers {
+                    out.push_str(&format!(
+                        "                cmds.push({pascal}EffectCmd::ScheduleTimer {{ activation_id: aid, key: {tk:?}, delay_ms: {ms} }});\n"
+                    ));
+                }
+                for (ename, scope) in &enter_effects {
+                    let ep = to_pascal(ename);
+                    out.push_str(&format!(
+                        "                let lid = self.next_launch_id;\n                self.launch_effect({ename:?}, {scope:?}, aid, {pascal}EffectCmd::Launch{ep} {{ launch_id: lid, scope_activation_id: aid }}, cmds);\n"
+                    ));
+                }
+                out.push_str("            }\n");
             }
-            for (tk, ms) in fixed_timers {
-                out.push_str(&format!(
-                    "                cmds.push({pascal}EffectCmd::ScheduleTimer {{ activation_id: aid, key: {tk:?}, delay_ms: {ms} }});\n"
-                ));
-            }
-            for (ename, scope) in &enter_effects {
-                let ep = to_pascal(ename);
-                out.push_str(&format!(
-                    "                let lid = self.next_launch_id;\n                self.launch_effect({ename:?}, {scope:?}, aid, {pascal}EffectCmd::Launch{ep} {{ launch_id: lid, scope_activation_id: aid }}, cmds);\n"
-                ));
-            }
-            out.push_str("            }\n");
         }
-    }
-    out.push_str("        }\n    }\n\n");
+        out.push_str("        }\n    }\n\n");
+    };
+    out.push_str(&format!(
+        "    fn enter_chain_init(&mut self, leaf_path: &'static str, start_idx: usize, cmds: &mut Vec<{pascal}EffectCmd>) {{\n"
+    ));
+    emit_enter_body(&mut out, false);
+    out.push_str(&format!(
+        "    fn enter_chain(&mut self, leaf_path: &'static str, start_idx: usize, pure: &impl {pascal}Pure, cmds: &mut Vec<{pascal}EffectCmd>) {{\n"
+    ));
+    emit_enter_body(&mut out, true);
 
     out.push_str("    fn launch_effect(&mut self, effect: &'static str, scope: &'static str, aid: u64, cmd: ");
     out.push_str(&format!("{pascal}EffectCmd, cmds: &mut Vec<{pascal}EffectCmd>) {{\n"));
@@ -936,6 +1449,25 @@ pub fn emit_rust_context(
     }
     // Mutation-based anti-vacuity check on `after`
     out.push_str("        let mutated = mutate_state_variants(&machine.state);\n");
+    // Collect unique pure `on_enter` / `on_exit` hooks
+    let mut hook_names: Vec<String> = Vec::new();
+    let mut seen_hooks: BTreeSet<String> = BTreeSet::new();
+    for fs in &flat {
+        for h in fs.decl.on_enter.iter().chain(fs.decl.on_exit.iter()) {
+            if let HookOrEmit::Hook { name, .. } = h {
+                if seen_hooks.insert(name.clone()) {
+                    hook_names.push(name.clone());
+                }
+            }
+        }
+    }
+
+    for hname in &hook_names {
+        let hfn = format!("hook_{}", to_snake(hname));
+        out.push_str(&format!(
+            "    /// Hook `{hname}`\n    fn {hfn}(&self, state: &mut {pascal}State, data: &mut {pascal}Data);\n"
+        ));
+    }
     for (idx, (prop, _)) in m.properties.iter().enumerate() {
         out.push_str(&format!(
             "        for ms in &mutated {{\n            if !pure.property_{idx}(&before, ms, &ev) {{\n                *catches.entry({prop:?}).or_insert(0) += 1;\n                break;\n            }}\n        }}\n"
@@ -974,6 +1506,112 @@ pub fn emit_rust_context(
     }
     out.push_str("    out\n}\n");
     out
+}
+
+fn rust_chain_of<'a>(
+    path: &'a str,
+    flat: &'a [RustFlatState<'a>],
+    idx_map: &BTreeMap<String, usize>,
+) -> Vec<&'a str> {
+    let mut chain = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        chain.push(p);
+        cur = idx_map.get(p).and_then(|&i| flat[i].parent.as_deref());
+    }
+    chain.reverse();
+    chain
+}
+
+fn emit_build_target_expr(
+    pascal: &str,
+    cur_leaf: &RustFlatState<'_>,
+    target_fs: &RustFlatState<'_>,
+    anc_n: usize,
+    new_prefix: Option<&str>,
+) -> String {
+    let tvp = path_to_pascal(&target_fs.full_path);
+    if target_fs.all_fields.is_empty() {
+        return format!("Some({pascal}State::{tvp})");
+    }
+    let anc_fields = &target_fs.all_fields[..anc_n];
+    let new_fields = &target_fs.all_fields[anc_n..];
+    let pfx = new_prefix.unwrap_or("");
+    if anc_fields.is_empty() {
+        let inits: Vec<String> = new_fields
+            .iter()
+            .map(|f| {
+                let sn = to_snake(&f.name);
+                format!("{sn}: {pfx}{sn}")
+            })
+            .collect();
+        return format!("Some({pascal}State::{tvp} {{ {} }})", inits.join(", "));
+    }
+    let cvp = path_to_pascal(&cur_leaf.full_path);
+    let anc_pats: Vec<String> = anc_fields
+        .iter()
+        .map(|f| format!("{}: __anc_{}", to_snake(&f.name), to_snake(&f.name)))
+        .collect();
+    let cur_pat = if cur_leaf.all_fields.len() == anc_fields.len() {
+        format!("{pascal}State::{cvp} {{ {} }}", anc_pats.join(", "))
+    } else {
+        format!("{pascal}State::{cvp} {{ {}, .. }}", anc_pats.join(", "))
+    };
+    let mut ctor_fields: Vec<String> = anc_fields
+        .iter()
+        .map(|f| {
+            let sn = to_snake(&f.name);
+            format!("{sn}: __anc_{sn}.clone()")
+        })
+        .collect();
+    for f in new_fields {
+        let sn = to_snake(&f.name);
+        ctor_fields.push(format!("{sn}: {pfx}{sn}"));
+    }
+    format!(
+        "match &self.state {{ {cur_pat} => Some({pascal}State::{tvp} {{ {} }}), _ => None }}",
+        ctor_fields.join(", ")
+    )
+}
+
+fn safe_param_name(name: &str) -> String {
+    let sn = to_snake(name);
+    if sn == "state" || sn == "data" {
+        format!("ev_{sn}")
+    } else {
+        sn
+    }
+}
+
+fn rust_param_type(ty: &TypeRef) -> String {
+    match ty {
+        TypeRef::Primitive(p) if p == "string" => "&str".into(),
+        TypeRef::Primitive(p) if matches!(p.as_str(), "bool" | "i64" | "u64" | "f64") => p.clone(),
+        TypeRef::StringLit(_) | TypeRef::Union(_) => "&str".into(),
+        other => format!("&{}", rust_type(other)),
+    }
+}
+
+fn rust_param_pass_expr(ty: &TypeRef, ident: &str) -> String {
+    match ty {
+        TypeRef::Primitive(p) if p == "string" => format!("{ident}.as_str()"),
+        TypeRef::Primitive(p) if matches!(p.as_str(), "bool" | "i64" | "u64" | "f64") => {
+            format!("*{ident}")
+        }
+        TypeRef::StringLit(_) | TypeRef::Union(_) => format!("{ident}.as_str()"),
+        _ => ident.to_string(),
+    }
+}
+
+fn rust_auto_bind_expr(ty: &TypeRef, ident: &str) -> String {
+    match ty {
+        TypeRef::Primitive(p) if p == "string" => format!("{ident}.to_string()"),
+        TypeRef::Primitive(p) if matches!(p.as_str(), "bool" | "i64" | "u64" | "f64") => {
+            ident.to_string()
+        }
+        TypeRef::StringLit(_) | TypeRef::Union(_) => format!("{ident}.to_string()"),
+        _ => format!("{ident}.clone()"),
+    }
 }
 
 fn rust_fuzz_value(ty: &TypeRef) -> String {
