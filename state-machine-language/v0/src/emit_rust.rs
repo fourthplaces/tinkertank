@@ -112,6 +112,9 @@ fn emit_rust_type_decl(td: &TypeDecl, out: &mut String) {
             }
             out.push_str("}\n\n");
         }
+        TypeDecl::ValueImport { name, from, .. } => {
+            out.push_str(&format!("// External value type `{name}` (from \"{from}\") — bring into scope via Rust module.\n\n"));
+        }
     }
 }
 
@@ -149,6 +152,9 @@ pub fn emit_rust_context(
                         unit_enums.insert(name.as_str());
                     }
                 }
+                TypeDecl::ValueImport { name, .. } => {
+                    type_decls.insert(name.as_str(), td);
+                }
             }
         }
     }
@@ -163,6 +169,9 @@ pub fn emit_rust_context(
                 if variants.iter().all(|v| v.fields.is_empty()) {
                     unit_enums.insert(name.as_str());
                 }
+            }
+            TypeDecl::ValueImport { name, .. } => {
+                type_decls.insert(name.as_str(), td);
             }
         }
     }
@@ -1781,15 +1790,32 @@ fn rust_type(ty: &TypeRef) -> String {
     }
 }
 
+fn rust_literal(lit: &Literal) -> String {
+    match lit {
+        Literal::String(s) => format!("String::from({s:?})"),
+        Literal::Int(n) => n.to_string(),
+        Literal::Float(f) => format!("{f:?}"),
+        Literal::Bool(b) => b.to_string(),
+        Literal::Null => "None".into(),
+        Literal::EmptyList => "Vec::new()".into(),
+        Literal::EmptyMap => "BTreeMap::new()".into(),
+        Literal::EnumUnit { enum_name, variant } => format!("{enum_name}::{}", to_pascal(variant)),
+        Literal::StructInit { struct_name, fields } => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{}: {}", to_snake(k), rust_literal(v)))
+                .collect();
+            format!("{struct_name} {{ {} }}", fs.join(", "))
+        }
+    }
+}
+
 fn rust_default(ty: &TypeRef, def: &Option<Literal>) -> String {
     match def {
-        Some(Literal::String(s)) => format!("String::from({s:?})"),
-        Some(Literal::Int(n)) => n.to_string(),
-        Some(Literal::Float(f)) => format!("{f:?}"),
-        Some(Literal::Bool(b)) => b.to_string(),
-        Some(Literal::Null) => "None".into(),
-        Some(Literal::EmptyList) => "Vec::new()".into(),
-        Some(Literal::EmptyMap) => "BTreeMap::new()".into(),
+        Some(lit) => match ty {
+            TypeRef::Optional(_) if !matches!(lit, Literal::Null) => format!("Some({})", rust_literal(lit)),
+            _ => rust_literal(lit),
+        },
         None => match ty {
             TypeRef::Primitive(p) if p == "string" => "String::new()".into(),
             TypeRef::Primitive(p) if p == "bool" => "false".into(),

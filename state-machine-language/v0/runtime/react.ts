@@ -7,6 +7,7 @@ export interface SubscribableContext<
   TViews extends object = object,
 > {
   readonly subscribe: (listener: () => void) => () => void;
+  readonly subscribeView?: (viewName: keyof TViews & string, listener: () => void) => () => void;
   readonly getSnapshot: () => TSnapshot;
   readonly views: TViews;
 }
@@ -29,20 +30,42 @@ const EMPTY_INSPECTION: Record<string, ContextInspection> = Object.freeze({});
  * (zero hard React import in the core runtime).
  */
 export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalStoreFn) {
+  const viewSubCache = new WeakMap<object, Map<string, (listener: () => void) => () => void>>();
+
+  function getStableViewSubscribe<TViews extends object>(
+    ctx: SubscribableContext<unknown, TViews>,
+    viewName: keyof TViews & string,
+  ): (listener: () => void) => () => void {
+    const subView = ctx.subscribeView;
+    if (!subView) return ctx.subscribe;
+    let map = viewSubCache.get(ctx);
+    if (!map) {
+      map = new Map();
+      viewSubCache.set(ctx, map);
+    }
+    let fn = map.get(viewName);
+    if (!fn) {
+      fn = (listener: () => void) => subView(viewName, listener);
+      map.set(viewName, fn);
+    }
+    return fn;
+  }
+
   function useMachineView<
     TViews extends object,
-    TKey extends keyof TViews,
+    TKey extends keyof TViews & string,
   >(
     ctx: SubscribableContext<unknown, TViews>,
     viewName: TKey,
   ): ViewReturn<TViews, TKey> {
     const getView = ctx.views[viewName] as () => ViewReturn<TViews, TKey>;
-    return useSyncExternalStore(ctx.subscribe, getView, getView);
+    const subscribe = getStableViewSubscribe(ctx, viewName);
+    return useSyncExternalStore(subscribe, getView, getView);
   }
 
   function useOptionalMachineView<
     TViews extends object,
-    TKey extends keyof TViews,
+    TKey extends keyof TViews & string,
   >(
     ctx: SubscribableContext<unknown, TViews> | null | undefined,
     viewName: TKey,
@@ -51,11 +74,15 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
     const getView = ctx
       ? (ctx.views[viewName] as () => ViewReturn<TViews, TKey>)
       : () => fallback;
-    return useSyncExternalStore(ctx ? ctx.subscribe : NOOP_SUBSCRIBE, getView, getView);
+    const subscribe = ctx ? getStableViewSubscribe(ctx, viewName) : NOOP_SUBSCRIBE;
+    return useSyncExternalStore(subscribe, getView, getView);
   }
 
   function useMachineSnapshot<TSnapshot>(
-    ctx: SubscribableContext<TSnapshot, object>,
+    ctx: {
+      readonly subscribe: (listener: () => void) => () => void;
+      readonly getSnapshot: () => TSnapshot;
+    },
   ): TSnapshot {
     return useSyncExternalStore(ctx.subscribe, ctx.getSnapshot, ctx.getSnapshot);
   }
@@ -77,7 +104,7 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
     TIn extends object,
   >(ctx: SubscribableContext<TSnapshot, TViews> & { readonly in: TIn }) {
     return {
-      useView: <TKey extends keyof TViews>(viewName: TKey): ViewReturn<TViews, TKey> =>
+      useView: <TKey extends keyof TViews & string>(viewName: TKey): ViewReturn<TViews, TKey> =>
         useMachineView(ctx, viewName),
       useSnapshot: (): TSnapshot => useMachineSnapshot(ctx),
       in: ctx.in,

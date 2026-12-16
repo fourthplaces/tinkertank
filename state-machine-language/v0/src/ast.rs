@@ -65,6 +65,13 @@ pub enum TypeDecl {
         variants: Vec<EnumVariant>,
         span: Span,
     },
+    /// Strictly read-only immutable organ value type imported from a pure protocol/schema package
+    /// (`value type BookDocument from "@dotwork/stage-protocol"`). Zero `any`, never deep-cloned.
+    ValueImport {
+        name: String,
+        from: String,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +109,14 @@ pub enum Literal {
     Null,
     EmptyList,
     EmptyMap,
+    EnumUnit {
+        enum_name: String,
+        variant: String,
+    },
+    StructInit {
+        struct_name: String,
+        fields: Vec<(String, Literal)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +240,8 @@ pub struct ViewDecl {
 
 #[derive(Debug, Clone)]
 pub struct ReadPath {
+    /// Optional lower-layer context name for acyclic cross-context reads (`lowerCtx/pubView`).
+    pub context: Option<String>,
     pub machine: String,
     pub state_path: Vec<String>,
     pub fields: Vec<String>,

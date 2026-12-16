@@ -178,17 +178,26 @@ export interface SpecResource {
   readonly emits: readonly SpecEmitVariant[];
 }
 
+export type SpecViewRead =
+  | { readonly kind: 'local'; readonly machine: string; readonly state: string | null }
+  | { readonly kind: 'cross'; readonly context: string; readonly view: string };
+
 export interface SpecView {
   readonly name: string;
   readonly isPub: boolean;
   readonly machine: string | null;
   readonly state: string | null;
+  readonly compound?: boolean;
+  readonly machines?: readonly string[];
+  readonly crossViews?: ReadonlyArray<{ readonly context: string; readonly view: string }>;
+  readonly reads?: readonly SpecViewRead[];
 }
 
 export type SpecTypeSchema =
   | { readonly kind: 'string' }
   | { readonly kind: 'bool' }
   | { readonly kind: 'number' }
+  | { readonly kind: 'opaque' }
   | { readonly kind: 'literal'; readonly value: string }
   | { readonly kind: 'optional'; readonly inner: SpecTypeSchema }
   | { readonly kind: 'list'; readonly inner: SpecTypeSchema }
@@ -304,8 +313,30 @@ function callFn(fn: UnknownFn, ...args: unknown[]): unknown {
   return (fn as (...a: unknown[]) => unknown)(...args);
 }
 
-function cloneSnapshot<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v)) as T;
+function isStrictPlainObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Shallow-safe structural clone used ONLY for property `before` snapshots and mutation testing.
+ * Preserves opaque `value type` instances (`Uint8Array`, `Map`, `Set`, class instances) and
+ * avoids `JSON.parse(JSON.stringify(...))` overhead/corruption.
+ */
+function cloneSnapshot<T>(v: T, depth = 0): T {
+  if (v === null || typeof v !== 'object' || depth > 8) return v;
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = cloneSnapshot(v[i], depth + 1);
+    return out as unknown as T;
+  }
+  if (!isStrictPlainObject(v)) return v;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v)) {
+    out[k] = cloneSnapshot(val, depth + 1);
+  }
+  return out as T;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -396,6 +427,10 @@ export interface MachineGroup {
   readonly bus: ContextBus;
   /** Internal registration hook called by `createContextRuntime` when `group` is passed. */
   readonly register: (name: string, rt: RuntimeInstance) => () => void;
+  /** Look up a registered context runtime by its declared name (for acyclic cross-context `reads`). */
+  readonly getContext: (name: string) => RuntimeInstance | undefined;
+  /** Subscribe to future context registrations in this group (supports order-independent cross-context `reads`). */
+  readonly onRegister: (listener: (name: string, rt: RuntimeInstance) => void) => () => void;
   /** Memoized snapshot inspection across every live machine registered in this group (React 19 `useSyncExternalStore`-safe). */
   readonly inspect: () => Record<string, ContextInspection>;
   /** Names of all currently registered contexts in registration order. */
@@ -416,6 +451,7 @@ export function createMachineGroup(opts?: {
   const bus = opts?.bus ?? createContextBus();
   const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
   const listeners = new Set<() => void>();
+  const regListeners = new Set<(name: string, rt: RuntimeInstance) => void>();
   let cachedInspection: Record<string, ContextInspection> | null = null;
   const notify = () => {
     cachedInspection = null;
@@ -433,6 +469,7 @@ export function createMachineGroup(opts?: {
       }
       const unsub = rt.subscribe(notify);
       members.set(key, { rt, unsub });
+      for (const rl of regListeners) rl(key, rt);
       notify();
       return () => {
         const entry = members.get(key);
@@ -441,6 +478,15 @@ export function createMachineGroup(opts?: {
           members.delete(key);
           notify();
         }
+      };
+    },
+    getContext(name) {
+      return members.get(name)?.rt;
+    },
+    onRegister(listener) {
+      regListeners.add(listener);
+      return () => {
+        regListeners.delete(listener);
       };
     },
     inspect() {
@@ -473,6 +519,7 @@ export function createMachineGroup(opts?: {
         rt.dispose();
       }
       listeners.clear();
+      regListeners.clear();
     },
   };
 }
@@ -481,6 +528,7 @@ export interface RuntimeOptions {
   readonly pure: object;
   readonly io?: object;
   readonly ports?: Readonly<Record<string, unknown>>;
+  readonly initialData?: Readonly<Record<string, unknown>>;
   readonly group?: MachineGroup;
   readonly bus?: ContextBus;
   readonly clock?: ClockPort;
@@ -494,6 +542,8 @@ export interface RuntimeInstance {
   getSnapshot(): Record<string, unknown>;
   /** Subscribe to committed state changes (React 19 `useSyncExternalStore` compatible). */
   subscribe(listener: () => void): () => void;
+  /** Subscribe ONLY to changes affecting a specific declared view (O(1) selective invalidation). */
+  subscribeView(viewName: string, listener: () => void): () => void;
   dispatch(name: string, payload?: Record<string, unknown>): void;
   evalView(name: string): unknown;
   inspect(): ContextInspection;
@@ -508,6 +558,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   const pure = asRecord(opts.pure);
   const io = asRecord(opts.io);
   const enforceProperties = opts.enforceProperties ?? true;
+  const hasProperties = enforceProperties && spec.machines.some((m) => m.properties.length > 0);
   const multiMachine = spec.machines.length > 1;
   const recentEvents: InspectionEventEntry[] = [];
   const MAX_RECENT_EVENTS = 50;
@@ -521,10 +572,19 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   const machineMap = new Map<string, SpecMachine>();
   const machineData = new Map<string, Record<string, unknown>>();
   const instances = new Map<string, Map<string, MachineInstance>>(); // machineName -> instanceKey -> MachineInstance
+  const machineStateSnaps = new Map<string, unknown>();
+  const machineDataSnaps = new Map<string, Record<string, unknown>>();
 
   for (const m of spec.machines) {
     machineMap.set(m.name, m);
-    machineData.set(m.name, m.dataDefaults());
+    const defaults = m.dataDefaults();
+    if (opts.initialData) {
+      const initSrc = multiMachine ? asRecord(opts.initialData[m.name]) : opts.initialData;
+      for (const [k, v] of Object.entries(initSrc)) {
+        if (v !== undefined) defaults[k] = v;
+      }
+    }
+    machineData.set(m.name, defaults);
     instances.set(m.name, new Map());
   }
 
@@ -582,7 +642,44 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     return node ? node.activationId : null;
   }
 
+  function refreshMachineSnap(m: SpecMachine) {
+    const mInsts = instances.get(m.name)!;
+    if (m.eachKey) {
+      const rec: Record<string, unknown> = {};
+      for (const [k, inst] of mInsts.entries()) {
+        rec[k] = projectState(inst);
+      }
+      machineStateSnaps.set(m.name, rec);
+    } else {
+      const inst = mInsts.get('__singleton__');
+      machineStateSnaps.set(m.name, inst ? projectState(inst) : {});
+    }
+    machineDataSnaps.set(m.name, { ...(machineData.get(m.name) ?? {}) });
+  }
+
+  function assembleSnapshot(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    if (spec.machines.length === 1) {
+      const m = spec.machines[0];
+      out.data = machineDataSnaps.get(m.name) ?? {};
+    }
+    for (const m of spec.machines) {
+      out[m.name] = machineStateSnaps.get(m.name) ?? {};
+      if (multiMachine) {
+        out[`${m.name}Data`] = machineDataSnaps.get(m.name) ?? {};
+      }
+    }
+    return out;
+  }
+
   function snapshot(): Record<string, unknown> {
+    for (const m of spec.machines) {
+      refreshMachineSnap(m);
+    }
+    return assembleSnapshot();
+  }
+
+  function propertySnapshot(): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     if (spec.machines.length === 1) {
       const m = spec.machines[0];
@@ -703,12 +800,81 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   }
 
   const viewCache = new Map<string, unknown>();
+  const viewSubscribers = new Map<string, Set<() => void>>();
+  const viewMetaMap = new Map<string, SpecView>();
+  const machineToViews = new Map<string, string[]>();
+  const crossDepToViews = new Map<string, Map<string, string[]>>(); // targetCtx -> targetView -> localViewNames
+
+  for (const v of spec.views) {
+    viewMetaMap.set(v.name, v);
+    const localMachines =
+      v.machines && v.machines.length > 0
+        ? v.machines
+        : v.machine
+          ? [v.machine]
+          : v.crossViews && v.crossViews.length > 0
+            ? []
+            : spec.machines[0]
+              ? [spec.machines[0].name]
+              : [];
+    for (const m of localMachines) {
+      const list = machineToViews.get(m) ?? [];
+      if (!list.includes(v.name)) list.push(v.name);
+      machineToViews.set(m, list);
+    }
+    if (v.crossViews) {
+      for (const cv of v.crossViews) {
+        let vm = crossDepToViews.get(cv.context);
+        if (!vm) {
+          vm = new Map();
+          crossDepToViews.set(cv.context, vm);
+        }
+        const list = vm.get(cv.view) ?? [];
+        if (!list.includes(v.name)) list.push(v.name);
+        vm.set(cv.view, list);
+      }
+    }
+  }
 
   function evalViewRaw(viewName: string): unknown {
-    const vmeta = spec.views.find((v) => v.name === viewName);
+    const vmeta = viewMetaMap.get(viewName);
     if (!vmeta) return null;
     const fn = getHandler(pure.views, viewName);
     if (!fn) return null;
+
+    if (vmeta.compound && vmeta.reads) {
+      const readsObj: Record<string, unknown> = {};
+      for (const r of vmeta.reads) {
+        if (r.kind === 'cross') {
+          const otherRt = opts.group?.getContext(r.context);
+          if (!otherRt) {
+            throw new Error(
+              `[${spec.name}] View '${viewName}' reads '${r.context}/${r.view}', but context '${r.context}' is not registered in the same MachineGroup`,
+            );
+          }
+          readsObj[`${r.context}/${r.view}`] = otherRt.evalView(r.view);
+        } else {
+          const mspec = machineMap.get(r.machine);
+          if (!mspec) return null;
+          const data = machineData.get(r.machine) ?? {};
+          const mInsts = instances.get(r.machine)!;
+          if (mspec.eachKey) {
+            const rec: Record<string, unknown> = {};
+            for (const [k, inst] of mInsts.entries()) {
+              rec[k] = projectState(inst);
+            }
+            readsObj[r.machine] = { state: rec, data };
+          } else {
+            const inst = mInsts.get('__singleton__');
+            if (!inst) return null;
+            if (r.state && !activeNodeFor(inst, r.state)) return null;
+            readsObj[r.machine] = { state: projectState(inst), data };
+          }
+        }
+      }
+      return callFn(fn, readsObj);
+    }
+
     const mname = vmeta.machine ?? spec.machines[0]?.name;
     if (!mname) return null;
     const mspec = machineMap.get(mname);
@@ -1040,9 +1206,14 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     for (const u of emeta.uses) {
       if (u in ports) scopedPorts[u] = ports[u];
     }
+    const effectData: unknown =
+      emeta.inMachine || !multiMachine
+        ? { ...(machineData.get(machineName) ?? {}) }
+        : Object.fromEntries(spec.machines.map((m) => [m.name, { ...(machineData.get(m.name) ?? {}) }]));
     const ctx: Record<string, unknown> = {
       ...scopedPorts,
       signal: controller.signal,
+      data: effectData,
       ok: (...args: unknown[]): EffectResult => ({ __effect: emeta.name, __kind: 'ok', args }),
       fail: (...args: unknown[]): EffectResult => ({ __effect: emeta.name, __kind: 'fail', args }),
       emit,
@@ -1050,10 +1221,10 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
     const arg =
       emeta.triggers.some((t) => t.startsWith('enter:')) && Object.keys(evPayload).length === 0
-        ? cloneSnapshot({
+        ? {
             ...projectState(inst),
             ...(eachKeyField && instKey !== '__singleton__' ? { [eachKeyField]: instKey } : {}),
-          })
+          }
         : evPayload;
 
     void Promise.resolve(callFn(impl, arg, ctx))
@@ -1308,7 +1479,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     payload: Record<string, unknown>,
     stamped: Record<string, unknown>,
     fence?: EventFence,
-  ) {
+  ): boolean {
     const mpure = pureForMachine(mspec.name);
     const data = machineData.get(mspec.name) ?? {};
     const prevProjected = projectState(inst);
@@ -1322,14 +1493,15 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const handler = getHandler(mpure[node.path], type);
         const next = makeNextBuilders(timer.targets);
         const raw = handler
-          ? callFn(handler, projectState(inst), stamped, next)
+          ? callFn(handler, projectState(inst), stamped, next, data)
           : resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected);
         const res = parseDecision(raw, timer.targets);
         if (res && res.__target !== 'stay') {
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
         }
+        return true;
       }
-      return;
+      return false;
     }
 
     // 2. Bubble from leaf state up through ancestors to machine root (first match wins!)
@@ -1362,7 +1534,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       } else {
         const next = makeNextBuilders(matched.targets);
         const raw = handler
-          ? callFn(handler, projectState(inst), stamped, next)
+          ? callFn(handler, projectState(inst), stamped, next, data)
           : resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected);
         const res = parseDecision(raw, matched.targets);
         if (res && res.__target !== 'stay') {
@@ -1378,15 +1550,18 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
         }
       }
+      return true;
     }
+    return false;
   }
 
   function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
-    const before = snapshot();
+    const before = hasProperties ? propertySnapshot() : null;
     const stamped: Record<string, unknown> = { type, ...payload, $id: `${spec.name}-${++seq}`, $at: clock.now() };
     recentEvents.push({ at: stamped.$at as number, type });
     if (recentEvents.length > MAX_RECENT_EVENTS) recentEvents.shift();
 
+    const dirtyMachines = new Set<string>();
     for (const mspec of spec.machines) {
       if (fence?.machineName && fence.machineName !== mspec.name) continue;
       const mInsts = instances.get(mspec.name)!;
@@ -1394,18 +1569,24 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const rawKey = payload[mspec.eachKey];
         if (typeof rawKey === 'string' || typeof rawKey === 'number') {
           const k = String(rawKey);
+          const existed = mInsts.has(k);
           const inst = mInsts.get(k) ?? bootstrapInstance(mspec, k);
-          stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+          if (!existed) dirtyMachines.add(mspec.name);
+          if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
+            dirtyMachines.add(mspec.name);
+          }
         } else {
           // Unkeyed broadcast event (e.g. hubClient/left) routes to all active instances!
           for (const inst of Array.from(mInsts.values())) {
-            stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+            if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
+              dirtyMachines.add(mspec.name);
+            }
           }
         }
       } else {
         const inst = mInsts.get('__singleton__');
-        if (inst) {
-          stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+        if (inst && stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
+          dirtyMachines.add(mspec.name);
         }
       }
     }
@@ -1413,18 +1594,66 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     if (!type.startsWith('after:')) {
       triggerEffects(type, payload);
     }
-    const after = snapshot();
+
+    for (const mname of dirtyMachines) {
+      const mspec = machineMap.get(mname);
+      if (mspec) refreshMachineSnap(mspec);
+    }
+    const after = dirtyMachines.size > 0 ? assembleSnapshot() : cachedSnapshot;
     cachedSnapshot = after;
     cachedInspection = null;
-    viewCache.clear();
-    checkProperties(before, after, stamped);
+
+    const dirtyViews = new Set<string>();
+    for (const mname of dirtyMachines) {
+      const vs = machineToViews.get(mname);
+      if (vs) {
+        for (const vname of vs) {
+          viewCache.delete(vname);
+          dirtyViews.add(vname);
+        }
+      }
+    }
+
+    if (hasProperties && before) {
+      checkProperties(before, after, stamped);
+    }
     if (opts.onEvent) {
       opts.onEvent(stamped, after);
     }
-    for (const fn of subscribers) fn();
+    for (const vname of dirtyViews) {
+      const vsubs = viewSubscribers.get(vname);
+      if (vsubs) {
+        for (const fn of vsubs) fn();
+      }
+    }
+    if (dirtyMachines.size > 0 || subscribers.size > 0) {
+      for (const fn of subscribers) fn();
+    }
   }
 
   const subscribers = new Set<() => void>();
+  const crossUnsubs: Array<() => void> = [];
+  const attachedCrossContexts = new Set<string>();
+
+  function attachCrossContext(targetCtxName: string, targetRt: RuntimeInstance) {
+    const depViews = crossDepToViews.get(targetCtxName);
+    if (!depViews || attachedCrossContexts.has(targetCtxName)) return;
+    attachedCrossContexts.add(targetCtxName);
+    for (const [targetView, localViews] of depViews.entries()) {
+      const unsub = targetRt.subscribeView(targetView, () => {
+        if (disposed) return;
+        for (const lv of localViews) {
+          viewCache.delete(lv);
+          const vsubs = viewSubscribers.get(lv);
+          if (vsubs) {
+            for (const fn of vsubs) fn();
+          }
+        }
+        for (const fn of subscribers) fn();
+      });
+      crossUnsubs.push(unsub);
+    }
+  }
 
   // Bootstrap all singleton machines
   for (const m of spec.machines) {
@@ -1448,6 +1677,17 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       subscribers.add(listener);
       return () => {
         subscribers.delete(listener);
+      };
+    },
+    subscribeView(viewName: string, listener: () => void) {
+      let set = viewSubscribers.get(viewName);
+      if (!set) {
+        set = new Set();
+        viewSubscribers.set(viewName, set);
+      }
+      set.add(listener);
+      return () => {
+        set!.delete(listener);
       };
     },
     dispatch(name: string, payload: Record<string, unknown> = {}) {
@@ -1507,7 +1747,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       cachedInspection = null;
       unregisterFromGroup?.();
       unregisterFromGroup = null;
+      for (const u of crossUnsubs) u();
+      crossUnsubs.length = 0;
+      attachedCrossContexts.clear();
       subscribers.clear();
+      viewSubscribers.clear();
       unsubBus();
       for (const mInsts of instances.values()) {
         for (const inst of mInsts.values()) {
@@ -1524,6 +1768,19 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   if (opts.group) {
     unregisterFromGroup = opts.group.register(spec.name, rtInstance);
+    if (crossDepToViews.size > 0) {
+      for (const targetCtxName of crossDepToViews.keys()) {
+        const existing = opts.group.getContext(targetCtxName);
+        if (existing) attachCrossContext(targetCtxName, existing);
+      }
+      crossUnsubs.push(
+        opts.group.onRegister((regName, regRt) => {
+          if (crossDepToViews.has(regName)) {
+            attachCrossContext(regName, regRt);
+          }
+        }),
+      );
+    }
   }
 
   return rtInstance;
@@ -1808,6 +2065,8 @@ function synthValue(schema: SpecTypeSchema, rng: () => number, depth = 0): unkno
       return rng() < 0.55;
     case 'number':
       return Math.floor(rng() * 5);
+    case 'opaque':
+      return {};
     case 'literal':
       return schema.value;
     case 'optional':

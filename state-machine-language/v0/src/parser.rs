@@ -114,6 +114,8 @@ impl Parser {
                 types.push(self.parse_struct()?);
             } else if self.is_kw("enum") {
                 types.push(self.parse_enum()?);
+            } else if self.is_kw("value") {
+                types.push(self.parse_value_import()?);
             } else if self.is_kw("extern") {
                 let t = self.peek();
                 return Err(format!(
@@ -215,6 +217,8 @@ impl Parser {
                 ctx.types.push(self.parse_struct()?);
             } else if self.is_kw("enum") {
                 ctx.types.push(self.parse_enum()?);
+            } else if self.is_kw("value") {
+                ctx.types.push(self.parse_value_import()?);
             } else if self.is_kw("extern") {
                 let t = self.peek();
                 return Err(format!(
@@ -255,6 +259,15 @@ impl Parser {
         }
         self.expect_kind(TokenKind::RBrace)?;
         Ok(ctx)
+    }
+
+    fn parse_value_import(&mut self) -> Result<TypeDecl, String> {
+        let span = self.expect_kw("value")?;
+        self.expect_kw("type")?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_kw("from")?;
+        let (from, _) = self.expect_string()?;
+        Ok(TypeDecl::ValueImport { name, from, span })
     }
 
     fn parse_struct(&mut self) -> Result<TypeDecl, String> {
@@ -486,7 +499,17 @@ impl Parser {
     }
 
     fn parse_read_path(&mut self) -> Result<ReadPath, String> {
-        let (machine, span) = self.expect_ident()?;
+        let (first, span) = self.expect_ident()?;
+        if self.eat_kind(TokenKind::Slash) {
+            let (view_name, _) = self.expect_ident()?;
+            return Ok(ReadPath {
+                context: Some(first),
+                machine: view_name,
+                state_path: Vec::new(),
+                fields: Vec::new(),
+                span,
+            });
+        }
         let mut state_path = Vec::new();
         let mut fields = Vec::new();
         while self.eat_kind(TokenKind::Dot) {
@@ -498,7 +521,7 @@ impl Parser {
                 state_path.push(seg);
             }
         }
-        Ok(ReadPath { machine, state_path, fields, span })
+        Ok(ReadPath { context: None, machine: first, state_path, fields, span })
     }
 
     fn parse_effect(&mut self) -> Result<EffectDecl, String> {
@@ -758,6 +781,27 @@ impl Parser {
             TokenKind::LBrace => {
                 self.expect_kind(TokenKind::RBrace)?;
                 Ok(Literal::EmptyMap)
+            }
+            TokenKind::Ident(type_name) => {
+                if self.eat_kind(TokenKind::Dot) {
+                    let (variant, _) = self.expect_ident()?;
+                    Ok(Literal::EnumUnit { enum_name: type_name, variant })
+                } else if self.eat_kind(TokenKind::LParen) {
+                    let mut fields = Vec::new();
+                    while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        let (fname, _) = self.expect_ident()?;
+                        self.expect_kind(TokenKind::Colon)?;
+                        let fval = self.parse_literal()?;
+                        fields.push((fname, fval));
+                        if !self.eat_kind(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_kind(TokenKind::RParen)?;
+                    Ok(Literal::StructInit { struct_name: type_name, fields })
+                } else {
+                    Err(format!("{}:{}: expected literal value (or Enum.Variant / Struct(...)), found identifier '{type_name}'", t.span.line, t.span.col))
+                }
             }
             other => Err(format!("{}:{}: expected literal value, found {other:?}", t.span.line, t.span.col)),
         }

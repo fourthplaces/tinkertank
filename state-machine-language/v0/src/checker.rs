@@ -22,6 +22,7 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
     // 0. Collect and validate workspace-shared types (`types.machine`)
     let mut shared_type_names: BTreeSet<&str> = BTreeSet::new();
     let mut shared_structs: BTreeMap<&str, &Vec<Field>> = BTreeMap::new();
+    let mut shared_enums: BTreeMap<&str, &Vec<EnumVariant>> = BTreeMap::new();
     for tf in shared_types {
         for td in &tf.types {
             match td {
@@ -35,7 +36,7 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                     }
                     shared_structs.insert(name.as_str(), fields);
                 }
-                TypeDecl::Enum { name, span, .. } => {
+                TypeDecl::Enum { name, variants, span } => {
                     if !shared_type_names.insert(name.as_str()) {
                         diags.push(Diagnostic {
                             context: format!("types:{}", tf.name),
@@ -43,6 +44,17 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                             message: format!("duplicate shared type '{name}'"),
                         });
                     }
+                    shared_enums.insert(name.as_str(), variants);
+                }
+                TypeDecl::ValueImport { name, from, span } => {
+                    if !shared_type_names.insert(name.as_str()) {
+                        diags.push(Diagnostic {
+                            context: format!("types:{}", tf.name),
+                            span: *span,
+                            message: format!("duplicate shared type '{name}'"),
+                        });
+                    }
+                    check_value_import_specifier(&format!("types:{}", tf.name), name, from, *span, &mut diags);
                 }
             }
         }
@@ -67,6 +79,9 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                 TypeDecl::Struct { fields, .. } => {
                     for f in fields {
                         check_type_ref(&dummy_ctx, &f.ty, f.span, &shared_type_names, &mut diags);
+                        if let Some(def) = &f.default {
+                            check_field_default(&dummy_ctx, &f.name, &f.ty, def, f.span, &shared_structs, &shared_enums, &mut diags);
+                        }
                     }
                 }
                 TypeDecl::Enum { variants, .. } => {
@@ -76,6 +91,7 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                         }
                     }
                 }
+                TypeDecl::ValueImport { .. } => {}
             }
         }
     }
@@ -151,6 +167,16 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                 }
             }
         }
+        for v in &c.views {
+            for rp in &v.reads {
+                if let Some(target_ctx) = &rp.context {
+                    causal_edges
+                        .entry(target_ctx.as_str())
+                        .or_default()
+                        .insert(c.name.as_str());
+                }
+            }
+        }
     }
     if let Some(cycle) = find_cycle(&causal_edges) {
         diags.push(Diagnostic {
@@ -162,7 +188,7 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
 
     // 2. Per-context deep checks
     for c in contexts {
-        check_context(c, &ctx_map, &shared_type_names, &shared_structs, &mut diags);
+        check_context(c, &ctx_map, &shared_type_names, &shared_structs, &shared_enums, &mut diags);
     }
 
     diags
@@ -243,6 +269,7 @@ fn check_context(
     ctx_map: &BTreeMap<&str, &Context>,
     shared_type_names: &BTreeSet<&str>,
     shared_structs: &BTreeMap<&str, &Vec<Field>>,
+    shared_enums: &BTreeMap<&str, &Vec<EnumVariant>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let reaches_set: BTreeSet<&str> = c.reaches.iter().map(|s| s.as_str()).collect();
@@ -250,6 +277,7 @@ fn check_context(
 
     // Symbol tables for this context (workspace-shared types + context-local types)
     let mut structs: BTreeMap<&str, &Vec<Field>> = shared_structs.clone();
+    let mut enums: BTreeMap<&str, &Vec<EnumVariant>> = shared_enums.clone();
     let mut declared_types: BTreeSet<&str> = shared_type_names.clone();
     for td in &c.types {
         match td {
@@ -259,10 +287,17 @@ fn check_context(
                 }
                 structs.insert(name.as_str(), fields);
             }
-            TypeDecl::Enum { name, span, .. } => {
+            TypeDecl::Enum { name, variants, span } => {
                 if !declared_types.insert(name.as_str()) {
                     diags.push(err(c, *span, format!("duplicate type '{name}'")));
                 }
+                enums.insert(name.as_str(), variants);
+            }
+            TypeDecl::ValueImport { name, from, span } => {
+                if !declared_types.insert(name.as_str()) {
+                    diags.push(err(c, *span, format!("duplicate type '{name}'")));
+                }
+                check_value_import_specifier(&c.name, name, from, *span, diags);
             }
         }
     }
@@ -292,6 +327,9 @@ fn check_context(
             TypeDecl::Struct { fields, .. } => {
                 for f in fields {
                     check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+                    if let Some(def) = &f.default {
+                        check_field_default(c, &f.name, &f.ty, def, f.span, &structs, &enums, diags);
+                    }
                 }
             }
             TypeDecl::Enum { variants, .. } => {
@@ -301,6 +339,7 @@ fn check_context(
                     }
                 }
             }
+            TypeDecl::ValueImport { .. } => {}
         }
     }
 
@@ -324,11 +363,14 @@ fn check_context(
         }
         for f in &m.data {
             check_type_ref(c, &f.ty, f.span, &declared_types, diags);
+            if let Some(def) = &f.default {
+                check_field_default(c, &f.name, &f.ty, def, f.span, &structs, &enums, diags);
+            }
         }
         let mut st_map: BTreeMap<String, &StateDecl> = BTreeMap::new();
         let mut st_parent: BTreeMap<String, Option<String>> = BTreeMap::new();
         for s in &m.states {
-            index_state(c, s, None, &mut st_map, &mut st_parent, &declared_types, diags);
+            index_state(c, s, None, &mut st_map, &mut st_parent, &declared_types, &structs, &enums, diags);
         }
         machine_states.insert(m.name.as_str(), st_map);
     }
@@ -390,7 +432,46 @@ fn check_context(
         }
         check_type_ref(c, &v.ret_ty, v.span, &declared_types, diags);
         for rp in &v.reads {
-            if !machine_names.contains(rp.machine.as_str()) {
+            if let Some(target_ctx_name) = &rp.context {
+                if !allow_set.contains(target_ctx_name.as_str()) {
+                    diags.push(err(
+                        c,
+                        rp.span,
+                        format!(
+                            "view '{}' reads '{target_ctx_name}/{}' without declaring `allow: [{target_ctx_name}]`",
+                            v.name, rp.machine
+                        ),
+                    ));
+                }
+                if !rp.state_path.is_empty() {
+                    diags.push(err(
+                        c,
+                        rp.span,
+                        format!("view '{}' cannot read substate path on cross-context view '{target_ctx_name}/{}'", v.name, rp.machine),
+                    ));
+                }
+                if let Some(target_ctx) = ctx_map.get(target_ctx_name.as_str()) {
+                    match target_ctx.views.iter().find(|tv| tv.name == rp.machine) {
+                        None => diags.push(err(
+                            c,
+                            rp.span,
+                            format!("view '{}' reads unknown view '{target_ctx_name}/{}'", v.name, rp.machine),
+                        )),
+                        Some(tv) if !tv.is_pub => diags.push(err(
+                            c,
+                            rp.span,
+                            format!("view '{}' cannot read private view '{target_ctx_name}/{}' (mark it `pub view`)", v.name, rp.machine),
+                        )),
+                        Some(_) => {}
+                    }
+                } else if !ctx_map.is_empty() {
+                    diags.push(err(
+                        c,
+                        rp.span,
+                        format!("view '{}' reads unknown context '{target_ctx_name}'", v.name),
+                    ));
+                }
+            } else if !machine_names.contains(rp.machine.as_str()) {
                 diags.push(err(c, rp.span, format!("view '{}' reads unknown machine '{}'", v.name, rp.machine)));
             } else if !rp.state_path.is_empty() {
                 let sp = rp.state_path.join(".");
@@ -549,6 +630,7 @@ fn check_context(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_state<'a>(
     c: &Context,
     st: &'a StateDecl,
@@ -556,6 +638,8 @@ fn index_state<'a>(
     state_paths: &mut BTreeMap<String, &'a StateDecl>,
     state_parent: &mut BTreeMap<String, Option<String>>,
     declared_types: &BTreeSet<&str>,
+    structs: &BTreeMap<&str, &Vec<Field>>,
+    enums: &BTreeMap<&str, &Vec<EnumVariant>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let full = match prefix {
@@ -568,6 +652,9 @@ fn index_state<'a>(
     state_parent.insert(full.clone(), prefix.map(|s| s.to_string()));
     for f in &st.fields {
         check_type_ref(c, &f.ty, f.span, declared_types, diags);
+        if let Some(def) = &f.default {
+            check_field_default(c, &f.name, &f.ty, def, f.span, structs, enums, diags);
+        }
     }
     if !st.children.is_empty() {
         match &st.initial_child {
@@ -590,7 +677,7 @@ fn index_state<'a>(
         }
     }
     for ch in &st.children {
-        index_state(c, ch, Some(&full), state_paths, state_parent, declared_types, diags);
+        index_state(c, ch, Some(&full), state_paths, state_parent, declared_types, structs, enums, diags);
     }
 }
 
@@ -1027,6 +1114,188 @@ fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, 
         }
     }
     visited
+}
+
+fn check_value_import_specifier(
+    context: &str,
+    name: &str,
+    from: &str,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    const FORBIDDEN: &[&str] = &[
+        "fs",
+        "fs/promises",
+        "path",
+        "child_process",
+        "http",
+        "https",
+        "net",
+        "tls",
+        "os",
+        "worker_threads",
+        "cluster",
+        "dgram",
+        "dns",
+        "process",
+        "crypto",
+        "stream",
+        "url",
+    ];
+    let trimmed = from.trim();
+    if trimmed.is_empty() {
+        diags.push(Diagnostic {
+            context: context.to_string(),
+            span,
+            message: format!("value type '{name}' must specify a non-empty module path in `from \"...\"`"),
+        });
+        return;
+    }
+    if trimmed.starts_with("node:") || FORBIDDEN.contains(&trimmed) {
+        diags.push(Diagnostic {
+            context: context.to_string(),
+            span,
+            message: format!(
+                "value type '{name}' cannot import from runtime/IO module '{trimmed}'; value types are strictly for pure data packages"
+            ),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_field_default(
+    c: &Context,
+    field_name: &str,
+    ty: &TypeRef,
+    lit: &Literal,
+    span: Span,
+    structs: &BTreeMap<&str, &Vec<Field>>,
+    enums: &BTreeMap<&str, &Vec<EnumVariant>>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let eff_ty = match ty {
+        TypeRef::Optional(inner) => {
+            if matches!(lit, Literal::Null) {
+                return;
+            }
+            inner.as_ref()
+        }
+        other => other,
+    };
+
+    match lit {
+        Literal::Null => {
+            diags.push(err(c, span, format!("field '{field_name}' is not optional (`?`) and cannot default to `null`")));
+        }
+        Literal::EmptyList => {
+            if !matches!(eff_ty, TypeRef::List(_)) {
+                diags.push(err(c, span, format!("field '{field_name}' cannot default to `[]` (not a list type)")));
+            }
+        }
+        Literal::EmptyMap => {
+            if !matches!(eff_ty, TypeRef::Map(_, _)) {
+                diags.push(err(
+                    c,
+                    span,
+                    format!(
+                        "field '{field_name}' cannot default to `{{}}` (only Map<K, V> accepts `{{}}`; use `Struct(...)` or `Enum.Variant` for records/enums)"
+                    ),
+                ));
+            }
+        }
+        Literal::Bool(_) => {
+            if !matches!(eff_ty, TypeRef::Primitive(p) if p == "bool") {
+                diags.push(err(c, span, format!("field '{field_name}' boolean default does not match field type")));
+            }
+        }
+        Literal::Int(_) => {
+            if !matches!(eff_ty, TypeRef::Primitive(p) if matches!(p.as_str(), "u64" | "i64" | "f64" | "u32" | "i32" | "usize")) {
+                diags.push(err(c, span, format!("field '{field_name}' integer default does not match field type")));
+            }
+        }
+        Literal::Float(_) => {
+            if !matches!(eff_ty, TypeRef::Primitive(p) if p == "f64") {
+                diags.push(err(c, span, format!("field '{field_name}' float default requires `f64`")));
+            }
+        }
+        Literal::String(s) => {
+            let ok = match eff_ty {
+                TypeRef::Primitive(p) => p == "string",
+                TypeRef::StringLit(lit_s) => lit_s == s,
+                TypeRef::Union(parts) => parts.iter().any(|p| matches!(p, TypeRef::StringLit(ls) if ls == s) || matches!(p, TypeRef::Primitive(pr) if pr == "string")),
+                _ => false,
+            };
+            if !ok {
+                diags.push(err(c, span, format!("field '{field_name}' string default \"{s}\" does not match field type")));
+            }
+        }
+        Literal::EnumUnit { enum_name, variant } => {
+            let expected_name = match eff_ty {
+                TypeRef::Named { qualifier: None, name } => Some(name.as_str()),
+                _ => None,
+            };
+            if expected_name != Some(enum_name.as_str()) {
+                diags.push(err(
+                    c,
+                    span,
+                    format!("field '{field_name}' default `{enum_name}.{variant}` does not match field type"),
+                ));
+                return;
+            }
+            match enums.get(enum_name.as_str()) {
+                None => diags.push(err(c, span, format!("unknown enum '{enum_name}' in default `{enum_name}.{variant}`"))),
+                Some(variants) => match variants.iter().find(|v| &v.name == variant) {
+                    None => diags.push(err(c, span, format!("enum '{enum_name}' has no variant '{variant}'"))),
+                    Some(v) if !v.fields.is_empty() => diags.push(err(
+                        c,
+                        span,
+                        format!("enum variant `{enum_name}.{variant}` has payload fields and cannot be used as a unit default"),
+                    )),
+                    Some(_) => {}
+                },
+            }
+        }
+        Literal::StructInit { struct_name, fields: init_fields } => {
+            let expected_name = match eff_ty {
+                TypeRef::Named { qualifier: None, name } => Some(name.as_str()),
+                _ => None,
+            };
+            if expected_name != Some(struct_name.as_str()) {
+                diags.push(err(
+                    c,
+                    span,
+                    format!("field '{field_name}' default `{struct_name}(...)` does not match field type"),
+                ));
+                return;
+            }
+            let Some(struct_fields) = structs.get(struct_name.as_str()) else {
+                diags.push(err(c, span, format!("unknown struct '{struct_name}' in default `{struct_name}(...)`")));
+                return;
+            };
+            let mut provided: BTreeSet<&str> = BTreeSet::new();
+            for (k, v) in init_fields {
+                if !provided.insert(k.as_str()) {
+                    diags.push(err(c, span, format!("duplicate field '{k}' in `{struct_name}(...)` default")));
+                    continue;
+                }
+                match struct_fields.iter().find(|sf| &sf.name == k) {
+                    None => diags.push(err(c, span, format!("struct '{struct_name}' has no field '{k}'"))),
+                    Some(sf) => {
+                        check_field_default(c, &format!("{struct_name}.{k}"), &sf.ty, v, span, structs, enums, diags);
+                    }
+                }
+            }
+            for sf in *struct_fields {
+                if !provided.contains(sf.name.as_str()) && sf.default.is_none() && !matches!(sf.ty, TypeRef::Optional(_)) {
+                    diags.push(err(
+                        c,
+                        span,
+                        format!("struct default `{struct_name}(...)` is missing required field '{}'", sf.name),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn err(c: &Context, span: Span, message: String) -> Diagnostic {

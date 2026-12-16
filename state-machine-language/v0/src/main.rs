@@ -837,4 +837,184 @@ mod tests {
         assert!(rs.contains("pure.timer_retry_delay_ms(&self.state, &self.data)"), "missing dynamic timer call in enter_chain:\n{rs}");
         assert!(rs.contains("match (r as usize) % 3"), "auto_verify must synthesize all enum variants:\n{rs}");
     }
+
+    #[test]
+    fn phase_a_value_type_struct_enum_defaults_and_rejects_empty_map_on_struct() {
+        let types_src = r#"
+            types shared {
+              value type BookDocument from "@dotwork/stage-protocol"
+              struct Camera { x: f64, y: f64, zoom: f64 }
+              enum Tool { select, pan, draw(brush: string) }
+            }
+        "#;
+        let ctx_src = r#"
+            context canvas (layer: domain) {
+              in panned(dx: f64, dy: f64)
+              in toolPicked(tool: Tool)
+              in docLoaded(doc: BookDocument)
+              machine m {
+                data {
+                  doc: BookDocument? = null
+                  camera: Camera = Camera(x: 0, y: 0, zoom: 1)
+                  tool: Tool = Tool.select
+                }
+                states initial active {
+                  active {
+                    on panned
+                    on toolPicked
+                    on docLoaded
+                  }
+                }
+              }
+            }
+        "#;
+        let FileAst::Types(tf) = parser::parse_file(types_src).expect("parse types") else { panic!() };
+        let FileAst::Context(c) = parser::parse_file(ctx_src).expect("parse ctx") else { panic!() };
+        let diags = checker::check_all(None, &[tf.clone()], &[c.clone()]);
+        assert!(diags.is_empty(), "expected clean check, got: {diags:?}");
+
+        let types_ts = emit_ts::emit_ts_types(&[tf.clone()]);
+        assert!(types_ts.contains("import type { BookDocument as _BookDocument } from '@dotwork/stage-protocol';"), "{types_ts}");
+        assert!(types_ts.contains("export type BookDocument = Readonly<_BookDocument>;"), "{types_ts}");
+
+        let ctx_ts = emit_ts::emit_ts_context(&c, &[c.clone()], &[tf.clone()], "../runtime");
+        assert!(ctx_ts.contains("camera: { x: 0, y: 0, zoom: 1 }"), "{ctx_ts}");
+        assert!(ctx_ts.contains("tool: { kind: 'select' }"), "{ctx_ts}");
+        assert!(ctx_ts.contains("{ kind: 'opaque' }"), "{ctx_ts}");
+        let viols = ts_guard::check_ts_source("canvas.gen.ts", "canvas", ts_guard::FileRole::Gen, &ctx_ts);
+        assert!(viols.is_empty(), "ts_guard failed on emitted canvas.gen.ts: {viols:?}");
+
+        let rs = emit_rust::emit_rust_context(&c, &[c.clone()], &[tf.clone()]);
+        assert!(rs.contains("camera: Camera { x: 0, y: 0, zoom: 1 }"), "{rs}");
+        assert!(rs.contains("tool: Tool::Select"), "{rs}");
+
+        // Reject `{}` on struct field
+        let bad_map_src = r#"
+            context bad (layer: domain) {
+              struct Camera { x: f64 }
+              in ping
+              machine m {
+                data { cam: Camera = {} }
+                states initial idle { idle { on ping } }
+              }
+            }
+        "#;
+        let FileAst::Context(bad) = parser::parse_file(bad_map_src).unwrap() else { panic!() };
+        let bad_diags = checker::check_all(None, &[], &[bad]);
+        assert!(
+            bad_diags.iter().any(|d| d.message.contains("only Map<K, V> accepts `{}`")),
+            "expected empty-map rejection on struct, got: {bad_diags:?}"
+        );
+
+        // Reject Node/IO imports in value type
+        let bad_io_src = r#"
+            types bad {
+              value type BadHandle from "node:fs"
+            }
+        "#;
+        let FileAst::Types(bad_tf) = parser::parse_file(bad_io_src).unwrap() else { panic!() };
+        let io_diags = checker::check_all(None, &[bad_tf], &[]);
+        assert!(
+            io_diags.iter().any(|d| d.message.contains("cannot import from runtime/IO module")),
+            "expected IO value-type rejection, got: {io_diags:?}"
+        );
+    }
+
+    #[test]
+    fn phase_a_compound_views_cross_context_reads_and_data_arg() {
+        let ws_src = r#"
+            workspace studio {
+              layers [core, ui]
+            }
+        "#;
+        let doc_src = r#"
+            context doc (layer: core, reaches: [api]) {
+              struct DocSummary { title: string }
+              in loaded(title: string)
+              in saveRequested
+              machine store {
+                data { title: string = "" }
+                states initial ready {
+                  ready {
+                    on loaded
+                    on saveRequested -> saving
+                  }
+                  saving {
+                    on persist.ok -> ready
+                    on persist.fail -> ready
+                  }
+                }
+              }
+              effect persist (in: saving, uses: [api]) {
+                on enter saving
+                ok ()
+                fail (msg: string)
+              }
+              pub view summary: DocSummary reads store
+            }
+        "#;
+        let ui_src = r#"
+            context viewport (layer: ui, allow: [doc]) {
+              struct Hud { title: string, x: f64, tool: string }
+              in panned(dx: f64)
+              in toolSet(name: string)
+              machine camera {
+                data { x: f64 = 0 }
+                states initial ready {
+                  ready { on panned }
+                }
+              }
+              machine tool {
+                data { active: string = "select" }
+                states initial ready {
+                  ready { on toolSet }
+                }
+              }
+              view camX: f64 reads camera
+              view hud: Hud reads doc/summary, camera, tool
+            }
+        "#;
+        let FileAst::Workspace(ws) = parser::parse_file(ws_src).unwrap() else { panic!() };
+        let FileAst::Context(doc) = parser::parse_file(doc_src).unwrap() else { panic!() };
+        let FileAst::Context(vp) = parser::parse_file(ui_src).unwrap() else { panic!() };
+        let all = vec![doc.clone(), vp.clone()];
+        let diags = checker::check_all(Some(&ws), &[], &all);
+        assert!(diags.is_empty(), "expected clean cross-context reads, got: {diags:?}");
+
+        let doc_ts = emit_ts::emit_ts_context(&doc, &all, &[], "../runtime");
+        assert!(doc_ts.contains("next: { readonly saving:"), "{doc_ts}");
+        assert!(doc_ts.contains(", data: DocStoreData) =>"), "active transitions must receive 4th data arg:\n{doc_ts}");
+        assert!(doc_ts.contains("readonly data: Readonly<DocStoreData>;"), "effect ctx must receive readonly data:\n{doc_ts}");
+        assert!(doc_ts.contains("readonly subscribeView:"), "{doc_ts}");
+        assert!(doc_ts.contains("readonly initialData?: Partial<DocStoreData>;"), "{doc_ts}");
+
+        let vp_ts = emit_ts::emit_ts_context(&vp, &all, &[], "../runtime");
+        assert!(vp_ts.contains("import type { DocSummary } from './doc.gen.ts';"), "{vp_ts}");
+        // Single-machine local view stays backward compatible `(state, data)`
+        assert!(vp_ts.contains("readonly camX: (state: ViewportCameraState, data: ViewportCameraData) => number;"), "{vp_ts}");
+        // Multi-machine + cross-context view gets typed `reads` object
+        assert!(vp_ts.contains("readonly 'doc/summary': DocSummary"), "{vp_ts}");
+        assert!(vp_ts.contains("readonly camera: { readonly state: ViewportCameraState; readonly data: ViewportCameraData }"), "{vp_ts}");
+        assert!(vp_ts.contains("readonly tool: { readonly state: ViewportToolState; readonly data: ViewportToolData }"), "{vp_ts}");
+        let viols = ts_guard::check_ts_source("viewport.gen.ts", "viewport", ts_guard::FileRole::Gen, &vp_ts);
+        assert!(viols.is_empty(), "ts_guard failed on viewport.gen.ts: {viols:?}");
+
+        // Reject cross-context read without `allow`
+        let bad_vp = ui_src.replace("allow: [doc]", "allow: []");
+        let FileAst::Context(bad_vp_ctx) = parser::parse_file(&bad_vp).unwrap() else { panic!() };
+        let bad_diags = checker::check_all(Some(&ws), &[], &[doc.clone(), bad_vp_ctx]);
+        assert!(
+            bad_diags.iter().any(|d| d.message.contains("without declaring `allow: [doc]`")),
+            "expected missing allow error, got: {bad_diags:?}"
+        );
+
+        // Reject cross-context read of private view
+        let priv_doc = doc_src.replace("pub view summary", "view summary");
+        let FileAst::Context(priv_doc_ctx) = parser::parse_file(&priv_doc).unwrap() else { panic!() };
+        let priv_diags = checker::check_all(Some(&ws), &[], &[priv_doc_ctx, vp]);
+        assert!(
+            priv_diags.iter().any(|d| d.message.contains("cannot read private view")),
+            "expected private view error, got: {priv_diags:?}"
+        );
+    }
 }
