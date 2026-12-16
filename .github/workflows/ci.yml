@@ -7,11 +7,8 @@ on:
 
 jobs:
   verify:
-    name: Rust compiler + TS runtime & pilot suite
+    name: Rust compiler + TS runtime & example suite
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: state-machine-language/v0
 
     steps:
       - name: Checkout
@@ -22,8 +19,6 @@ jobs:
 
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: state-machine-language/v0 -> target
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -36,15 +31,15 @@ jobs:
       - name: Build release `machine` binary
         run: cargo build --release
 
-      - name: Closed-world check on pilot contexts
+      - name: Closed-world check on example contexts
         run: |
-          ./target/release/machine check --dir pilot/gen \
-            pilot/workspace.machine \
-            pilot/hub.machine \
-            pilot/airail.machine \
-            pilot/agentRuns.machine \
-            pilot/canvasTool.machine \
-            pilot/dropdown.machine
+          ./target/release/machine check --dir examples/gen \
+            examples/workspace.machine \
+            examples/hub.machine \
+            examples/airail.machine \
+            examples/agentRuns.machine \
+            examples/canvasTool.machine \
+            examples/dropdown.machine
 
       - name: Run TypeScript runtime, flight-recorder & chaos-fuzzer tests
-        run: node --test pilot/replay.test.ts pilot/advanced.test.ts pilot/phase_a.test.ts
+        run: node --test libs/runtime/tests/*.test.ts

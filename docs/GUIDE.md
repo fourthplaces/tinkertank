@@ -10,7 +10,7 @@
 
 ## See It in 15 Seconds
 
-A real production guard context (`pilot/airail.machine`) with cross-context subscription, state-scoped fields, three distinct async concurrency policies (`latest`, `queue_by`, `leading_by`), a state-scoped live stream (`resource`), a memoized `pub view`, and two machine invariants:
+A real production guard context (`examples/airail.machine`) with cross-context subscription, state-scoped fields, three distinct async concurrency policies (`latest`, `queue_by`, `leading_by`), a state-scoped live stream (`resource`), a memoized `pub view`, and two machine invariants:
 
 ```text
 context airail (layer: domain, allow: [hubClient], reaches: [host]) {
@@ -107,7 +107,7 @@ Notice what you **didn't** have to write: zero `AbortController` maps, zero gene
 
 Proven across **45+ live production contexts**:
 - **Mothership:** **30 contexts** (20 FE + 10 zero-I/O Rust BE) — 100% migrated, 0% `@fourthplaces/machine`, 0% Immer, 0% legacy domain reducers.
-- **Dotwork:** **15 contexts** (Studio + Desktop).
+- **Dotwork:** **16 contexts** (12 Studio + 4 Desktop) — 100% migrated, 0% legacy reducers, 0% legacy event buses.
 
 ---
 
@@ -138,7 +138,7 @@ Pure contexts (zero `effect`s and zero `resource`s) emit **zero** `IoContract`, 
 
 ### TypeScript (`--emit ts`) + `@fourthplaces/machine-runtime`
 
-Located in [`v0/runtime/`](v0/runtime/) and split into 3 clean entrypoints so test harnesses never ship in production bundles:
+Located in [`libs/runtime/`](../libs/runtime/) and split into 3 clean entrypoints so test harnesses never ship in production bundles:
 
 - **`@fourthplaces/machine-runtime` (`index.ts`):** Lean production runtime — `createContextRuntime`, `createMachineGroup` (shared FIFO `ContextBus`, clock, atomic `batch()`, cross-context `reads`, `inspect()`, 200-event deterministic flight recorder `exportTrace()`/`replayTrace()`, reverse-order `dispose()`), `realClock`.
 - **`@fourthplaces/machine-runtime/react` (`react.ts`):** React 19 `useSyncExternalStore` bindings — `createMachineReactHooks` (`useMachineView(ctx, viewName, selector?)`, `useMachineSnapshot`, `useMachineInspector`).
@@ -154,28 +154,26 @@ Located in [`v0/runtime/`](v0/runtime/) and split into 3 clean entrypoints so te
 ## CLI & Verification Commands
 
 ```bash
-cd state-machine-language/v0
-
-# 1. Run all 24 Rust compiler, parser, checker, ts_guard, and emitter tests
+# 1. Run all 25 Rust compiler, parser, checker, ts_guard, and emitter tests
 cargo test
 
 # 2. Build the zero-dependency release compiler
 cargo build --release
 
-# 3. Compile & closed-world verify the 5 pilot contexts
-./target/release/machine build --emit ts --runtime ../../runtime/index.ts --out pilot/gen \
-  pilot/workspace.machine pilot/hub.machine pilot/airail.machine \
-  pilot/agentRuns.machine pilot/canvasTool.machine pilot/dropdown.machine
+# 3. Compile & closed-world verify the 5 example contexts
+./target/release/machine build --emit ts --runtime ../../libs/runtime/index.ts --out examples/gen \
+  examples/workspace.machine examples/hub.machine examples/airail.machine \
+  examples/agentRuns.machine examples/canvasTool.machine examples/dropdown.machine
 
-./target/release/machine check --dir pilot/gen \
-  pilot/workspace.machine pilot/hub.machine pilot/airail.machine \
-  pilot/agentRuns.machine pilot/canvasTool.machine pilot/dropdown.machine
+./target/release/machine check --dir examples/gen \
+  examples/workspace.machine examples/hub.machine examples/airail.machine \
+  examples/agentRuns.machine examples/canvasTool.machine examples/dropdown.machine
 
-# 4. Run all 20 TypeScript runtime, flight-recorder, Phase A/B, and chaos-fuzzer tests
-node --test pilot/replay.test.ts pilot/advanced.test.ts pilot/phase_a.test.ts
+# 4. Run all 22 TypeScript runtime, flight-recorder, hot-path, and chaos-fuzzer tests
+node --test libs/runtime/tests/*.test.ts
 
 # 5. Print the computed Samek Linear Statechart + views for any context
-./target/release/machine view pilot/hub.machine
+./target/release/machine view examples/hub.machine
 
 # 6. Watch mode during local development
 ./target/release/machine dev --emit ts --out src/machines/contexts --check-dir src/machines/contexts machines/*.machine
@@ -191,4 +189,6 @@ node --test pilot/replay.test.ts pilot/advanced.test.ts pilot/phase_a.test.ts
 | [`EXAMPLES.md`](EXAMPLES.md) | Full worked `.machine` specs (parsed and checked directly by `cargo test`) |
 | [`LANDSCAPE.md`](LANDSCAPE.md) | Honest comparison against XState, Statig, P/Stateright, Temporal, Elm/Roc, and prior art |
 | [`VISION.md`](VISION.md) | Deferred v1+ roadmap (`protocol` session contracts, crash-safe BE machines, durable `workflow`, `.pc` binding) |
-| [`v0/`](v0/) | Zero-dependency Rust compiler (`src/`), 3-entrypoint runtime (`runtime/`), and pilot test suite (`pilot/`) |
+| [`libs/compiler/`](../libs/compiler/) | Zero-dependency Rust `machine` compiler crate (`src/` + `tests/`) |
+| [`libs/runtime/`](../libs/runtime/) | `@fourthplaces/machine-runtime` 3-entrypoint TS runtime package (`index.ts`, `react.ts`, `testing.ts`, `tests/`) |
+| [`examples/`](../examples/) | Verified `.machine` example specs and closed-world `examples/gen/` harnesses |

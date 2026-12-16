@@ -1,0 +1,11 @@
+//! Zero-dependency `.machine` compiler library: lexer, parser, static checker,
+//! closed-world TypeScript purity guard, Samek Linear Statechart viewer,
+//! and TypeScript / Rust code emitters.
+
+pub mod ast;
+pub mod checker;
+pub mod emit;
+pub mod lexer;
+pub mod parser;
+pub mod ts_guard;
+pub mod view;

@@ -10,4 +10,4 @@ Split into 3 explicit entrypoints so test harnesses never ship in production bun
 | `@fourthplaces/machine-runtime/react` | React 19 `useSyncExternalStore` bindings | `createMachineReactHooks` (`useMachineView`, `useMachineSnapshot`, `useMachineInspector`) |
 | `@fourthplaces/machine-runtime/testing` | Deterministic verification & chaos fuzzing | `createFakeClock`, `verifyContext`, `autoVerifyContext` |
 
-See [`state-machine-language/README.md`](../../README.md) for full documentation.
+See [`docs/GUIDE.md`](../../docs/GUIDE.md) for full documentation.

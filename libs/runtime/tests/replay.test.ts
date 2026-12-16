@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createMachineGroup } from '../runtime/index.ts';
-import { createFakeClock } from '../runtime/testing.ts';
+import { createMachineGroup } from '../index.ts';
+import { createFakeClock } from '../testing.ts';
 import {
   createAirailContext,
   defineAirailIo,
   type PendingHold,
-} from './gen/airail.gen.ts';
-import { airailPure } from './gen/airail.pure.ts';
+} from '../../../examples/gen/airail.gen.ts';
+import { airailPure } from '../../../examples/gen/airail.pure.ts';
 import {
   createHubClientContext,
   defineHubClientIo,
   type ChatMessage,
   type GraphSnapshot,
-} from './gen/hubClient.gen.ts';
-import { hubPure } from './gen/hubClient.pure.ts';
+} from '../../../examples/gen/hubClient.gen.ts';
+import { hubPure } from '../../../examples/gen/hubClient.pure.ts';
 
 function deferred<T>() {
   let resolve!: (v: T) => void;

@@ -4,9 +4,9 @@ import {
   createContextRuntime,
   createMachineGroup,
   type RuntimeSpec,
-} from '../runtime/index.ts';
-import { createMachineReactHooks } from '../runtime/react.ts';
-import { autoVerifyContext, createFakeClock } from '../runtime/testing.ts';
+} from '../index.ts';
+import { createMachineReactHooks } from '../react.ts';
+import { autoVerifyContext, createFakeClock } from '../testing.ts';
 
 test('Phase A: 120fps zero-JSON-clone hot path + selective per-view subscriptions + Uint8Array preservation', () => {
   const group = createMachineGroup();

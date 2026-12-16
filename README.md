@@ -92,7 +92,7 @@ context dropdown (layer: base)
 - **Zero external Rust dependencies** in the `machine` compiler (`Cargo.toml` `[dependencies]` is empty) — builds in seconds from source.
 - **45+ live production contexts** across real apps:
   - **Mothership** (desktop + headless kernel + Rust daemon): **30 contexts** (20 FE + 10 zero-I/O Rust BE), 0% legacy reducers, 0% Immer, 140,000+ chaos-fuzz steps green.
-  - **Dotwork** (design studio + desktop): **15 contexts**.
+  - **Dotwork** (design studio + desktop): **16 contexts** (12 Studio + 4 Desktop), 0% legacy reducers, 0% legacy event buses.
 
 ---
 
@@ -101,24 +101,22 @@ context dropdown (layer: base)
 Requires **Rust** (stable) and **Node.js 22+**.
 
 ```bash
-cd state-machine-language/v0
-
-# 1. Run all 24 Rust compiler, static-guard, and emitter tests
+# 1. Run all 25 Rust compiler, static-guard, and emitter tests
 cargo test
 
 # 2. Build the `machine` CLI binary
 cargo build --release
 
 # 3. Inspect a compiled statechart
-./target/release/machine view pilot/airail.machine
+./target/release/machine view examples/airail.machine
 
-# 4. Run closed-world static + purity verification on all 5 pilot contexts
-./target/release/machine check --dir pilot/gen \
-  pilot/workspace.machine pilot/hub.machine pilot/airail.machine \
-  pilot/agentRuns.machine pilot/canvasTool.machine pilot/dropdown.machine
+# 4. Run closed-world static + purity verification on all 5 example contexts
+./target/release/machine check --dir examples/gen \
+  examples/workspace.machine examples/hub.machine examples/airail.machine \
+  examples/agentRuns.machine examples/canvasTool.machine examples/dropdown.machine
 
-# 5. Run all 20 TypeScript runtime, flight-recorder, chaos-fuzzer, and regression tests
-node --test pilot/replay.test.ts pilot/advanced.test.ts pilot/phase_a.test.ts
+# 5. Run all 22 TypeScript runtime, flight-recorder, chaos-fuzzer, and regression tests
+node --test libs/runtime/tests/*.test.ts
 ```
 
 ---
@@ -135,9 +133,12 @@ node --test pilot/replay.test.ts pilot/advanced.test.ts pilot/phase_a.test.ts
 
 ## Repository Map
 
-- **[`state-machine-language/`](./state-machine-language/README.md)** — Full `.machine` v0.2 developer guide, architecture, and dual-target TS/Rust reference
-  - [`GRAMMAR.md`](./state-machine-language/GRAMMAR.md) — Complete v0.2 EBNF grammar, generated API contract, static checks, and CLI reference
-  - [`EXAMPLES.md`](./state-machine-language/EXAMPLES.md) — Worked production-style `.machine` specs (verified directly by `cargo test`)
-  - [`LANDSCAPE.md`](./state-machine-language/LANDSCAPE.md) — Honest comparison with XState, Statig, P/Stateright, Temporal, Elm/Roc, and prior art
-  - [`VISION.md`](./state-machine-language/VISION.md) — Parked v1+ roadmap (`protocol` session contracts, crash-safe BE workflows, `.pc` binding, guided decoding)
-  - [`v0/`](./state-machine-language/v0/) — Zero-dependency Rust compiler (`src/`), 3-entrypoint runtime package (`runtime/`), and pilot test suite (`pilot/`)
+- **[`libs/compiler/`](./libs/compiler/)** — Zero-dependency Rust `machine` library (`src/lib.rs`), thin CLI (`src/main.rs`), TS/Rust emitters (`src/emit/`), closed-world `ts_guard`, and integration test suite (`tests/`)
+- **[`libs/runtime/`](./libs/runtime/)** — `@fourthplaces/machine-runtime` zero-dependency TypeScript runtime (`index.ts`), React 19 hooks (`react.ts`), deterministic chaos-fuzzer (`testing.ts`), and test suite (`tests/`)
+- **[`examples/`](./examples/)** — Verified `.machine` example contexts and closed-world `examples/gen/` harnesses
+- **[`docs/`](./docs/)** — Language reference & design docs:
+  - [`GUIDE.md`](./docs/GUIDE.md) — Full `.machine` v0.2 developer guide, architecture, and dual-target TS/Rust reference
+  - [`GRAMMAR.md`](./docs/GRAMMAR.md) — Complete v0.2 EBNF grammar, generated API contract, static checks, and CLI reference
+  - [`EXAMPLES.md`](./docs/EXAMPLES.md) — Worked production-style `.machine` specs (verified directly by `cargo test`)
+  - [`LANDSCAPE.md`](./docs/LANDSCAPE.md) — Honest comparison with XState, Statig, P/Stateright, Temporal, Elm/Roc, and prior art
+  - [`VISION.md`](./docs/VISION.md) — Parked v1+ roadmap (`protocol` session contracts, crash-safe BE workflows, `.pc` binding, guided decoding)

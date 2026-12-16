@@ -1,2 +1,2 @@
 # Golden compiler output fixtures — collapse in PR diffs and exclude from language stats
-state-machine-language/v0/pilot/gen/*.gen.ts linguist-generated=true
+examples/gen/*.gen.ts linguist-generated=true

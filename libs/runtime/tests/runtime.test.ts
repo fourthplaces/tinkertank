@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createContextRuntime, createMachineGroup } from '../runtime/index.ts';
-import { createMachineReactHooks } from '../runtime/react.ts';
-import { autoVerifyContext, createFakeClock } from '../runtime/testing.ts';
-import { AgentRunsSpec, createAgentRunsContext, defineAgentRunsIo } from './gen/agentRuns.gen.ts';
-import { agentRunsPure } from './gen/agentRuns.pure.ts';
-import { createDropdownContext, DropdownSpec } from './gen/dropdown.gen.ts';
-import { dropdownPure } from './gen/dropdown.pure.ts';
+import { createContextRuntime, createMachineGroup } from '../index.ts';
+import { createMachineReactHooks } from '../react.ts';
+import { autoVerifyContext, createFakeClock } from '../testing.ts';
+import { AgentRunsSpec, createAgentRunsContext, defineAgentRunsIo } from '../../../examples/gen/agentRuns.gen.ts';
+import { agentRunsPure } from '../../../examples/gen/agentRuns.pure.ts';
+import { createDropdownContext, DropdownSpec } from '../../../examples/gen/dropdown.gen.ts';
+import { dropdownPure } from '../../../examples/gen/dropdown.pure.ts';
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -300,7 +300,7 @@ test('MachineGroup 200-event flight recorder exports and deterministically repla
 });
 
 test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing effects/resources, ghost keyed suppression, pruneIdle, type spoof', async () => {
-  const { createContextRuntime } = await import('../runtime/index.ts');
+  const { createContextRuntime } = await import('../index.ts');
 
   const openedResources: string[] = [];
   const closedResources: string[] = [];
@@ -1047,15 +1047,15 @@ test('unscoped queue_by effect survives top-level machine[0] state transitions',
   rt.dispose();
 });
 
-test('pilot/gen/*.gen.ts matches current release machine compiler output byte-for-byte', async () => {
+test('examples/gen/*.gen.ts matches current release machine compiler output byte-for-byte', async () => {
   const { execFileSync } = await import('node:child_process');
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join, resolve } = await import('node:path');
 
-  const v0Dir = resolve(import.meta.dirname, '..');
-  const bin = join(v0Dir, 'target/release/machine');
-  const tmp = mkdtempSync(join(tmpdir(), 'machine-pilot-fresh-'));
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-examples-fresh-'));
   try {
     execFileSync(
       bin,
@@ -1064,17 +1064,17 @@ test('pilot/gen/*.gen.ts matches current release machine compiler output byte-fo
         '--emit',
         'ts',
         '--runtime',
-        '../../runtime/index.ts',
+        '../../libs/runtime/index.ts',
         '--out',
         tmp,
-        'pilot/workspace.machine',
-        'pilot/hub.machine',
-        'pilot/airail.machine',
-        'pilot/agentRuns.machine',
-        'pilot/canvasTool.machine',
-        'pilot/dropdown.machine',
+        'examples/workspace.machine',
+        'examples/hub.machine',
+        'examples/airail.machine',
+        'examples/agentRuns.machine',
+        'examples/canvasTool.machine',
+        'examples/dropdown.machine',
       ],
-      { cwd: v0Dir, stdio: 'pipe' },
+      { cwd: repoRoot, stdio: 'pipe' },
     );
     for (const f of [
       'hubClient.gen.ts',
@@ -1084,9 +1084,9 @@ test('pilot/gen/*.gen.ts matches current release machine compiler output byte-fo
       'dropdown.gen.ts',
     ]) {
       assert.equal(
-        readFileSync(join(v0Dir, 'pilot/gen', f), 'utf8'),
+        readFileSync(join(repoRoot, 'examples/gen', f), 'utf8'),
         readFileSync(join(tmp, f), 'utf8'),
-        `pilot/gen/${f} is stale relative to current machine compiler!`,
+        `examples/gen/${f} is stale relative to current machine compiler!`,
       );
     }
   } finally {

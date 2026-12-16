@@ -43,13 +43,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
-        working-directory: state-machine-language/v0
         run: cargo build --release --locked
 
       - name: Package binary tarball
         run: |
           mkdir -p release-out
-          tar -C state-machine-language/v0/target/release \
+          tar -C target/release \
             -czf "release-out/machine-${{ matrix.target }}.tar.gz" machine
           ls -lh release-out/
 
@@ -73,11 +72,11 @@ jobs:
           node-version: 22
 
       - name: Pack npm tarball
-        working-directory: state-machine-language/v0/runtime
+        working-directory: libs/runtime
         run: |
-          mkdir -p ../../../release-out
-          npm pack --pack-destination ../../../release-out
-          ls -lh ../../../release-out
+          mkdir -p ../../release-out
+          npm pack --pack-destination ../../release-out
+          ls -lh ../../release-out
 
       - name: Upload runtime artifact
         uses: actions/upload-artifact@v4
