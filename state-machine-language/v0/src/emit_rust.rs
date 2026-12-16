@@ -434,7 +434,6 @@ pub fn emit_rust_context(
     out.push_str("        if !self.active_launches.contains_key(&launch_id) {\n");
     out.push_str("            return Vec::new(); // Launch-token fence: stale callback dropped!\n");
     out.push_str("        }\n");
-    out.push_str("        let is_terminal = matches!(&event,\n");
     let term_arms: Vec<String> = ctx
         .effects
         .iter()
@@ -454,9 +453,12 @@ pub fn emit_rust_context(
         })
         .collect();
     if term_arms.is_empty() {
-        out.push_str("            _ if false => true\n        );\n");
+        out.push_str("        let is_terminal = false;\n");
     } else {
-        out.push_str(&format!("            {}\n        );\n", term_arms.join(" | ")));
+        out.push_str(&format!(
+            "        let is_terminal = matches!(&event,\n            {}\n        );\n",
+            term_arms.join(" | ")
+        ));
     }
     out.push_str("        let cmds = self.apply_event(event, pure);\n");
     out.push_str("        if is_terminal {\n            self.active_launches.remove(&launch_id);\n        }\n");
