@@ -129,7 +129,7 @@ Pure contexts (zero `effect`s and zero `resource`s) emit **zero** `IoContract`, 
 1. **`workspace` + `types`:** Acyclic layer DAG (`layers [core, domain, ui]`) + shared `struct`s, `enum`s, and readonly organ `value type Foo from "..."` imports.
 2. **`context` + `machine`:** Bounded capability scope (`allow`, `reaches`, `kernels`) holding 1..N orthogonal HSMs (`machine`, `machine (each k: T)`, `ephemeral machine (each k: T)`), `data` defaults + `initialData` hydration, parent/root transition inheritance, scoped `after` timers (fixed & dynamic), expression-free `set { ... }` bindings (`-> target set`, `-> stay set`, `on_enter set`), and `property "..."` invariants.
 3. **`view` / `pub view`:** Memoized local, compound, or acyclic cross-context (`lowerCtx/pubView`) projections with copy-on-write snapshots and O(1) selective subscriptions (120fps camera/drag hot path triggers zero re-renders in unrelated views).
-4. **`effect`:** Scoped, launch-fenced, auto-aborted async I/O (`latest`, `leading`, `leading_by(k)`, `queue_by(k)`).
+4. **`effect`:** Scoped or context-lifetime, launch-fenced, auto-aborted async I/O (`latest`, `leading`, `leading_by(k)`, `queue_by(k)`) with optional `ClockPort`-driven `deadline: 30s`.
 5. **`resource`:** Scoped long-lived subscriptions/streams (singleton or keyed via `each: view.<name>`) reconciled by key diff with guaranteed cleanup and open-vs-abort race safety.
 
 ---
@@ -141,7 +141,7 @@ Pure contexts (zero `effect`s and zero `resource`s) emit **zero** `IoContract`, 
 Located in [`v0/runtime/`](v0/runtime/) and split into 3 clean entrypoints so test harnesses never ship in production bundles:
 
 - **`@fourthplaces/machine-runtime` (`index.ts`):** Lean production runtime — `createContextRuntime`, `createMachineGroup` (shared FIFO `ContextBus`, clock, atomic `batch()`, cross-context `reads`, `inspect()`, 200-event deterministic flight recorder `exportTrace()`/`replayTrace()`, reverse-order `dispose()`), `realClock`.
-- **`@fourthplaces/machine-runtime/react` (`react.ts`):** React 19 `useSyncExternalStore` bindings — `createMachineReactHooks` (`useMachineView`, `useMachineSnapshot`, `useMachineInspector`).
+- **`@fourthplaces/machine-runtime/react` (`react.ts`):** React 19 `useSyncExternalStore` bindings — `createMachineReactHooks` (`useMachineView(ctx, viewName, selector?)`, `useMachineSnapshot`, `useMachineInspector`).
 - **`@fourthplaces/machine-runtime/testing` (`testing.ts`):** Deterministic test harness — `createFakeClock`, `verifyContext`, `autoVerifyContext` (chaos fuzzer + mutation-based anti-vacuity guard that catches tautological `() => true` properties + `valueSamples`).
 
 ### Rust (`--emit rust`)

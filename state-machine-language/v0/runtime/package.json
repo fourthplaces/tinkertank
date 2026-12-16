@@ -1,11 +1,31 @@
 {
   "name": "@fourthplaces/machine-runtime",
   "version": "0.2.0",
-  "private": true,
+  "description": "Zero-dependency runtime, React 19 hooks, and deterministic chaos-fuzzer for compiled .machine contexts",
   "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fourthplaces/tinkertank.git",
+    "directory": "state-machine-language/v0/runtime"
+  },
+  "files": [
+    "index.ts",
+    "react.ts",
+    "testing.ts",
+    "README.md"
+  ],
   "exports": {
     ".": "./index.ts",
     "./react": "./react.ts",
     "./testing": "./testing.ts"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
   }
 }

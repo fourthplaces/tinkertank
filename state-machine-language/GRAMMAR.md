@@ -59,7 +59,7 @@ Transition    := "on" EventRef ("|" EventRef)* ("->" TargetUnion | SetClause?) ;
 RootTrans     := Transition ;
 
 TargetUnion   := TargetBranch ("|" TargetBranch)* ;
-TargetBranch  := "stay" SetClause?
+TargetBranch  := "stay" SetClause? EmitPubClause? SetClause?
                | StatePath ("(" IdentList? ")")? SetClause? EmitPubClause? SetClause? ;
 EmitPubClause := "emit" "pub" Ident ("(" IdentList? ")")? ;
 
@@ -73,6 +73,7 @@ ReadPath      := Ident "/" Ident                                        /* cross
 EffectDecl    := "effect" Ident "(" EffectAttr ("," EffectAttr)* ","? ")" "{" EffectItem* "}" ;
 EffectAttr    := "in" ":" StatePath
                | "concurrency" ":" ("latest" | "leading" | "leading_by" "(" Ident ")" | "queue_by" "(" Ident ")")
+               | "deadline" ":" DurationLit
                | "uses" ":" "[" IdentList? "]" ;
 EffectItem    := "on" ("enter" StatePath | EventRef)
                | "emits" Ident ("(" FieldList? ")")?
@@ -135,7 +136,7 @@ Every context emits the **exact same shape** regardless of whether it declares 1
 
 1. **Workspace DAG:** Every `allow` edge respects `layers` order and has zero cycles; cross-context `pub fact`s and `pub view` reads require `allow`.
 2. **Closed-World Scope:** Every `effect` / `resource` event is confined to its `in:` state; self-cancelling effect progress transitions are rejected; `reaches` capabilities are strictly enforced.
-3. **Constructibility & Reachability:** Initial states/children cannot require undefaulted params; unreachable states and pointless self-transitions are rejected; `extern type` is forbidden; `value type` forbids Node/IO modules.
+3. **Constructibility, Dead-Wire & Reachability:** Initial states/children cannot require undefaulted params; unreachable states, pointless self-transitions, and declared-but-never-emitted `pub fact`s are rejected; `extern type` is forbidden; `value type` forbids Node/IO modules.
 4. **Type-Checked `set` & Defaults:** Every `set` target field and RHS (`ev.*`, `state.*`, `data.*`, literal) and every struct/enum default is checked against exact field types.
 5. **Closed-World TS Guard (`--dir`):** Scans every file in the context directory — only `<ctx>.gen.ts`, `<ctx>.pure.ts`, `<ctx>.io.ts` (plus `types.gen.ts`) may exist. Bans `any`, `as`, `eval`, `fetch`, `Date.now`, `Math.random`, DOM/Node globals, timers, and top-level mutable state in `*.pure.ts`.
 6. **Rust Emitter Honesty (`--emit rust`):** Emits `#![forbid(unsafe_code)]`, zero-dep pure step engine + `auto_verify` + exhaustive `bfs_verify`. Fails fast if a context uses features Rust doesn't lower yet (`>1 machine`, `kernels`, `resource`, cross-context `reads`).
