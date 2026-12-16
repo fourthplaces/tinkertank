@@ -17,9 +17,13 @@ export type UseSyncExternalStoreFn = <T>(
   getServerSnapshot?: () => T,
 ) => T;
 
+const NOOP_SUBSCRIBE = () => () => {};
+const EMPTY_INSPECTION: Record<string, ContextInspection> = Object.freeze({});
+
 /**
- * Creates strongly-typed `useMachineView`, `useMachineSnapshot`, and `useMachineInspector`
- * hooks bound to your app's `React.useSyncExternalStore` (zero hard React import in the core runtime).
+ * Creates strongly-typed `useMachineView`, `useOptionalMachineView`, `useMachineSnapshot`,
+ * `useMachineInspector`, and `bindContextHooks` bound to your app's `React.useSyncExternalStore`
+ * (zero hard React import in the core runtime).
  */
 export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalStoreFn) {
   function useMachineView<
@@ -33,14 +37,31 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
     return useSyncExternalStore(ctx.subscribe, getView, getView);
   }
 
+  function useOptionalMachineView<
+    TViews extends Record<string, () => unknown>,
+    TKey extends keyof TViews,
+  >(
+    ctx: SubscribableContext<unknown, TViews> | null | undefined,
+    viewName: TKey,
+    fallback: ReturnType<TViews[TKey]>,
+  ): ReturnType<TViews[TKey]> {
+    const getView = ctx
+      ? (ctx.views[viewName] as () => ReturnType<TViews[TKey]>)
+      : () => fallback;
+    return useSyncExternalStore(ctx ? ctx.subscribe : NOOP_SUBSCRIBE, getView, getView);
+  }
+
   function useMachineSnapshot<TSnapshot>(
     ctx: SubscribableContext<TSnapshot, Record<string, () => unknown>>,
   ): TSnapshot {
     return useSyncExternalStore(ctx.subscribe, ctx.getSnapshot, ctx.getSnapshot);
   }
 
-  function useMachineInspector(group: MachineGroup): Record<string, ContextInspection> {
-    return useSyncExternalStore(group.subscribe, group.inspect, group.inspect);
+  function useMachineInspector(
+    group: MachineGroup | null | undefined,
+  ): Record<string, ContextInspection> {
+    const getSnap = group ? group.inspect : () => EMPTY_INSPECTION;
+    return useSyncExternalStore(group ? group.subscribe : NOOP_SUBSCRIBE, getSnap, getSnap);
   }
 
   /**
@@ -62,6 +83,7 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
 
   return {
     useMachineView,
+    useOptionalMachineView,
     useMachineSnapshot,
     useMachineInspector,
     bindContextHooks,

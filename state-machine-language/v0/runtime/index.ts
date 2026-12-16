@@ -396,8 +396,12 @@ export interface MachineGroup {
   readonly bus: ContextBus;
   /** Internal registration hook called by `createContextRuntime` when `group` is passed. */
   readonly register: (name: string, rt: RuntimeInstance) => () => void;
-  /** Snapshot inspection across every live machine registered in this group. */
+  /** Memoized snapshot inspection across every live machine registered in this group (React 19 `useSyncExternalStore`-safe). */
   readonly inspect: () => Record<string, ContextInspection>;
+  /** Names of all currently registered contexts in registration order. */
+  readonly names: () => readonly string[];
+  /** Number of currently registered contexts. */
+  readonly size: () => number;
   /** Subscribe to any committed transition across any machine in this group (DevTools / Inspector). */
   readonly subscribe: (listener: () => void) => () => void;
   /** Dispose every registered machine cleanly in reverse registration order. */
@@ -412,7 +416,9 @@ export function createMachineGroup(opts?: {
   const bus = opts?.bus ?? createContextBus();
   const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
   const listeners = new Set<() => void>();
+  let cachedInspection: Record<string, ContextInspection> | null = null;
   const notify = () => {
+    cachedInspection = null;
     for (const fn of listeners) fn();
   };
 
@@ -438,11 +444,19 @@ export function createMachineGroup(opts?: {
       };
     },
     inspect() {
+      if (cachedInspection !== null) return cachedInspection;
       const out: Record<string, ContextInspection> = {};
       for (const [k, { rt }] of members.entries()) {
         out[k] = rt.inspect();
       }
-      return out;
+      cachedInspection = Object.freeze(out);
+      return cachedInspection;
+    },
+    names() {
+      return Array.from(members.keys());
+    },
+    size() {
+      return members.size;
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -453,6 +467,7 @@ export function createMachineGroup(opts?: {
     dispose() {
       const entries = Array.from(members.values()).reverse();
       members.clear();
+      cachedInspection = null;
       for (const { rt, unsub } of entries) {
         unsub();
         rt.dispose();
@@ -1400,6 +1415,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
     const after = snapshot();
     cachedSnapshot = after;
+    cachedInspection = null;
     viewCache.clear();
     checkProperties(before, after, stamped);
     if (opts.onEvent) {
@@ -1419,6 +1435,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   reconcileResources();
   viewCache.clear();
   let cachedSnapshot: Record<string, unknown> = snapshot();
+  let cachedInspection: ContextInspection | null = null;
 
   const allowedIn = new Set(spec.inFacts);
 
@@ -1441,6 +1458,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     },
     evalView,
     inspect(): ContextInspection {
+      if (cachedInspection !== null) return cachedInspection;
       const timers: Array<{
         readonly machine: string;
         readonly instanceKey: string;
@@ -1471,7 +1489,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         key: r.key,
         scopeState: r.scopeState,
       }));
-      return {
+      cachedInspection = Object.freeze({
         context: spec.name,
         disposed,
         snapshot: cachedSnapshot,
@@ -1479,12 +1497,14 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         activeEffects: effects,
         activeResources: resources,
         recentEvents: recentEvents.slice(),
-      };
+      });
+      return cachedInspection;
     },
     propertyStats: () => Object.fromEntries(propertyTriggerCount.entries()),
     dispose() {
       if (disposed) return;
       disposed = true;
+      cachedInspection = null;
       unregisterFromGroup?.();
       unregisterFromGroup = null;
       subscribers.clear();

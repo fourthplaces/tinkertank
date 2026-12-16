@@ -193,6 +193,11 @@ test('v0.2 MachineGroup + Live Inspector + createMachineReactHooks', () => {
   menu.in.charTyped({ ch: 'a' });
 
   const inspected = group.inspect();
+  // React 19 useSyncExternalStore requires referential stability between commits!
+  assert.strictEqual(group.inspect(), inspected);
+  assert.strictEqual(menu.inspect(), inspected.dropdown);
+  assert.deepEqual(group.names(), ['dropdown']);
+  assert.equal(group.size(), 1);
   assert.ok(inspected.dropdown);
   assert.equal(inspected.dropdown.disposed, false);
   assert.equal(inspected.dropdown.activeTimers.length, 1);
@@ -204,6 +209,10 @@ test('v0.2 MachineGroup + Live Inspector + createMachineReactHooks', () => {
   const hooks = createMachineReactHooks((_sub, getSnap) => getSnap());
   const ui = hooks.useMachineView(menu, 'ui');
   assert.deepEqual(ui, { open: true, highlighted: 0, query: 'a' });
+  const fallback = { open: false, highlighted: -1, query: '' };
+  assert.strictEqual(hooks.useOptionalMachineView(null, 'ui', fallback), fallback);
+  assert.strictEqual(hooks.useMachineInspector(group), inspected);
+  assert.deepEqual(hooks.useMachineInspector(null), {});
 
   // Single group.dispose() tears down every registered machine & timer
   group.dispose();
