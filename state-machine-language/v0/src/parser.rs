@@ -514,8 +514,23 @@ impl Parser {
     fn parse_target_branch(&mut self) -> Result<TargetBranch, String> {
         if self.is_kw("stay") {
             let span = self.expect_kw("stay")?;
-            let set = self.parse_set_clause()?;
-            return Ok(TargetBranch::Stay { set, span });
+            let mut set = self.parse_set_clause()?;
+            let emit_pub = if self.eat_kw("emit") {
+                self.expect_kw("pub")?;
+                let (fact, _) = self.expect_ident()?;
+                let eargs = if self.eat_kind(TokenKind::LParen) {
+                    self.parse_ident_list(TokenKind::RParen)?
+                } else {
+                    Vec::new()
+                };
+                Some((fact, eargs))
+            } else {
+                None
+            };
+            if set.is_empty() && self.is_kw("set") {
+                set = self.parse_set_clause()?;
+            }
+            return Ok(TargetBranch::Stay { set, emit_pub, span });
         }
         let span = self.peek().span;
         let path = self.parse_state_path()?;
@@ -593,6 +608,7 @@ impl Parser {
 
         let mut in_state = None;
         let mut concurrency = None;
+        let mut deadline_ms = None;
         let mut uses = Vec::new();
 
         while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
@@ -609,6 +625,13 @@ impl Parser {
                         "queue_by" => Concurrency::QueueBy(self.expect_ident()?.0),
                         _ => return Err(format!("{}:{}: unknown concurrency mode '{mode}'", mspan.line, mspan.col)),
                     });
+                }
+                "deadline" => {
+                    let t = self.next();
+                    match t.kind {
+                        TokenKind::Duration(_, ms) => deadline_ms = Some(ms),
+                        other => return Err(format!("{}:{}: expected duration literal for deadline (e.g. 30s), found {other:?}", t.span.line, t.span.col)),
+                    }
                 }
                 "uses" => {
                     self.expect_kind(TokenKind::LBracket)?;
@@ -653,7 +676,7 @@ impl Parser {
             return Err(format!("{}:{}: effect '{name}' missing 'on ...' trigger", span.line, span.col));
         }
 
-        Ok(EffectDecl { name, in_state, concurrency, uses, triggers, emits, ok_fields, fail_fields, span })
+        Ok(EffectDecl { name, in_state, concurrency, deadline_ms, uses, triggers, emits, ok_fields, fail_fields, span })
     }
 
     fn parse_resource(&mut self) -> Result<ResourceDecl, String> {

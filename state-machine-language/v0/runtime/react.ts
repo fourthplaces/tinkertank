@@ -57,10 +57,29 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
   >(
     ctx: SubscribableContext<unknown, TViews>,
     viewName: TKey,
-  ): ViewReturn<TViews, TKey> {
+  ): ViewReturn<TViews, TKey>;
+  function useMachineView<
+    TViews extends object,
+    TKey extends keyof TViews & string,
+    TSelected,
+  >(
+    ctx: SubscribableContext<unknown, TViews>,
+    viewName: TKey,
+    selector: (view: ViewReturn<TViews, TKey>) => TSelected,
+  ): TSelected;
+  function useMachineView<
+    TViews extends object,
+    TKey extends keyof TViews & string,
+    TSelected = ViewReturn<TViews, TKey>,
+  >(
+    ctx: SubscribableContext<unknown, TViews>,
+    viewName: TKey,
+    selector?: (view: ViewReturn<TViews, TKey>) => TSelected,
+  ): TSelected {
     const getView = ctx.views[viewName] as () => ViewReturn<TViews, TKey>;
     const subscribe = getStableViewSubscribe(ctx, viewName);
-    return useSyncExternalStore(subscribe, getView, getView);
+    const getSelected = selector ? () => selector(getView()) : (getView as () => TSelected);
+    return useSyncExternalStore(subscribe, getSelected, getSelected);
   }
 
   function useMachineSnapshot<TSnapshot>(

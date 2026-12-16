@@ -851,7 +851,7 @@ mod tests {
     fn phase_a_value_type_struct_enum_defaults_and_rejects_empty_map_on_struct() {
         let types_src = r#"
             types shared {
-              value type BookDocument from "@dotwork/stage-protocol"
+              value type BookDocument from "@app/protocol"
               struct Camera { x: f64, y: f64, zoom: f64 }
               enum Tool { select, pan, draw(brush: string) }
             }
@@ -883,7 +883,7 @@ mod tests {
         assert!(diags.is_empty(), "expected clean check, got: {diags:?}");
 
         let types_ts = emit_ts::emit_ts_types(&[tf.clone()]);
-        assert!(types_ts.contains("import type { BookDocument as _BookDocument } from '@dotwork/stage-protocol';"), "{types_ts}");
+        assert!(types_ts.contains("import type { BookDocument as _BookDocument } from '@app/protocol';"), "{types_ts}");
         assert!(types_ts.contains("export type BookDocument = Readonly<_BookDocument>;"), "{types_ts}");
 
         let ctx_ts = emit_ts::emit_ts_context(&c, &[c.clone()], &[tf.clone()], "../runtime");
@@ -1515,5 +1515,67 @@ mod tests {
         let ets = emit_ts::emit_ts_context(&ectx, &[ectx.clone()], &[], "../runtime");
         assert!(ets.contains("autoBind: { target: 'running', args: [\"callId\"] }"), "explicit arg must auto-bind:\n{ets}");
         assert!(ets.contains("autoBind: { target: 'done', args: [\"callId\"] }"), "explicit state arg must auto-bind:\n{ets}");
+    }
+
+    #[test]
+    fn effect_deadline_stay_emit_pub_and_dead_pub_fact_check() {
+        let valid_src = r#"
+            context demo (layer: domain, reaches: [net]) {
+              in send(id: string, msg: string)
+              pub fact sent(id: string)
+              pub fact failed(id: string)
+              machine m {
+                states initial active {
+                  active {
+                    on send -> stay emit pub sent(id)
+                    on doSend.ok -> stay
+                    on doSend.fail -> stay emit pub failed(id)
+                  }
+                }
+              }
+              effect doSend (concurrency: queue_by id, deadline: 30s, uses: [net]) {
+                on send
+                ok (id: string)
+                fail (id: string, err: string)
+              }
+            }
+        "#;
+        let FileAst::Context(ctx) = parser::parse_file(valid_src).unwrap() else { panic!() };
+        let diags = checker::check_all(None, &[], std::slice::from_ref(&ctx));
+        assert!(diags.is_empty(), "valid deadline + stay emit pub must check cleanly: {diags:?}");
+        let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "../runtime");
+        assert!(ts.contains("deadlineMs: 30000"), "must emit deadlineMs on SpecEffect:\n{ts}");
+        assert!(
+            ts.contains("{ target: 'stay', fact: 'sent', args: [\"id\"] }"),
+            "must emit stay emitPubs:\n{ts}"
+        );
+
+        let zero_deadline = valid_src.replace("deadline: 30s", "deadline: 0ms");
+        let FileAst::Context(zctx) = parser::parse_file(&zero_deadline).unwrap() else { panic!() };
+        let zdiags = checker::check_all(None, &[], &[zctx]);
+        assert!(
+            zdiags.iter().any(|d| d.message.contains("deadline must be greater than 0ms")),
+            "0ms deadline must be rejected: {zdiags:?}"
+        );
+
+        let dead_pub = r#"
+            context deadPubDemo (layer: domain) {
+              in ping
+              pub fact ghost
+              machine m {
+                states initial idle {
+                  idle {
+                    on ping -> stay
+                  }
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(dctx) = parser::parse_file(dead_pub).unwrap() else { panic!() };
+        let ddiags = checker::check_all(None, &[], &[dctx]);
+        assert!(
+            ddiags.iter().any(|d| d.message.contains("dead pub fact 'ghost'")),
+            "dead pub fact must be rejected by checker: {ddiags:?}"
+        );
     }
 }

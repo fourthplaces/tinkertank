@@ -57,7 +57,7 @@ pub enum TypeDecl {
         span: Span,
     },
     /// Strictly read-only immutable organ value type imported from a pure protocol/schema package
-    /// (`value type BookDocument from "@dotwork/stage-protocol"`). Zero `any`, never deep-cloned.
+    /// (`value type DocumentSnapshot from "@app/protocol"`). Zero `any`, never deep-cloned.
     ValueImport {
         name: String,
         from: String,
@@ -204,7 +204,11 @@ pub struct Transition {
 
 #[derive(Debug, Clone)]
 pub enum TargetBranch {
-    Stay { set: Vec<SetAssign>, span: Span },
+    Stay {
+        set: Vec<SetAssign>,
+        emit_pub: Option<(String, Vec<String>)>,
+        span: Span,
+    },
     State {
         path: Vec<String>,
         args: Vec<String>,
@@ -276,6 +280,7 @@ pub struct EffectDecl {
     pub name: String,
     pub in_state: Option<Vec<String>>,
     pub concurrency: Option<Concurrency>,
+    pub deadline_ms: Option<u64>,
     pub uses: Vec<String>,
     pub triggers: Vec<TriggerAtom>,
     pub emits: Vec<EmitVariant>,

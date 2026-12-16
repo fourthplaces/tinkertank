@@ -582,11 +582,21 @@ fn check_context(
         }
     }
 
-    // Track handled events
+    // Track handled events & emitted pub facts
     let mut handled_events: BTreeSet<EventRef> = BTreeSet::new();
+    let mut emitted_pubs: BTreeSet<String> = BTreeSet::new();
 
-    // Check effect triggers
+    // Check effect triggers & deadlines
     for eff in &c.effects {
+        if let Some(ms) = eff.deadline_ms {
+            if ms == 0 {
+                diags.push(err(
+                    c,
+                    eff.span,
+                    format!("effect '{}' deadline must be greater than 0ms", eff.name),
+                ));
+            }
+        }
         for tr in &eff.triggers {
             match tr {
                 TriggerAtom::Enter(sp) => {
@@ -661,6 +671,7 @@ fn check_context(
                 &allow_set,
                 ctx_map,
                 &mut handled_events,
+                &mut emitted_pubs,
                 diags,
             );
         }
@@ -682,6 +693,7 @@ fn check_context(
                 &allow_set,
                 ctx_map,
                 &mut handled_events,
+                &mut emitted_pubs,
                 diags,
             );
         }
@@ -700,10 +712,19 @@ fn check_context(
         }
     }
 
-    // Static rule 3: zero dead wires / orphan events
+    // Static rule 3: zero dead wires / orphan events & unemitted pub facts
     for (ev, span) in &required_events {
         if !handled_events.contains(ev) {
             diags.push(err(c, *span, format!("orphan/unhandled event '{}' (zero listeners in any state)", ev.display())));
+        }
+    }
+    for (pub_name, pub_decl) in &pub_facts {
+        if !emitted_pubs.contains(*pub_name) {
+            diags.push(err(
+                c,
+                pub_decl.span,
+                format!("dead pub fact '{pub_name}' (declared but never emitted via `emit pub {pub_name}`)"),
+            ));
         }
     }
 }
@@ -782,12 +803,15 @@ fn check_state(
     allow_set: &BTreeSet<&str>,
     ctx_map: &BTreeMap<&str, &Context>,
     handled_events: &mut BTreeSet<EventRef>,
+    emitted_pubs: &mut BTreeSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for h in st.on_enter.iter().chain(st.on_exit.iter()) {
         if let HookOrEmit::EmitPub { fact, span, .. } = h {
             if !pub_facts.contains_key(fact.as_str()) {
                 diags.push(err(c, *span, format!("emit pub references undeclared pub fact '{fact}'")));
+            } else {
+                emitted_pubs.insert(fact.clone());
             }
         }
     }
@@ -799,7 +823,7 @@ fn check_state(
             diags.push(err(c, timer.span, format!("duplicate timer '{tk}' in state '{full_path}'")));
         }
         for br in &timer.targets {
-            check_target_branch(c, Some(full_path), br, state_paths, pub_facts, diags);
+            check_target_branch(c, Some(full_path), br, state_paths, pub_facts, emitted_pubs, diags);
         }
     }
 
@@ -821,6 +845,7 @@ fn check_state(
             allow_set,
             ctx_map,
             handled_events,
+            emitted_pubs,
             diags,
         );
     }
@@ -842,6 +867,7 @@ fn check_state(
             allow_set,
             ctx_map,
             handled_events,
+            emitted_pubs,
             diags,
         );
     }
@@ -864,6 +890,7 @@ fn check_transition(
     allow_set: &BTreeSet<&str>,
     ctx_map: &BTreeMap<&str, &Context>,
     handled_events: &mut BTreeSet<EventRef>,
+    emitted_pubs: &mut BTreeSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for ev in &t.events {
@@ -939,7 +966,7 @@ fn check_transition(
     }
 
     for br in &t.targets {
-        check_target_branch(c, current_state, br, state_paths, pub_facts, diags);
+        check_target_branch(c, current_state, br, state_paths, pub_facts, emitted_pubs, diags);
     }
 
     // Static rule 4: pointless self-transition on a stateless leaf with no timers, effects, resources, or hooks
@@ -982,16 +1009,30 @@ fn check_target_branch(
     br: &TargetBranch,
     state_paths: &BTreeMap<String, &StateDecl>,
     pub_facts: &BTreeMap<&str, &FactDecl>,
+    emitted_pubs: &mut BTreeSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let TargetBranch::State { path, emit_pub, span, .. } = br {
-        if resolve_target_in_machine(current_state, path, state_paths).is_none() {
-            let target = path.join(".");
-            diags.push(err(c, *span, format!("transition target state '{target}' does not exist")));
+    match br {
+        TargetBranch::Stay { emit_pub, span, .. } => {
+            if let Some((fact, _)) = emit_pub {
+                if !pub_facts.contains_key(fact.as_str()) {
+                    diags.push(err(c, *span, format!("emit pub references undeclared pub fact '{fact}'")));
+                } else {
+                    emitted_pubs.insert(fact.clone());
+                }
+            }
         }
-        if let Some((fact, _)) = emit_pub {
-            if !pub_facts.contains_key(fact.as_str()) {
-                diags.push(err(c, *span, format!("emit pub references undeclared pub fact '{fact}'")));
+        TargetBranch::State { path, emit_pub, span, .. } => {
+            if resolve_target_in_machine(current_state, path, state_paths).is_none() {
+                let target = path.join(".");
+                diags.push(err(c, *span, format!("transition target state '{target}' does not exist")));
+            }
+            if let Some((fact, _)) = emit_pub {
+                if !pub_facts.contains_key(fact.as_str()) {
+                    diags.push(err(c, *span, format!("emit pub references undeclared pub fact '{fact}'")));
+                } else {
+                    emitted_pubs.insert(fact.clone());
+                }
             }
         }
     }

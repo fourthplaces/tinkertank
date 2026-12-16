@@ -152,7 +152,13 @@ fn fmt_transition(t: &Transition) -> String {
 
 fn fmt_target(br: &TargetBranch) -> String {
     match br {
-        TargetBranch::Stay { set, .. } => format!("stay{}", fmt_set(set)),
+        TargetBranch::Stay { set, emit_pub, .. } => {
+            let mut s = format!("stay{}", fmt_set(set));
+            if let Some((f, _)) = emit_pub {
+                s.push_str(&format!(" +pub:{f}"));
+            }
+            s
+        }
         TargetBranch::State { path, set, emit_pub, .. } => {
             let mut s = format!("{}{}", path.join("."), fmt_set(set));
             if let Some((f, _)) = emit_pub {

@@ -858,8 +858,12 @@ pub fn emit_ts_context(
                 format!("{{ name: '{}', fields: {:?} }}", em.name, fs)
             })
             .collect();
+        let deadline_str = match eff.deadline_ms {
+            Some(ms) => format!(", deadlineMs: {ms}"),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "    {{ name: '{}', inMachine: {in_m}, inState: {in_st}, concurrency: {conc}, uses: {:?}, triggers: [{}], okFields: {:?}, failFields: {:?}, emits: [{}] }},\n",
+            "    {{ name: '{}', inMachine: {in_m}, inState: {in_st}, concurrency: {conc}{deadline_str}, uses: {:?}, triggers: [{}], okFields: {:?}, failFields: {:?}, emits: [{}] }},\n",
             eff.name,
             eff.uses,
             trigs.join(", "),
@@ -1982,6 +1986,10 @@ fn emit_transition_meta(
         .targets
         .iter()
         .filter_map(|b| match b {
+            TargetBranch::Stay {
+                emit_pub: Some((f, args)),
+                ..
+            } => Some(format!("{{ target: 'stay', fact: '{f}', args: {:?} }}", args)),
             TargetBranch::State {
                 path,
                 emit_pub: Some((f, args)),

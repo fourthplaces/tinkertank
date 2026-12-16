@@ -150,6 +150,7 @@ export interface SpecEffect {
   readonly inMachine: string | null;
   readonly inState: string | null;
   readonly concurrency: SpecConcurrency;
+  readonly deadlineMs?: number | null;
   readonly uses: readonly string[];
   readonly triggers: readonly string[];
   readonly okFields: readonly string[];
@@ -252,6 +253,7 @@ interface ActiveEffect {
   controller: AbortController;
   concKey: string;
   settled?: boolean;
+  cancelDeadline?: () => void;
 }
 
 interface ActiveResource {
@@ -871,6 +873,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         fx.activationId === activationId
       ) {
         activeEffects.delete(lid);
+        fx.cancelDeadline?.();
+        fx.cancelDeadline = undefined;
         fx.controller.abort();
       }
     }
@@ -1318,7 +1322,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
     const launchId = nextLaunchId++;
     const controller = new AbortController();
-    activeEffects.set(launchId, {
+    const activeEntry: ActiveEffect = {
       launchId,
       effectName: emeta.name,
       machineName,
@@ -1327,12 +1331,56 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       activationId: actId,
       controller,
       concKey,
-    });
+    };
+    activeEffects.set(launchId, activeEntry);
+
+    const drainQueuedNext = () => {
+      if (!qKey || disposed) return;
+      const stillBusy = Array.from(activeEffects.values()).some(
+        (fx) =>
+          !fx.settled &&
+          fx.effectName === emeta.name &&
+          fx.machineName === machineName &&
+          fx.instanceKey === instKey &&
+          fx.activationId === actId &&
+          fx.concKey === concKey,
+      );
+      if (!stillBusy) {
+        const q = effectQueues.get(qKey);
+        if (q && q.length > 0) {
+          const nextRun = q.shift()!;
+          if (q.length === 0) effectQueues.delete(qKey);
+          nextRun();
+        }
+      }
+    };
+
+    if (typeof emeta.deadlineMs === 'number' && emeta.deadlineMs > 0) {
+      const deadlineMs = emeta.deadlineMs;
+      activeEntry.cancelDeadline = clock.setTimeout(() => {
+        const fx = activeEffects.get(launchId);
+        if (!fx || fx.settled || disposed) return;
+        fx.settled = true;
+        fx.cancelDeadline = undefined;
+        fx.controller.abort();
+        const payload = packArgs(emeta.failFields, [
+          `effect '${emeta.name}' timed out after ${deadlineMs}ms`,
+        ]);
+        if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
+        try {
+          enqueue(`${emeta.name}.fail`, payload, { launchId });
+        } finally {
+          activeEffects.delete(launchId);
+          drainQueuedNext();
+        }
+      }, deadlineMs);
+    }
 
     const emit: Record<string, (...args: unknown[]) => void> = {};
     for (const em of emeta.emits) {
       emit[em.name] = (...args: unknown[]) => {
-        if (!activeEffects.has(launchId) || disposed) return;
+        const fx = activeEffects.get(launchId);
+        if (!fx || fx.settled || disposed) return;
         const payload = packArgs(em.fields, args);
         if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
         enqueue(`${emeta.name}.${em.name}`, payload, { launchId });
@@ -1375,8 +1423,10 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       .then(
         (raw) => {
           const fx = activeEffects.get(launchId);
-          if (!fx || disposed) return;
+          if (!fx || fx.settled || disposed) return;
           fx.settled = true;
+          fx.cancelDeadline?.();
+          fx.cancelDeadline = undefined;
           const res = isPlainObject(raw) ? (raw as unknown as EffectResult) : null;
           if (res && res.__effect !== emeta.name) {
             throw new Error(`[${spec.name}] Effect '${emeta.name}' returned foreign result from '${res.__effect}'`);
@@ -1391,8 +1441,10 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         },
         (err) => {
           const fx = activeEffects.get(launchId);
-          if (!fx || disposed) return;
+          if (!fx || fx.settled || disposed) return;
           fx.settled = true;
+          fx.cancelDeadline?.();
+          fx.cancelDeadline = undefined;
           const msg = err instanceof Error ? err.message : String(err);
           const payload = packArgs(emeta.failFields, [msg]);
           if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
@@ -1400,26 +1452,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         },
       )
       .finally(() => {
-        activeEffects.delete(launchId);
-        if (qKey) {
-          const stillBusy = Array.from(activeEffects.values()).some(
-            (fx) =>
-              !fx.settled &&
-              fx.effectName === emeta.name &&
-              fx.machineName === machineName &&
-              fx.instanceKey === instKey &&
-              fx.activationId === actId &&
-              fx.concKey === concKey,
-          );
-          if (!stillBusy) {
-            const q = effectQueues.get(qKey);
-            if (q && q.length > 0) {
-              const nextRun = q.shift()!;
-              if (q.length === 0) effectQueues.delete(qKey);
-              nextRun();
-            }
-          }
+        const fx = activeEffects.get(launchId);
+        if (fx) {
+          fx.cancelDeadline?.();
+          fx.cancelDeadline = undefined;
+          activeEffects.delete(launchId);
         }
+        drainQueuedNext();
       });
   }
 
@@ -1788,7 +1827,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
           if (ep) {
             const p: Record<string, unknown> = {};
-            for (const a of ep.args) p[a] = payload[a] ?? prevProjected[a];
+            for (const a of ep.args) p[a] = payload[a] ?? prevProjected[a] ?? data[a];
             if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
               p[mspec.eachKey] = inst.instanceKey;
             }
@@ -1802,6 +1841,16 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
           invalidateMachineViews(mspec.name);
           reconcileResources();
+          const ep = matched.emitPubs.find((x) => x.target === 'stay');
+          if (ep) {
+            const curProjected = projectState(inst);
+            const p: Record<string, unknown> = {};
+            for (const a of ep.args) p[a] = payload[a] ?? curProjected[a] ?? data[a];
+            if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+              p[mspec.eachKey] = inst.instanceKey;
+            }
+            bus.publish(`${spec.name}/${ep.fact}`, p);
+          }
         }
       }
       return true;
@@ -2164,7 +2213,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           inst.timers = [];
         }
       }
-      for (const fx of activeEffects.values()) fx.controller.abort();
+      for (const fx of activeEffects.values()) {
+        fx.cancelDeadline?.();
+        fx.cancelDeadline = undefined;
+        fx.controller.abort();
+      }
       activeEffects.clear();
       for (const r of activeResources.values()) teardownResource(r);
       activeResources.clear();

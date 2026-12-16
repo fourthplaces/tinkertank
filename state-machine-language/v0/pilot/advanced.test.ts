@@ -1093,3 +1093,160 @@ test('pilot/gen/*.gen.ts matches current release machine compiler output byte-fo
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('effect deadlineMs aborts hung queue_by effect via ClockPort, emits fail, ignores late resolve, and drains next item; stay emitPub publishes on bus; useMachineView selector works', async () => {
+  const clock = createFakeClock();
+  const group = createMachineGroup({ clock });
+  const busEvents: Array<{ fact: string; payload: Record<string, unknown> }> = [];
+  group.bus.subscribe((fact, payload) => busEvents.push({ fact, payload }));
+
+  const seenCalls: Array<{ id: string; signal: AbortSignal }> = [];
+  let lateResolveFirst: (() => void) | null = null;
+  const fails: Array<{ id: string; err: string }> = [];
+
+  const rt = createContextRuntime(
+    {
+      name: 'deadlineDemo',
+      layer: 'domain',
+      inFacts: ['send'],
+      pubFacts: ['sent', 'timedOut'],
+      machines: [
+        {
+          name: 'm',
+          ephemeral: false,
+          eachKey: null,
+          initialState: 'active',
+          dataDefaults: () => ({ okCount: 0, failCount: 0 }),
+          properties: [],
+          rootTransitions: [],
+          states: {
+            active: {
+              path: 'active',
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                {
+                  events: ['send'],
+                  targets: ['stay'],
+                  emitPubs: [{ target: 'stay', fact: 'sent', args: ['id'] }],
+                  autoBind: { target: 'stay', args: [] },
+                },
+                {
+                  events: ['doSend.ok'],
+                  targets: [],
+                  emitPubs: [],
+                },
+                {
+                  events: ['doSend.fail'],
+                  targets: ['stay'],
+                  emitPubs: [{ target: 'stay', fact: 'timedOut', args: ['err'] }],
+                  autoBind: { target: 'stay', args: [] },
+                },
+              ],
+            },
+          },
+        },
+      ],
+      effects: [
+        {
+          name: 'doSend',
+          inMachine: null,
+          inState: null,
+          concurrency: { kind: 'queue_by', key: 'id' },
+          deadlineMs: 50,
+          uses: ['net'],
+          triggers: ['send'],
+          okFields: ['id'],
+          failFields: ['err'],
+          emits: [],
+        },
+      ],
+      resources: [],
+      views: [
+        { name: 'ui', isPub: true, reads: [{ kind: 'local', machine: 'm', state: null }] },
+      ],
+    },
+    {
+      group,
+      ports: { net: {} },
+      pure: {
+        m: {
+          active: {
+            'doSend.ok'(_st: unknown, _ev: unknown, data: Record<string, unknown>) {
+              data.okCount = (data.okCount as number) + 1;
+            },
+            'doSend.fail'(_st: unknown, ev: { err: string }, next: { stay: () => unknown }, data: Record<string, unknown>) {
+              data.failCount = (data.failCount as number) + 1;
+              fails.push({ id: 'k1', err: ev.err });
+              return next.stay();
+            },
+          },
+        },
+        views: {
+          ui(_st: unknown, data: Record<string, unknown>) {
+            return { okCount: data.okCount as number, failCount: data.failCount as number };
+          },
+        },
+      },
+      io: {
+        effects: {
+          async doSend(input: { id: string; tag: string }, ctx: { signal: AbortSignal; ok: (id: string) => unknown }) {
+            seenCalls.push({ id: input.tag, signal: ctx.signal });
+            if (seenCalls.length === 1) {
+              await new Promise<void>((resolve) => {
+                lateResolveFirst = resolve;
+              });
+            }
+            return ctx.ok(input.id);
+          },
+        },
+      },
+    },
+  );
+
+  // Enqueue two calls on the SAME queue_by key; first hangs until deadline
+  rt.dispatch('send', { id: 'k1', tag: 'first' });
+  rt.dispatch('send', { id: 'k1', tag: 'second' });
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].signal.aborted, false);
+  assert.deepEqual(
+    busEvents.filter((b) => b.fact === 'deadlineDemo/sent'),
+    [
+      { fact: 'deadlineDemo/sent', payload: { id: 'k1' } },
+      { fact: 'deadlineDemo/sent', payload: { id: 'k1' } },
+    ],
+    '-> stay emit pub must publish on ContextBus without leaving state',
+  );
+
+  // Advance FakeClock past 50ms deadline -> aborts first, emits fail + timedOut pub, drains second!
+  clock.advance(50);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(seenCalls[0].signal.aborted, true, 'deadline must abort hung effect signal');
+  assert.equal(seenCalls.length, 2, 'deadline expiry must immediately drain queued second call');
+  assert.equal(seenCalls[1].signal.aborted, false);
+  assert.equal(fails.length, 1);
+  assert.match(fails[0].err, /timed out after 50ms/);
+  assert.equal(busEvents.filter((b) => b.fact === 'deadlineDemo/timedOut').length, 1);
+
+  // Late resolution of first hung promise MUST be ignored (no double okCount!)
+  lateResolveFirst?.();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const { useMachineView } = createMachineReactHooks((_sub, getSnap) => getSnap());
+  const viewCtx = {
+    subscribeView: rt.subscribeView,
+    views: { ui: () => rt.evalView('ui') as { okCount: number; failCount: number } },
+  };
+  assert.equal(useMachineView(viewCtx, 'ui', (v) => v.okCount), 1);
+  assert.equal(useMachineView(viewCtx, 'ui', (v) => v.failCount), 1);
+  rt.dispose();
+});
