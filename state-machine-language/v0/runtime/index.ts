@@ -251,6 +251,7 @@ interface ActiveEffect {
   activationId: number;
   controller: AbortController;
   concKey: string;
+  settled?: boolean;
 }
 
 interface ActiveResource {
@@ -1251,6 +1252,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     } else if (conc.kind === 'leading' || conc.kind === 'leading_by') {
       for (const fx of activeEffects.values()) {
         if (
+          !fx.settled &&
           fx.effectName === emeta.name &&
           fx.machineName === machineName &&
           fx.instanceKey === instKey &&
@@ -1264,6 +1266,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       const qKey = JSON.stringify([machineName, instKey, scopeState ?? '', actId, emeta.name, concKey]);
       const busy = Array.from(activeEffects.values()).some(
         (fx) =>
+          !fx.settled &&
           fx.effectName === emeta.name &&
           fx.machineName === machineName &&
           fx.instanceKey === instKey &&
@@ -1361,7 +1364,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     void Promise.resolve(started)
       .then(
         (raw) => {
-          if (!activeEffects.has(launchId) || disposed) return;
+          const fx = activeEffects.get(launchId);
+          if (!fx || disposed) return;
+          fx.settled = true;
           const res = isPlainObject(raw) ? (raw as unknown as EffectResult) : null;
           if (res && res.__effect !== emeta.name) {
             throw new Error(`[${spec.name}] Effect '${emeta.name}' returned foreign result from '${res.__effect}'`);
@@ -1375,7 +1380,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           enqueue(evName, payload, { launchId });
         },
         (err) => {
-          if (!activeEffects.has(launchId) || disposed) return;
+          const fx = activeEffects.get(launchId);
+          if (!fx || disposed) return;
+          fx.settled = true;
           const msg = err instanceof Error ? err.message : String(err);
           const payload = packArgs(emeta.failFields, [msg]);
           if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
