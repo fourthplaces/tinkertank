@@ -1523,20 +1523,20 @@ mod tests {
             context demo (layer: domain, reaches: [net]) {
               in send(id: string, msg: string)
               pub fact sent(id: string)
-              pub fact failed(id: string)
+              pub fact failed(err: string)
               machine m {
                 states initial active {
                   active {
                     on send -> stay emit pub sent(id)
                     on doSend.ok -> stay
-                    on doSend.fail -> stay emit pub failed(id)
+                    on doSend.fail -> stay emit pub failed(err)
                   }
                 }
               }
               effect doSend (concurrency: queue_by id, deadline: 30s, uses: [net]) {
                 on send
                 ok (id: string)
-                fail (id: string, err: string)
+                fail (err: string)
               }
             }
         "#;
@@ -1556,6 +1556,25 @@ mod tests {
         assert!(
             zdiags.iter().any(|d| d.message.contains("deadline must be greater than 0ms")),
             "0ms deadline must be rejected: {zdiags:?}"
+        );
+
+        let multi_fail = valid_src.replace("fail (err: string)", "fail (id: string, err: string)");
+        let FileAst::Context(mctx) = parser::parse_file(&multi_fail).unwrap() else { panic!() };
+        let mdiags = checker::check_all(None, &[], &[mctx]);
+        assert!(
+            mdiags.iter().any(|d| d.message.contains("with deadline must declare either empty `fail` or a single string")),
+            "multi-field fail with deadline must be rejected: {mdiags:?}"
+        );
+
+        let non_str_fail = valid_src
+            .replace("pub fact failed(err: string)", "pub fact failed(code: u64)")
+            .replace("on doSend.fail -> stay emit pub failed(err)", "on doSend.fail -> stay emit pub failed(code)")
+            .replace("fail (err: string)", "fail (code: u64)");
+        let FileAst::Context(nctx) = parser::parse_file(&non_str_fail).unwrap() else { panic!() };
+        let ndiags = checker::check_all(None, &[], &[nctx]);
+        assert!(
+            ndiags.iter().any(|d| d.message.contains("with deadline must declare either empty `fail` or a single string")),
+            "non-string fail with deadline must be rejected: {ndiags:?}"
         );
 
         let dead_pub = r#"

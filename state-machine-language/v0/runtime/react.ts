@@ -78,7 +78,21 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
   ): TSelected {
     const getView = ctx.views[viewName] as () => ViewReturn<TViews, TKey>;
     const subscribe = getStableViewSubscribe(ctx, viewName);
-    const getSelected = selector ? () => selector(getView()) : (getView as () => TSelected);
+    let hasCached = false;
+    let cachedRaw: ViewReturn<TViews, TKey> | undefined;
+    let cachedSelected!: TSelected;
+    const getSelected = selector
+      ? () => {
+          const raw = getView();
+          if (hasCached && Object.is(raw, cachedRaw)) {
+            return cachedSelected;
+          }
+          cachedRaw = raw;
+          cachedSelected = selector(raw);
+          hasCached = true;
+          return cachedSelected;
+        }
+      : (getView as () => TSelected);
     return useSyncExternalStore(subscribe, getSelected, getSelected);
   }
 

@@ -1252,6 +1252,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           fx.activationId === actId
         ) {
           activeEffects.delete(lid);
+          fx.cancelDeadline?.();
+          fx.cancelDeadline = undefined;
           fx.controller.abort();
         }
       }
@@ -1363,9 +1365,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         fx.settled = true;
         fx.cancelDeadline = undefined;
         fx.controller.abort();
-        const payload = packArgs(emeta.failFields, [
-          `effect '${emeta.name}' timed out after ${deadlineMs}ms`,
-        ]);
+        const payload =
+          emeta.failFields.length > 0
+            ? packArgs(emeta.failFields, [
+                `effect '${emeta.name}' timed out after ${deadlineMs}ms`,
+              ])
+            : {};
         if (eachKeyField && instKey !== '__singleton__') payload[eachKeyField] = instKey;
         try {
           enqueue(`${emeta.name}.fail`, payload, { launchId });
@@ -1827,7 +1832,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
           if (ep) {
             const p: Record<string, unknown> = {};
-            for (const a of ep.args) p[a] = payload[a] ?? prevProjected[a] ?? data[a];
+            for (const a of ep.args) {
+              p[a] = Object.prototype.hasOwnProperty.call(payload, a)
+                ? payload[a]
+                : Object.prototype.hasOwnProperty.call(prevProjected, a)
+                  ? prevProjected[a]
+                  : data[a];
+            }
             if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
               p[mspec.eachKey] = inst.instanceKey;
             }
@@ -1845,7 +1856,13 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           if (ep) {
             const curProjected = projectState(inst);
             const p: Record<string, unknown> = {};
-            for (const a of ep.args) p[a] = payload[a] ?? curProjected[a] ?? data[a];
+            for (const a of ep.args) {
+              p[a] = Object.prototype.hasOwnProperty.call(payload, a)
+                ? payload[a]
+                : Object.prototype.hasOwnProperty.call(curProjected, a)
+                  ? curProjected[a]
+                  : data[a];
+            }
             if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
               p[mspec.eachKey] = inst.instanceKey;
             }

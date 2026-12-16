@@ -1158,7 +1158,7 @@ test('effect deadlineMs aborts hung queue_by effect via ClockPort, emits fail, i
           name: 'doSend',
           inMachine: null,
           inState: null,
-          concurrency: { kind: 'queue_by', key: 'id' },
+          concurrency: { kind: 'queue_by', field: 'id' },
           deadlineMs: 50,
           uses: ['net'],
           triggers: ['send'],
@@ -1241,12 +1241,139 @@ test('effect deadlineMs aborts hung queue_by effect via ClockPort, emits fail, i
   await Promise.resolve();
   await Promise.resolve();
 
-  const { useMachineView } = createMachineReactHooks((_sub, getSnap) => getSnap());
+  let capturedGetSnap: (() => unknown) | null = null;
+  const { useMachineView } = createMachineReactHooks((_sub, getSnap) => {
+    capturedGetSnap = getSnap;
+    return getSnap();
+  });
   const viewCtx = {
     subscribeView: rt.subscribeView,
     views: { ui: () => rt.evalView('ui') as { okCount: number; failCount: number } },
   };
   assert.equal(useMachineView(viewCtx, 'ui', (v) => v.okCount), 1);
   assert.equal(useMachineView(viewCtx, 'ui', (v) => v.failCount), 1);
+
+  // Object-returning selector MUST preserve Object.is snapshot stability across consecutive getSnapshot reads
+  const objSnap1 = useMachineView(viewCtx, 'ui', (v) => ({ total: v.okCount + v.failCount }));
+  assert.ok(capturedGetSnap);
+  const objSnap2 = (capturedGetSnap as () => unknown)();
+  assert.equal(Object.is(objSnap1, objSnap2), true, 'object selector must return identical snapshot when view unchanged');
   rt.dispose();
+});
+
+test('latest deadline replacement cancels superseded timer and stay emit pub preserves explicit null', () => {
+  const baseClock = createFakeClock();
+  let pendingTimers = 0;
+  const countingClock = {
+    now: () => baseClock.now(),
+    setTimeout(fn: () => void, ms: number) {
+      pendingTimers += 1;
+      let active = true;
+      const cancel = baseClock.setTimeout(() => {
+        if (!active) return;
+        active = false;
+        pendingTimers -= 1;
+        fn();
+      }, ms);
+      return () => {
+        if (!active) return;
+        active = false;
+        pendingTimers -= 1;
+        cancel();
+      };
+    },
+  };
+  const group = createMachineGroup({ clock: countingClock });
+  const busEvents: Array<{ fact: string; payload: Record<string, unknown> }> = [];
+  group.bus.subscribe((fact, payload) => busEvents.push({ fact, payload }));
+
+  const rt = createContextRuntime(
+    {
+      name: 'latestNullDemo',
+      layer: 'domain',
+      allow: [],
+      inFacts: ['ping', 'clear'],
+      pubFacts: ['cleared'],
+      machines: [
+        {
+          name: 'm',
+          ephemeral: false,
+          eachKey: null,
+          initialState: 'active',
+          dataDefaults: () => ({ value: 'stale' }),
+          properties: [],
+          rootTransitions: [],
+          states: {
+            active: {
+              path: 'active',
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                {
+                  events: ['clear'],
+                  targets: ['stay'],
+                  emitPubs: [{ target: 'stay', fact: 'cleared', args: ['value'] }],
+                  autoBind: { target: 'stay', args: [] },
+                },
+                { events: ['ping'], targets: [], emitPubs: [] },
+                { events: ['work.ok', 'work.fail'], targets: [], emitPubs: [] },
+              ],
+            },
+          },
+        },
+      ],
+      effects: [
+        {
+          name: 'work',
+          inMachine: null,
+          inState: null,
+          concurrency: { kind: 'latest' },
+          deadlineMs: 100,
+          uses: ['net'],
+          triggers: ['ping'],
+          okFields: [],
+          failFields: ['err'],
+          emits: [],
+        },
+      ],
+      resources: [],
+      views: [],
+    },
+    {
+      group,
+      ports: { net: {} },
+      pure: { m: { active: {} } },
+      io: {
+        effects: {
+          async work() {
+            await new Promise(() => {});
+            return { __effect: 'work', __kind: 'ok', args: [] };
+          },
+        },
+      },
+    },
+  );
+
+  // Two rapid `latest` launches must cancel the first deadline timer cleanly
+  rt.dispatch('ping', {});
+  assert.equal(pendingTimers, 1);
+  rt.dispatch('ping', {});
+  assert.equal(pendingTimers, 1, 'latest replacement must cancel superseded deadline timer');
+
+  // Explicit `null` in event payload must NOT fall back to stale data.value ("stale")
+  rt.dispatch('clear', { value: null });
+  assert.deepEqual(
+    busEvents.filter((e) => e.fact === 'latestNullDemo/cleared'),
+    [{ fact: 'latestNullDemo/cleared', payload: { value: null } }],
+    'stay emit pub must preserve explicit null payload instead of falling back to stale data',
+  );
+
+  rt.dispose();
+  assert.equal(pendingTimers, 0, 'dispose must leave zero pending deadline timers');
 });

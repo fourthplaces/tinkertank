@@ -596,6 +596,21 @@ fn check_context(
                     format!("effect '{}' deadline must be greater than 0ms", eff.name),
                 ));
             }
+            let valid_fail_sig = match eff.fail_fields.as_slice() {
+                [] => true,
+                [only] => matches!(&only.ty, TypeRef::Primitive(p) if p == "string"),
+                _ => false,
+            };
+            if !valid_fail_sig {
+                diags.push(err(
+                    c,
+                    eff.span,
+                    format!(
+                        "effect '{}' with deadline must declare either empty `fail` or a single string `fail(reason: string)`",
+                        eff.name
+                    ),
+                ));
+            }
         }
         for tr in &eff.triggers {
             match tr {
