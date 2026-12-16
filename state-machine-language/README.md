@@ -1,30 +1,26 @@
 # State Machine Language (`.machine`)
 
-> **Status:** Working v0 compiler & runtime in [`./v0`](./v0) — TypeScript + Rust emitters, closed-world static guard, and zero-boilerplate anti-vacuity chaos fuzzer. End-to-end tested on Mothership (14 FE contexts + 1 zero-I/O Rust BE HSM).  
+## The Problem Being Solved
+
+**Preventing LLM state & async hallucinations — and making AI-authored software mechanically trustworthy without reading every line of imperative glue.**
+
+AI coding agents are great at writing small, local functions and I/O calls, and **terrible** at keeping multi-file stateful lifecycles straight as an app grows. In real apps, 90% of subtle bugs don't live inside isolated leaf libraries — they live in the **stateful connective tissue** between them:
+- Forgotten `clearTimeout` / `AbortController` cancellations when switching workspaces, tabs, or accounts.
+- Race conditions on rapid clicks or overlapping requests (late response A overwriting newer state B).
+- Hidden closure state (`let inFlight`, `seq += 1`, scattered `useState` flags) and half-reset state objects.
+- Silent `as any`, `catch {}`, or ambient `fetch`/`setTimeout` leaks that bypass architectural boundaries.
+- Weak or tautological tests (`() => true`, or timeout/retry paths never actually exercised).
+
+`.machine` turns that connective tissue into a small (~30–80 line), compiled, launch-fenced contract: open one `.machine` file and **know** — enforced by compiler, runtime fencing, and anti-vacuity chaos fuzzing — every legal state, timer, concurrency rule, cancellation scope, and cross-domain wire.
+
+> **Status:** Working v0 compiler & runtime in [`./v0`](./v0) — TypeScript + Rust emitters, closed-world static guard (`machine check --dir`), and zero-boilerplate anti-vacuity chaos fuzzer. Proven end-to-end on Mothership (14 FE contexts + 1 zero-I/O Rust BE HSM).  
 > **Companion to:** Paperclip (`.pc`) — `.pc` is the compiled visual blueprint; `.machine` is the compiled state, timing, and async-wiring blueprint.
 
 ---
 
-## 1. The Problem This Solves
+## 1. Where `.machine` Fits (Clear 3-Layer Boundary)
 
-**AI coding agents are great at local, isolated functions — and terrible at stateful orchestration.**
-
-As an AI-authored app grows, bugs rarely hide inside pure leaf libraries. They hide in the **stateful connective tissue** between them:
-- Forgotten `clearTimeout` / `AbortController` cancellations when a user switches workspaces, tabs, or accounts.
-- Race conditions on rapid clicks or overlapping requests (stale response A overwriting newer state B).
-- Silent `as any`, `catch {}`, or ambient `fetch`/`setTimeout` leaks that quietly bypass architectural boundaries.
-- Half-reset state objects (20 fields reset in one reducer, 19 in another).
-- Weak or tautological tests (`() => true`, or boundary conditions that are never actually exercised).
-
-When you aren't reading every line of AI-generated code, **you shouldn't have to "sense bugs from the outside."**
-
-`.machine` solves for **mechanical trust**: you can open a single ~50-line `.machine` file and *know* — enforced by compiler, runtime fencing, and automated chaos fuzzing — every legal state, every timer, every concurrency rule, every cancellation scope, and every cross-domain wire in that subsystem.
-
----
-
-## 2. Where `.machine` Fits (Clear 3-Layer Boundary)
-
-`.machine` is the **connective tissue** for application code — not a replacement for leaf libraries, organs, UI frameworks, or databases:
+`.machine` is the **connective tissue** for application code — not a replacement for leaf libraries, encapsulated organs, UI frameworks, or databases:
 
 ```text
   3. SHELL / VIEW (top)           ← Pure rendering & wire edge (zero domain state, zero fetch/timers)
@@ -33,9 +29,9 @@ When you aren't reading every line of AI-generated code, **you shouldn't have to
 
   ═══════════════════════════════════════════════════════════════════════════
   2. CONNECTIVE TISSUE            ← `.machine` + `*.pure.*` SITS RIGHT HERE
-     • Owns 100% of stateful lifecycles, timers, debouncers, pollers,
-       concurrency (`latest` / `leading` / `queue_by`), cancellation,
-       launch-fencing, cross-domain `pub fact` wiring, and read-only `views`.
+     • Owns 100% of discrete state (both domain lifecycles AND UI widgets),
+       timers, debouncers, pollers, concurrency (`latest` / `leading` / `queue_by`),
+       cancellation, launch-fencing, cross-domain `pub fact` wiring, and `views`.
      • Shared `types.machine` compiles identical types to both TS & Rust.
   ═══════════════════════════════════════════════════════════════════════════
 
@@ -45,13 +41,68 @@ When you aren't reading every line of AI-generated code, **you shouldn't have to
      • Pure stateless algorithms: force layout, markdown parsing, diffing, color math
 ```
 
-### Key Architectural Rules (No Gray Zones)
-- **Organs stay encapsulated:** To an outer app's `.machine`, an organ like `scout` is a single capability (`uses: [scout]`) invoked as an `effect` or `resource`. Inside its own boundary, `scout` freely makes HTTP/LLM/DB calls (and can optionally use its own private `.machine` internally).
+### Core Rules (No Gray Zones)
+- **Zero hidden state — all discrete state is exposed:** Every piece of discrete application *and* UI-widget state (from a backend turn's 15-minute timeout down to a dropdown's open/highlighted/500ms-typeahead state or a tooltip's warm-group timer) lives in `.machine` and is inspectable via `getSnapshot()` / `views.*`. The only things left outside `.machine` are browser-owned DOM physics (`getBoundingClientRect`, `scrollTop`, 120fps drag pixels, native `<input>` IME caret) and encapsulated organs behind their own port door.
+- **Organs stay encapsulated:** To an outer app's `.machine`, an organ like `scout` is a single capability (`uses: [scout]`) invoked as an `effect` or `resource`. Inside its own door, `scout` freely makes HTTP/LLM/DB calls (and can optionally use its own private `.machine` internally).
 - **No loose HTTP/timers in app code:** Inside the running app, HTTP requests and timers are declared inside a domain's `.machine` (even a 1-shot mutation is just a 4-line `effect` inside the domain's existing context — no extra states required).
-- **Cohesive domain contexts, one source of truth:** Put one `.machine` context per bounded domain (not a separate 4-file context per lone timer), and let UI components read memoized `views.*` directly via `useSyncExternalStore` instead of mirroring state in a second store.
+- **Cohesive domain contexts, one source of truth:** One `.machine` context per bounded domain (never a 4-file micro-context per lone timer), with UI reading memoized `views.*` directly via `useSyncExternalStore` rather than mirroring state in a second store.
 - **Same process vs. across the network (FE ↔ BE, BE ↔ BE):**
   - Same process: synchronous `ContextBus` (`pub fact` → `on otherCtx.fact`).
-  - Across a network: shared `types.machine` structs/enums + explicit `resource` / `effect` boundary over a thin transport adapter (HTTP, SSE, WebSocket, GraphQL, gRPC, NATS) so disconnects, retries, and timeouts remain explicit states rather than invisible RPC magic.
+  - Across a network: shared `types.machine` structs/enums + explicit `resource` / `effect` boundary over a thin transport adapter (HTTP, SSE, WebSocket, GraphQL, gRPC, NATS) so disconnects, retries, and timeouts stay explicit states.
+
+---
+
+## 2. Example: Zero-Hidden-State UI Dropdown (Same Pattern Everywhere)
+
+Even UI widgets follow the exact same `.machine` contract — zero `useState`, zero `useEffect`, zero hidden `setTimeout`, written **once** in your UI kit ([full working pilot in `v0/pilot/dropdown.machine`](./v0/pilot/dropdown.machine) and [`EXAMPLES.md`](./EXAMPLES.md#5-ui-kit-zero-hidden-state-dropdown-contextsdropdown)):
+
+```text
+context dropdown (layer: base) {
+  struct DropdownView { open: bool, highlighted: i64, query: string }
+
+  in triggerClicked(itemCount: u64)
+  in arrowMoved(delta: i64)
+  in charTyped(ch: string)
+  in itemPicked(index: u64)
+  in dismissed
+
+  pub fact picked(index: u64)
+
+  ephemeral machine menu {
+    states initial closed {
+      closed {
+        on triggerClicked -> open
+      }
+
+      open(itemCount: u64, highlighted: u64 = 0) {
+        initial browsing
+        on triggerClicked -> closed
+        on dismissed      -> closed
+        on arrowMoved
+        on itemPicked     -> closed emit pub picked(index)
+
+        browsing {
+          on charTyped -> typing
+        }
+
+        typing(query: string) {
+          after 500ms  -> browsing
+          on charTyped -> typing
+        }
+      }
+    }
+
+    property "dismissed always closes the dropdown"
+    property "highlighted index always stays within itemCount when open"
+  }
+
+  pub view ui: DropdownView reads menu
+}
+```
+
+- Typing enters `open.typing` and starts a state-scoped `500ms` typeahead reset timer; each keystroke resets it; Escape (`dismissed`) exits `open` and auto-cancels the timer.
+- React / Paperclip renders purely from `useSyncExternalStore(menu.subscribe, menu.views.ui)` and emits `menu.in.*`.
+- Both `property` invariants are automatically chaos-fuzzed and mutation-proven non-vacuous in [`v0/pilot/advanced.test.ts`](./v0/pilot/advanced.test.ts).
 
 ---
 
@@ -66,7 +117,7 @@ When you aren't reading every line of AI-generated code, **you shouldn't have to
    - Monotonic `activationId`, `launchId`, and `handleId` fences: late async replies, cancelled timers, and superseded `latest` requests are dropped before reaching state.
    - Compile-time checks prevent self-cancelling effect deadlocks, orphan events, unconstructible initial states, and cross-context causal cycles.
 3. **Auto-compiled zero-logic edges:**
-   - Single-target transitions whose fields are defaulted or bound by name compile automatically — `*.pure.ts` only contains real branching/data logic (often 8–20 lines).
+   - Single-target transitions whose fields are defaulted or bound by name compile automatically — `*.pure.ts` only contains real branching/data logic.
 4. **Zero-boilerplate chaos fuzzing with anti-vacuity proof (`autoVerifyContext`):**
    - Automatically generates randomized event/timer/effect chaos traces directly from the compiled `.machine` schema.
    - **Mutation-based anti-vacuity guard:** mutates post-transition state and fails if any `property "..."` still returns `true` across all mutations — catching tautologies (`() => true`) and unexercised boundary conditions automatically.
@@ -96,10 +147,10 @@ Requires only `rustc`/`cargo` (zero crate dependencies) and Node 22+ (`--experim
 ```bash
 cd state-machine-language/v0
 
-# 1. Run compiler unit tests (parser, static checker, red-team deadlocks, ts_guard, closed-world lock)
+# 1. Run compiler unit tests (parser, static checker, golden EXAMPLES.md, red-team deadlocks, ts_guard)
 cargo test
 
-# 2. Run pilot replay + advanced HSM/keyed/orthogonal/backoff tests
+# 2. Run pilot replay, HSM, and dropdown chaos-fuzzer tests
 node --experimental-strip-types --test pilot/replay.test.ts pilot/advanced.test.ts
 
 # 3. Build CLI and compile/check a workspace
@@ -120,7 +171,7 @@ Tested end-to-end on Mothership (`experiment/machine-dsl-migration`):
 
 ### Sharp Edges to Seal in `v0.2` Before Broad Adoption
 1. **Required `ports` in `.gen.ts`:** Make declared `reaches: [...]` ports non-optional at compile time (eliminating `if (!net)` runtime checks).
-2. **Seal host-side fat port closures:** Wire a single shared dumb infrastructure port bundle (`http`, `storage`, `clock`) at app boot and ban ad-hoc host closures / raw `fetch` outside `*.io.ts`.
+2. **Seal host-side fat port closures & hidden module state:** Wire one shared dumb infrastructure port bundle (`http`, `storage`, `clock`) at boot, ban ad-hoc host closures / raw `fetch` outside `*.io.ts`, and ban top-level mutable bindings (`let`/`var`/`new Map`/`new Set`) in `*.pure.ts` & `*.io.ts`.
 3. **Centralized `ClockPort` + `dispose()` group:** Inject one clock and one disposal registry at the kernel root.
 4. **Full Rust emitter parity:** Add keyed `each`, orthogonal multi-machine regions, per-edge parent-preserving builders, and emitted `#[cfg(test)] auto_verify` Rust chaos fuzzing.
 5. **Package as a shared tool:** Publish the CLI + TS runtime as a reusable workspace package instead of vendoring `runtime.ts` per repo.
@@ -131,8 +182,8 @@ Tested end-to-end on Mothership (`experiment/machine-dsl-migration`):
 
 | Document | What It Covers |
 | :--- | :--- |
-| **`README.md`** *(this file)* | The problem being solved, 3-layer boundary, mechanical trust guarantees, quickstart, and v0.2 roadmap |
+| **`README.md`** *(this file)* | The problem being solved, 3-layer boundary, dropdown example, mechanical trust guarantees, quickstart, and v0.2 roadmap |
 | **[`GRAMMAR.md`](./GRAMMAR.md)** | Closed EBNF grammar, exact runtime semantics (launch tokens, HSM LCA exit/enter order, timers, static scope rules), generated slots, and CLI commands |
-| **[`EXAMPLES.md`](./EXAMPLES.md)** | Golden parser-verified `.machine` examples (`hubClient`, `airail`, `canvasTool`) |
+| **[`EXAMPLES.md`](./EXAMPLES.md)** | Golden parser-verified `.machine` examples (`hubClient`, `airail`, `canvasTool`, and zero-hidden-state UI-kit `dropdown`) |
 | **[`VISION.md`](./VISION.md)** | Deferred v1+ ideas kept cleanly out of v0: introspectable public `protocol` seams, crash-safe outbox machines, workflow DAGs, topology/scaling hints, and Linear Statechart visual tooling |
 | **[`LANDSCAPE.md`](./LANDSCAPE.md)** | Prior-art comparison (Samek Linear Statecharts, XState, Statig, P, Stateright, Elm/Roc, Encore, `airlock`, `arXiv:2602.07032`, Outlines/XGrammar) |

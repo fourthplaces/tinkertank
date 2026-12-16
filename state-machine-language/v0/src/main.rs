@@ -205,7 +205,7 @@ mod tests {
     fn golden_examples_md_parses_and_checks_cleanly() {
         let md = include_str!("../../EXAMPLES.md");
         let blocks = extract_machine_blocks(md);
-        assert_eq!(blocks.len(), 4, "expected workspace + hubClient + airail + canvasTool blocks in EXAMPLES.md");
+        assert_eq!(blocks.len(), 5, "expected workspace + hubClient + airail + canvasTool + dropdown blocks in EXAMPLES.md");
 
         let mut ws = None;
         let mut ctxs = Vec::new();

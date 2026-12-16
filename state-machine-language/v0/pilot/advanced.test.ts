@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createContextBus, createFakeClock } from '../runtime/index.ts';
+import { autoVerifyContext, createContextBus, createFakeClock } from '../runtime/index.ts';
 import { createAgentRunsContext, defineAgentRunsIo } from './gen/agentRuns.gen.ts';
 import { agentRunsPure } from './gen/agentRuns.pure.ts';
+import { createDropdownContext, DropdownSpec } from './gen/dropdown.gen.ts';
+import { dropdownPure } from './gen/dropdown.pure.ts';
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -120,4 +122,59 @@ test('Gaps #1-#4: Nested HSM LCA + Keyed Multi-Instance + Orthogonal Regions + D
   assert.equal(ctx.views.activeRunCount(), 0);
 
   ctx.dispose();
+});
+
+test('UI Kit Dropdown: keyboard wrap, 500ms typeahead reset, Escape auto-cancel, and chaos fuzzer + anti-vacuity', async () => {
+  const clock = createFakeClock();
+  const bus = createContextBus();
+  const picked: number[] = [];
+  bus.subscribe((fact, p) => {
+    if (fact === 'dropdown/picked') picked.push(p.index as number);
+  });
+
+  const menu = createDropdownContext({ pure: dropdownPure, clock, bus });
+  assert.deepEqual(menu.views.ui(), { open: false, highlighted: -1, query: '' });
+
+  // Open with 3 items & wrap highlight backward: 0 -> 2
+  menu.in.triggerClicked({ itemCount: 3 });
+  assert.deepEqual(menu.views.ui(), { open: true, highlighted: 0, query: '' });
+  menu.in.arrowMoved({ delta: -1 });
+  assert.equal(menu.views.ui().highlighted, 2);
+
+  // Typeahead enters open.typing and resets 500ms timer on each keystroke
+  menu.in.charTyped({ ch: 'c' });
+  clock.advance(400);
+  menu.in.charTyped({ ch: 'l' });
+  assert.equal(menu.getState().menu.state, 'open.typing');
+  assert.equal(menu.views.ui().query, 'cl');
+
+  // 400ms later still typing (timer restarted); at 500ms returns to browsing with empty query
+  clock.advance(400);
+  assert.equal(menu.getState().menu.state, 'open.typing');
+  clock.advance(100);
+  assert.equal(menu.getState().menu.state, 'open.browsing');
+  assert.equal(menu.views.ui().query, '');
+
+  // Pick emits pub fact and closes
+  menu.in.itemPicked({ index: 2 });
+  assert.equal(menu.views.ui().open, false);
+  assert.deepEqual(picked, [2]);
+
+  // Dismissed while typing auto-cancels the 500ms timer cleanly
+  menu.in.triggerClicked({ itemCount: 3 });
+  menu.in.charTyped({ ch: 'g' });
+  menu.in.dismissed();
+  clock.advance(1000);
+  assert.equal(menu.getState().menu.state, 'closed');
+  menu.dispose();
+
+  // Zero-boilerplate chaos fuzzer + anti-vacuity proof
+  const report = await autoVerifyContext(DropdownSpec, dropdownPure, {
+    steps: 600,
+    seed: 42,
+    requiredStates: ['menu.closed', 'menu.open.browsing', 'menu.open.typing'],
+  });
+  for (const [prop, catches] of Object.entries(report.propertyMutationCatches)) {
+    assert.ok(catches >= 1, `dropdown property "${prop}" had 0 mutation catches`);
+  }
 });

@@ -1,0 +1,41 @@
+context dropdown (layer: base) {
+  struct DropdownView { open: bool, highlighted: i64, query: string }
+
+  in triggerClicked(itemCount: u64)
+  in arrowMoved(delta: i64)
+  in charTyped(ch: string)
+  in itemPicked(index: u64)
+  in dismissed
+
+  pub fact picked(index: u64)
+
+  ephemeral machine menu {
+    states initial closed {
+      closed {
+        on triggerClicked -> open
+      }
+
+      open(itemCount: u64, highlighted: u64 = 0) {
+        initial browsing
+        on triggerClicked -> closed
+        on dismissed      -> closed
+        on arrowMoved
+        on itemPicked     -> closed emit pub picked(index)
+
+        browsing {
+          on charTyped -> typing
+        }
+
+        typing(query: string) {
+          after 500ms  -> browsing
+          on charTyped -> typing
+        }
+      }
+    }
+
+    property "dismissed always closes the dropdown"
+    property "highlighted index always stays within itemCount when open"
+  }
+
+  pub view ui: DropdownView reads menu
+}

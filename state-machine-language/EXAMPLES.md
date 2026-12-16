@@ -398,3 +398,137 @@ context canvasTool (layer: domain) {
   }
 }
 ```
+
+---
+
+## 5. UI Kit: Zero-Hidden-State `dropdown` (`contexts/dropdown/`)
+
+Reusable UI widgets (dropdowns, comboboxes, tooltips, modal stacks) follow the exact same `.machine` pattern — zero `useState`, zero `useEffect`, zero hidden `setTimeout`, and full snapshot inspectability + chaos-fuzzing.
+
+### `dropdown.machine`
+```text
+context dropdown (layer: base) {
+  struct DropdownView { open: bool, highlighted: i64, query: string }
+
+  in triggerClicked(itemCount: u64)
+  in arrowMoved(delta: i64)
+  in charTyped(ch: string)
+  in itemPicked(index: u64)
+  in dismissed
+
+  pub fact picked(index: u64)
+
+  ephemeral machine menu {
+    states initial closed {
+      closed {
+        on triggerClicked -> open
+      }
+
+      open(itemCount: u64, highlighted: u64 = 0) {
+        initial browsing
+        on triggerClicked -> closed
+        on dismissed      -> closed
+        on arrowMoved
+        on itemPicked     -> closed emit pub picked(index)
+
+        browsing {
+          on charTyped -> typing
+        }
+
+        typing(query: string) {
+          after 500ms  -> browsing
+          on charTyped -> typing
+        }
+      }
+    }
+
+    property "dismissed always closes the dropdown"
+    property "highlighted index always stays within itemCount when open"
+  }
+
+  pub view ui: DropdownView reads menu
+}
+```
+
+### `dropdown.pure.ts` (zero React, zero DOM, auto-compiled simple edges)
+```ts
+import { defineDropdownPure } from './dropdown.gen';
+
+export const dropdownPure = defineDropdownPure({
+  closed: {
+    triggerClicked: (_s, ev, next) => next.open({ itemCount: ev.itemCount }),
+  },
+  open: {
+    arrowMoved: (s, ev) => {
+      if (s.itemCount === 0) {
+        s.highlighted = 0;
+        return;
+      }
+      const raw = (s.highlighted + ev.delta) % s.itemCount;
+      s.highlighted = raw < 0 ? raw + s.itemCount : raw;
+    },
+  },
+  'open.browsing': {
+    charTyped: (_s, ev, next) => next.typing({ query: ev.ch }),
+  },
+  'open.typing': {
+    charTyped: (s, ev, next) => next.typing({ query: s.query + ev.ch }),
+  },
+  views: {
+    ui: (menu) => ({
+      open: menu.state !== 'closed',
+      highlighted: menu.state === 'closed' ? -1 : menu.highlighted,
+      query: menu.state === 'open.typing' ? menu.query : '',
+    }),
+  },
+  properties: {
+    'dismissed always closes the dropdown': (_b, after, ev) =>
+      ev.type !== 'dismissed' || after.menu.state === 'closed',
+    'highlighted index always stays within itemCount when open': (_b, after) =>
+      after.menu.state === 'closed' ||
+      after.menu.itemCount === 0 ||
+      after.menu.highlighted < after.menu.itemCount,
+  },
+});
+```
+
+### Pure React / Paperclip View (zero `useState`, zero `useEffect`, zero `setTimeout`)
+```tsx
+export function EngineDropdown({ items }: Props) {
+  const ui = useSyncExternalStore(engineMenu.subscribe, engineMenu.views.ui);
+
+  return (
+    <div>
+      <button onClick={() => engineMenu.in.triggerClicked({ itemCount: items.length })}>
+        Select Engine
+      </button>
+
+      {ui.open && (
+        <ul
+          role="listbox"
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') engineMenu.in.arrowMoved({ delta: 1 });
+            else if (e.key === 'ArrowUp') engineMenu.in.arrowMoved({ delta: -1 });
+            else if (e.key === 'Escape') engineMenu.in.dismissed();
+            else if (e.key === 'Enter' && ui.highlighted >= 0) {
+              engineMenu.in.itemPicked({ index: ui.highlighted });
+            } else if (e.key.length === 1) {
+              engineMenu.in.charTyped({ ch: e.key });
+            }
+          }}
+        >
+          {items.map((item, i) => (
+            <li
+              key={item.id}
+              data-highlighted={i === ui.highlighted}
+              onClick={() => engineMenu.in.itemPicked({ index: i })}
+            >
+              {item.label}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+```
