@@ -1381,4 +1381,78 @@ mod tests {
         let bad_diags = checker::check_protocols(&[bad], &[]);
         assert!(bad_diags.iter().any(|d| d.message.contains("unknown protocol state 'nowhere'")), "got: {bad_diags:?}");
     }
+
+    #[test]
+    fn deterministic_pure_kernels_parse_check_emit_and_ts_guard() {
+        let src = r#"
+            context selection (layer: core, kernels: [designerCore]) {
+              struct SelectView { activeId: string? }
+              in clicked(id: string)
+              machine sel {
+                data { activeId: string? = null }
+                states initial idle {
+                  idle {
+                    on clicked
+                  }
+                }
+              }
+              pub view ui: SelectView reads sel
+            }
+        "#;
+        let FileAst::Context(ctx) = parser::parse_file(src).expect("parse kernels") else { panic!() };
+        assert_eq!(ctx.kernels, vec!["designerCore"]);
+        let diags = checker::check_all(None, &[], &[ctx.clone()]);
+        assert!(diags.is_empty(), "valid kernels must check cleanly: {diags:?}");
+
+        let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "../runtime");
+        assert!(ts.contains("export interface SelectionKernels {\n  readonly designerCore: unknown;\n}"), "{ts}");
+        assert!(ts.contains("export interface SelectionPureContract<TKernels extends SelectionKernels = SelectionKernels>"), "{ts}");
+        assert!(ts.contains(", kernels: TKernels) => void;"), "{ts}");
+        assert!(ts.contains("readonly ui: (state: SelectionSelState, data: SelectionSelData, kernels: TKernels) => SelectView;"), "{ts}");
+        assert!(ts.contains("export function defineSelectionPure<TKernels extends SelectionKernels = SelectionKernels>"), "{ts}");
+        assert!(ts.contains("readonly kernels: TKernels;"), "{ts}");
+        assert!(ts_guard::check_ts_source("selection.gen.ts", "selection", ts_guard::FileRole::Gen, &ts).is_empty());
+
+        // `*.pure.ts` may `import type` kernel interfaces, but NEVER runtime value imports or node:* types
+        let ok_pure = r#"
+            import type { DesignerCore } from '../../app/designerCore.ts';
+            import { defineSelectionPure } from './selection.gen.ts';
+            export const selectionPure = defineSelectionPure<{ readonly designerCore: DesignerCore }>({
+              idle: {
+                clicked(_st, ev, data, kernels) {
+                  data.activeId = kernels.designerCore.pick(ev.id);
+                },
+              },
+              views: {
+                ui: (_st, data) => ({ activeId: data.activeId }),
+              },
+            });
+        "#;
+        let ok_v = ts_guard::check_ts_source("selection.pure.ts", "selection", ts_guard::FileRole::Pure, ok_pure);
+        assert!(ok_v.is_empty(), "type-only kernel import must pass ts-guard, got: {ok_v:?}");
+
+        let bad_pure = r#"
+            import { sneak } from '../../app/designerCore.ts';
+            export const x = sneak();
+        "#;
+        let bad_v = ts_guard::check_ts_source("selection.pure.ts", "selection", ts_guard::FileRole::Pure, bad_pure);
+        assert!(!bad_v.is_empty(), "runtime value import in pure.ts must remain forbidden");
+
+        let bad_node_type = r#"
+            import type { ReadStream } from 'node:fs';
+            export type T = ReadStream;
+        "#;
+        let bad_nv = ts_guard::check_ts_source("selection.pure.ts", "selection", ts_guard::FileRole::Pure, bad_node_type);
+        assert!(!bad_nv.is_empty(), "node:* type import in pure.ts must remain forbidden");
+
+        // Reject duplicate kernel names
+        let dup_src = r#"
+            context dup (layer: core, kernels: [math, math]) {
+              machine m { states initial idle { idle {} } }
+            }
+        "#;
+        let FileAst::Context(dup_ctx) = parser::parse_file(dup_src).unwrap() else { panic!() };
+        let dup_diags = checker::check_all(None, &[], &[dup_ctx]);
+        assert!(dup_diags.iter().any(|d| d.message.contains("duplicate kernel 'math'")), "got: {dup_diags:?}");
+    }
 }

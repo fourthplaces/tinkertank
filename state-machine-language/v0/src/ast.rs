@@ -78,6 +78,7 @@ pub struct Context {
     pub layer: String,
     pub allow: Vec<String>,
     pub reaches: Vec<String>,
+    pub kernels: Vec<String>,
     pub types: Vec<TypeDecl>,
     pub in_facts: Vec<FactDecl>,
     pub pub_facts: Vec<FactDecl>,

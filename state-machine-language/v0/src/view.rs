@@ -10,6 +10,9 @@ pub fn render_linear_statechart(ctx: &Context) -> String {
     if !ctx.reaches.is_empty() {
         out.push_str(&format!(", reaches: [{}]", ctx.reaches.join(", ")));
     }
+    if !ctx.kernels.is_empty() {
+        out.push_str(&format!(", kernels: [{}]", ctx.kernels.join(", ")));
+    }
     out.push_str(")\n");
 
     for m in &ctx.machines {

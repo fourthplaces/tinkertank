@@ -264,6 +264,7 @@ impl Parser {
         let mut layer = None;
         let mut allow = Vec::new();
         let mut reaches = Vec::new();
+        let mut kernels = Vec::new();
 
         while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
             let (k, kspan) = self.expect_ident()?;
@@ -281,6 +282,10 @@ impl Parser {
                     self.expect_kind(TokenKind::LBracket)?;
                     reaches = self.parse_ident_list(TokenKind::RBracket)?;
                 }
+                "kernels" => {
+                    self.expect_kind(TokenKind::LBracket)?;
+                    kernels = self.parse_ident_list(TokenKind::RBracket)?;
+                }
                 _ => return Err(format!("{}:{}: unknown context attribute '{k}'", kspan.line, kspan.col)),
             }
             self.eat_kind(TokenKind::Comma);
@@ -295,6 +300,7 @@ impl Parser {
             layer,
             allow,
             reaches,
+            kernels,
             types: Vec::new(),
             in_facts: Vec::new(),
             pub_facts: Vec::new(),

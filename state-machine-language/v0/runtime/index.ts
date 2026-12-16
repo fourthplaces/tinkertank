@@ -63,9 +63,23 @@ export interface ContextBus {
 
 export function createContextBus(): ContextBus {
   const listeners = new Set<(fact: string, payload: Record<string, unknown>) => void>();
+  const queue: Array<{ fact: string; payload: Record<string, unknown> }> = [];
+  let draining = false;
   return {
     publish(fact, payload) {
-      for (const fn of listeners) fn(fact, payload);
+      queue.push({ fact, payload });
+      if (draining) return;
+      draining = true;
+      try {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          for (const fn of Array.from(listeners)) {
+            fn(next.fact, next.payload);
+          }
+        }
+      } finally {
+        draining = false;
+      }
     },
     subscribe(fn) {
       listeners.add(fn);
@@ -463,6 +477,10 @@ export interface MachineGroup {
   readonly names: () => readonly string[];
   /** Number of currently registered contexts. */
   readonly size: () => number;
+  /** Run multiple dispatches atomically: cascading bus publications settle and subscribers flush once at end. */
+  readonly batch: <T>(fn: () => T) => T;
+  /** Internal subscriber deferral hook used by context runtimes participating in a batch. */
+  readonly deferNotify: (fn: () => void) => void;
   /** Subscribe to any committed transition across any machine in this group (DevTools / Inspector). */
   readonly subscribe: (listener: () => void) => () => void;
   /** Dispose every registered machine cleanly in reverse registration order. */
@@ -475,7 +493,7 @@ export function createMachineGroup(opts?: {
   readonly maxTraceEvents?: number;
 }): MachineGroup {
   const clock = opts?.clock ?? realClock;
-  const bus = opts?.bus ?? createContextBus();
+  const rawBus = opts?.bus ?? createContextBus();
   const maxTrace = opts?.maxTraceEvents ?? 200;
   const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
   const listeners = new Set<() => void>();
@@ -483,14 +501,54 @@ export function createMachineGroup(opts?: {
   const flightTrace: FlightTraceEntry[] = [];
   let traceSeq = 0;
   let cachedInspection: Record<string, ContextInspection> | null = null;
+  let batchDepth = 0;
+  const deferredNotifiers = new Set<() => void>();
+  const flushDeferred = () => {
+    while (deferredNotifiers.size > 0) {
+      const toRun = Array.from(deferredNotifiers);
+      deferredNotifiers.clear();
+      for (const fn of toRun) fn();
+    }
+  };
+  const runBatch = <T>(fn: () => T): T => {
+    batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      batchDepth -= 1;
+      if (batchDepth === 0) {
+        flushDeferred();
+      }
+    }
+  };
+  const bus: ContextBus = {
+    publish(fact, payload) {
+      runBatch(() => rawBus.publish(fact, payload));
+    },
+    subscribe(fn) {
+      return rawBus.subscribe(fn);
+    },
+  };
+  const deferNotify = (fn: () => void) => {
+    if (batchDepth > 0) {
+      deferredNotifiers.add(fn);
+      return;
+    }
+    fn();
+  };
+  const notifyGroupListeners = () => {
+    for (const fn of listeners) fn();
+  };
   const notify = () => {
     cachedInspection = null;
-    for (const fn of listeners) fn();
+    deferNotify(notifyGroupListeners);
   };
 
   return {
     clock,
     bus,
+    batch: runBatch,
+    deferNotify,
     register(name, rt) {
       let key = name;
       let idx = 2;
@@ -596,6 +654,7 @@ export function createMachineGroup(opts?: {
 
 export interface RuntimeOptions {
   readonly pure: object;
+  readonly kernels?: Readonly<Record<string, unknown>>;
   readonly io?: object;
   readonly ports?: Readonly<Record<string, unknown>>;
   readonly initialData?: Readonly<Record<string, unknown>>;
@@ -613,7 +672,7 @@ export interface RuntimeInstance {
   /** Subscribe to committed state changes (React 19 `useSyncExternalStore` compatible). */
   subscribe(listener: () => void): () => void;
   /** Subscribe ONLY to changes affecting a specific declared view (O(1) selective invalidation). */
-  subscribeView(viewName: string, listener: () => void): () => void;
+  subscribeView(viewName: string, listener: () => void, opts?: { readonly eager?: boolean }): () => void;
   dispatch(name: string, payload?: Record<string, unknown>): void;
   evalView(name: string): unknown;
   inspect(): ContextInspection;
@@ -626,8 +685,16 @@ export interface RuntimeInstance {
 export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): RuntimeInstance {
   const clock = opts.clock ?? opts.group?.clock ?? realClock;
   const ports: Readonly<Record<string, unknown>> = opts.ports ?? {};
+  const kernels: Readonly<Record<string, unknown>> = opts.kernels ?? {};
   const bus = opts.bus ?? opts.group?.bus ?? createContextBus();
   const pure = asRecord(opts.pure);
+  const scheduleNotify = (fn: () => void) => {
+    if (opts.group) {
+      opts.group.deferNotify(fn);
+    } else {
+      fn();
+    }
+  };
   const io = asRecord(opts.io);
   const enforceProperties = opts.enforceProperties ?? true;
   const hasProperties = enforceProperties && spec.machines.some((m) => m.properties.length > 0);
@@ -822,15 +889,22 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     if (disposed) return;
     queue.push({ type, payload, fence });
     if (draining) return;
-    draining = true;
-    try {
-      while (!disposed && queue.length > 0) {
-        const item = queue.shift()!;
-        if (!isFenceValid(item.fence)) continue;
-        processEvent(item.type, item.payload, item.fence);
+    const drainQueue = () => {
+      draining = true;
+      try {
+        while (!disposed && queue.length > 0) {
+          const item = queue.shift()!;
+          if (!isFenceValid(item.fence)) continue;
+          processEvent(item.type, item.payload, item.fence);
+        }
+      } finally {
+        draining = false;
       }
-    } finally {
-      draining = false;
+    };
+    if (opts.group) {
+      opts.group.batch(drainQueue);
+    } else {
+      drainQueue();
     }
   }
 
@@ -892,6 +966,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   const viewCache = new Map<string, unknown>();
   const viewSubscribers = new Map<string, Set<() => void>>();
+  const eagerViewSubscribers = new Map<string, Set<() => void>>();
   const viewMetaMap = new Map<string, SpecView>();
   const machineToViews = new Map<string, string[]>();
   const crossDepToViews = new Map<string, Map<string, string[]>>(); // targetCtx -> targetView -> localViewNames
@@ -970,7 +1045,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
         }
       }
-      return callFn(fn, readsObj);
+      return callFn(fn, readsObj, kernels);
     }
 
     const mname = vmeta.machine ?? spec.machines[0]?.name;
@@ -984,12 +1059,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       for (const [k, inst] of mInsts.entries()) {
         rec[k] = projectState(inst);
       }
-      return callFn(fn, rec, data);
+      return callFn(fn, rec, data, kernels);
     }
     const inst = mInsts.get('__singleton__');
     if (!inst) return null;
     if (vmeta.state && !activeNodeFor(inst, vmeta.state)) return null;
-    return callFn(fn, projectState(inst), data);
+    return callFn(fn, projectState(inst), data, kernels);
   }
 
   function evalView(viewName: string): unknown {
@@ -1171,14 +1246,23 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   ) {
     for (const emeta of spec.effects) {
       if (!emeta.triggers.includes(triggerKey)) continue;
-      const mname = emeta.inMachine ?? spec.machines[0]?.name ?? null;
       if (specificInst) {
-        if (mname && mname !== specificInst.machineName) continue;
+        if (emeta.inMachine && emeta.inMachine !== specificInst.machineName) continue;
         const actId = isStateActive(specificInst.inst, emeta.inState);
         if (actId === null) continue;
         launchEffect(emeta, evPayload, specificInst.machineName, specificInst.inst, actId);
         continue;
       }
+      let mname = emeta.inMachine;
+      if (!mname && triggerKey.startsWith('enter:')) {
+        const rest = triggerKey.slice('enter:'.length);
+        const dot = rest.indexOf('.');
+        if (dot > 0) {
+          const cand = rest.slice(0, dot);
+          if (machineMap.has(cand)) mname = cand;
+        }
+      }
+      mname = mname ?? spec.machines[0]?.name ?? null;
       if (!mname) continue;
       const mspec = machineMap.get(mname);
       const mInsts = instances.get(mname)!;
@@ -1399,7 +1483,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         for (const hname of smeta.onExitHooks) {
           const hfn = getHandler(mpure.hooks, hname);
           if (hfn) {
-            callFn(hfn, projected, data);
+            callFn(hfn, projected, data, kernels);
             writeBackState(mspec, inst, projected);
           }
         }
@@ -1444,7 +1528,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       for (const hname of smeta.onEnterHooks) {
         const hfn = getHandler(mpure.hooks, hname);
         if (hfn) {
-          callFn(hfn, projected, data);
+          callFn(hfn, projected, data, kernels);
           writeBackState(mspec, inst, projected);
         }
       }
@@ -1464,7 +1548,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         } else {
           const fn = getHandler(mpure.timers, tm.delay.fnName);
           if (fn) {
-            const raw = callFn(fn, projectState(inst), data);
+            const raw = callFn(fn, projectState(inst), data, kernels);
             if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
               ms = raw;
             }
@@ -1571,7 +1655,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       for (const propName of m.properties) {
         const fn = getHandler(mpure.properties, propName);
         if (!fn) continue;
-        const result = callFn(fn, before, after, ev);
+        const result = callFn(fn, before, after, ev, kernels);
         if (result === false) {
           throw new Error(`[${spec.name}] Property violated: "${propName}" on event "${String(ev.type)}"`);
         }
@@ -1659,7 +1743,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const next = makeNextBuilders(timer.targets);
         const projected = projectState(inst);
         const raw = handler
-          ? callFn(handler, projected, stamped, next, data)
+          ? callFn(handler, projected, stamped, next, data, kernels)
           : applySetToDecision(
               resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected),
               timer.set,
@@ -1703,7 +1787,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       if (matched.targets.length === 0) {
         const projected = projectState(inst);
         if (handler) {
-          callFn(handler, projected, stamped, data);
+          callFn(handler, projected, stamped, data, kernels);
           writeBackState(mspec, inst, projected);
         } else if (matched.set && matched.set.length > 0) {
           const dataUpdates: Array<[string, unknown]> = [];
@@ -1726,7 +1810,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const next = makeNextBuilders(matched.targets);
         const projected = projectState(inst);
         const raw = handler
-          ? callFn(handler, projected, stamped, next, data)
+          ? callFn(handler, projected, stamped, next, data, kernels)
           : applySetToDecision(
               resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected),
               matched.set,
@@ -1852,13 +1936,17 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       opts.onEvent(stamped, after);
     }
     for (const vname of dirtyViews) {
+      const esubs = eagerViewSubscribers.get(vname);
+      if (esubs) {
+        for (const fn of esubs) fn();
+      }
       const vsubs = viewSubscribers.get(vname);
       if (vsubs) {
-        for (const fn of vsubs) fn();
+        for (const fn of vsubs) scheduleNotify(fn);
       }
     }
     if (dirtyMachines.size > 0) {
-      for (const fn of subscribers) fn();
+      for (const fn of subscribers) scheduleNotify(fn);
     }
   }
 
@@ -1877,20 +1965,28 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
     const unsubs: Array<() => void> = [];
     for (const [targetView, localViews] of depViews.entries()) {
-      const unsub = targetRt.subscribeView(targetView, () => {
-        if (disposed) return;
-        for (const lv of localViews) {
-          viewCache.delete(lv);
-        }
-        reconcileResources();
-        for (const lv of localViews) {
-          const vsubs = viewSubscribers.get(lv);
-          if (vsubs) {
-            for (const fn of vsubs) fn();
+      const unsub = targetRt.subscribeView(
+        targetView,
+        () => {
+          if (disposed) return;
+          for (const lv of localViews) {
+            viewCache.delete(lv);
           }
-        }
-        for (const fn of subscribers) fn();
-      });
+          reconcileResources();
+          for (const lv of localViews) {
+            const esubs = eagerViewSubscribers.get(lv);
+            if (esubs) {
+              for (const fn of esubs) fn();
+            }
+            const vsubs = viewSubscribers.get(lv);
+            if (vsubs) {
+              for (const fn of vsubs) scheduleNotify(fn);
+            }
+          }
+          for (const fn of subscribers) scheduleNotify(fn);
+        },
+        { eager: true },
+      );
       unsubs.push(unsub);
     }
     attachedCrossContexts.set(targetCtxName, { rt: targetRt, unsubs });
@@ -1902,13 +1998,17 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       reconcileResources();
       for (const localViews of depViews.values()) {
         for (const lv of localViews) {
+          const esubs = eagerViewSubscribers.get(lv);
+          if (esubs) {
+            for (const fn of esubs) fn();
+          }
           const vsubs = viewSubscribers.get(lv);
           if (vsubs) {
-            for (const fn of vsubs) fn();
+            for (const fn of vsubs) scheduleNotify(fn);
           }
         }
       }
-      for (const fn of subscribers) fn();
+      for (const fn of subscribers) scheduleNotify(fn);
     }
   }
 
@@ -1958,16 +2058,17 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         subscribers.delete(listener);
       };
     },
-    subscribeView(viewName: string, listener: () => void) {
-      let set = viewSubscribers.get(viewName);
+    subscribeView(viewName: string, listener: () => void, subOpts?: { readonly eager?: boolean }) {
+      const targetMap = subOpts?.eager ? eagerViewSubscribers : viewSubscribers;
+      let set = targetMap.get(viewName);
       if (!set) {
         set = new Set();
-        viewSubscribers.set(viewName, set);
+        targetMap.set(viewName, set);
       }
       set.add(listener);
       return () => {
         set!.delete(listener);
-        if (set!.size === 0) viewSubscribers.delete(viewName);
+        if (set!.size === 0) targetMap.delete(viewName);
       };
     },
     dispatch(name: string, payload: Record<string, unknown> = {}) {
@@ -2238,6 +2339,7 @@ export interface VerifyContextOptions {
   readonly seed?: number;
   readonly io?: object;
   readonly ports?: Readonly<Record<string, unknown>>;
+  readonly kernels?: Readonly<Record<string, unknown>>;
   readonly step: (
     rng: () => number,
     rt: RuntimeInstance,
@@ -2314,6 +2416,7 @@ export async function verifyContext(
 
   const rt = createContextRuntime(spec, {
     pure,
+    kernels: opts.kernels,
     io: opts.io,
     ports: opts.ports,
     bus,
@@ -2334,7 +2437,7 @@ export async function verifyContext(
             // Once a property has proven sensitive >= 5 times, skip extra mutation clones for speed
             if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
             for (const mutated of mutateSnapshotVariants(after, ev, spec)) {
-              const res = callFn(fn, before, mutated, ev);
+              const res = callFn(fn, before, mutated, ev, opts.kernels ?? {});
               if (res === false) {
                 propertyMutationCatches[propName] = (propertyMutationCatches[propName] ?? 0) + 1;
                 break;
@@ -2350,13 +2453,86 @@ export async function verifyContext(
   prevSnap = rt.getState();
   recordStates(prevSnap);
 
+  const deepStructEqual = (a: unknown, b: unknown, depth = 0): boolean => {
+    if (Object.is(a, b)) return true;
+    if (depth > 8 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (!deepStructEqual(a[i], b[i], depth + 1)) return false;
+      }
+      return true;
+    }
+    if (!isStrictPlainObject(a) || !isStrictPlainObject(b)) return false;
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+      if (!(k in b) || !deepStructEqual(a[k], b[k], depth + 1)) return false;
+    }
+    return true;
+  };
+
+  const verifyKernelViewDeterminism = () => {
+    if (!opts.kernels) return;
+    const snap = rt.getState();
+    const viewsTable = asRecord(pureRec.views);
+    for (const v of spec.views) {
+      if (v.crossViews && v.crossViews.length > 0) continue;
+      const fn = getHandler(viewsTable, v.name);
+      if (!fn) continue;
+      if (v.compound && v.reads) {
+        const readsObj: Record<string, unknown> = {};
+        let ready = true;
+        for (const r of v.reads) {
+          if (r.kind === 'cross') {
+            ready = false;
+            break;
+          }
+          const st = snap[r.machine];
+          const dataKey = spec.machines.length > 1 ? `${r.machine}Data` : 'data';
+          const data = snap[dataKey] ?? {};
+          readsObj[r.machine] = { state: st, data };
+        }
+        if (!ready) continue;
+        const first = callFn(fn, readsObj, opts.kernels);
+        const second = callFn(fn, readsObj, opts.kernels);
+        if (!deepStructEqual(first, second)) {
+          throw new Error(
+            `[machine verify] Non-deterministic kernel view '${v.name}' in '${spec.name}' (returned different outputs on identical snapshot!)`,
+          );
+        }
+      } else {
+        const mname = v.machine ?? spec.machines[0]?.name;
+        if (!mname) continue;
+        const st = snap[mname];
+        if (v.state && (!isPlainObject(st) || (st.state !== v.state && !String(st.state ?? '').startsWith(`${v.state}.`)))) {
+          continue;
+        }
+        const dataKey = spec.machines.length > 1 ? `${mname}Data` : 'data';
+        const data = snap[dataKey] ?? {};
+        const first = callFn(fn, st, data, opts.kernels);
+        const second = callFn(fn, st, data, opts.kernels);
+        if (!deepStructEqual(first, second)) {
+          throw new Error(
+            `[machine verify] Non-deterministic kernel view '${v.name}' in '${spec.name}' (returned different outputs on identical snapshot!)`,
+          );
+        }
+      }
+    }
+  };
+
   try {
     for (let i = 0; i < steps; i++) {
       opts.step(rng, rt, bus, clock);
+      if (opts.kernels && i % 50 === 0) {
+        verifyKernelViewDeterminism();
+      }
       if (i % 5 === 0) {
         await Promise.resolve();
       }
     }
+    if (opts.kernels) verifyKernelViewDeterminism();
     await Promise.resolve();
   } catch (err) {
     rt.dispose();
@@ -2457,6 +2633,7 @@ export interface AutoVerifyOptions {
   readonly seed?: number;
   readonly checkVacuity?: boolean;
   readonly requiredStates?: readonly string[];
+  readonly kernels?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -2537,6 +2714,7 @@ export async function autoVerifyContext(
     seed,
     checkVacuity: opts.checkVacuity ?? true,
     requiredStates: opts.requiredStates,
+    kernels: opts.kernels,
     io: { effects: autoEffects, resources: autoResources },
     step(rng, rt, bus, clock) {
       const r = rng();

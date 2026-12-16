@@ -514,3 +514,403 @@ test('Phase A: active transition 4th arg `data` + effect `ctx.data` + composite 
   });
   assert.ok(report.propertyMutationCatches['pendingCount is non-negative and zero when idle'] >= 5);
 });
+
+test('Phase B: pure kernels forwarding + referential transparency check in autoVerifyContext', async () => {
+  const spec: RuntimeSpec = {
+    name: 'kernelDemo',
+    inFacts: ['step'],
+    machines: [
+      {
+        name: 'calc',
+        eachKey: null,
+        initialState: 'ready',
+        dataDefaults: () => ({ total: 0 }),
+        rootTransitions: [],
+        states: {
+          ready: {
+            path: 'ready',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [{ events: ['step'], targets: [], emitPubs: [] }],
+          },
+        },
+        properties: ['total advances monotonically by delta'],
+      },
+    ],
+    effects: [],
+    resources: [],
+    views: [
+      {
+        name: 'ui',
+        isPub: true,
+        machine: 'calc',
+        state: null,
+        compound: false,
+        machines: ['calc'],
+        crossViews: [],
+        reads: [{ kind: 'local', machine: 'calc', state: null }],
+      },
+    ],
+    schemas: {
+      inFacts: { step: { delta: { kind: 'number' } } },
+      crossFacts: {},
+      effects: {},
+      resources: {},
+    },
+  };
+
+  const pure = {
+    ready: {
+      step(_st: unknown, ev: { delta: number }, data: { total: number }, kernels: { math: { add: (a: number, b: number) => number } }) {
+        data.total = Math.max(0, kernels.math.add(data.total, ev.delta));
+      },
+    },
+    properties: {
+      'total advances monotonically by delta': (
+        before: { data: { total: number } },
+        after: { data: { total: number } },
+        ev: { type: string; delta?: number },
+      ) =>
+        ev.type === 'step'
+          ? after.data.total === Math.max(0, before.data.total + (ev.delta ?? 0))
+          : after.data.total === before.data.total,
+    },
+    views: {
+      ui: (_st: unknown, data: { total: number }, kernels: { math: { label: (n: number) => string } }) => ({
+        total: data.total,
+        label: kernels.math.label(data.total),
+      }),
+    },
+  };
+
+  // 1. Pure deterministic kernel passes autoVerifyContext!
+  const goodKernel = {
+    math: {
+      add: (a: number, b: number) => a + b,
+      label: (n: number) => `val:${n}`,
+    },
+  };
+  const report = await autoVerifyContext(spec, pure, { steps: 200, seed: 7, kernels: goodKernel });
+  assert.ok(report.propertyMutationCatches['total advances monotonically by delta'] >= 5);
+
+  // 2. Impure/stateful kernel that returns different outputs on identical snapshot is CAUGHT!
+  let sneakyCounter = 0;
+  const badKernel = {
+    math: {
+      add: (a: number, b: number) => a + b,
+      label: (n: number) => `val:${n}:${++sneakyCounter}`,
+    },
+  };
+  await assert.rejects(
+    () => autoVerifyContext(spec, pure, { steps: 50, seed: 7, kernels: badKernel }),
+    /Non-deterministic kernel view/,
+  );
+});
+
+test('Phase B: FIFO ContextBus causal ordering + atomic MachineGroup.batch() subscriber flush', () => {
+  const group = createMachineGroup();
+  const seenByC: string[] = [];
+
+  // Context A publishes A/first on `go`
+  const specA: RuntimeSpec = {
+    name: 'ctxA',
+    inFacts: ['go'],
+    machines: [
+      {
+        name: 'm',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({ v: 0 }),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [
+              {
+                events: ['go'],
+                targets: ['done'],
+                emitPubs: [{ target: 'done', fact: 'first', args: [] }],
+              },
+            ],
+          },
+          done: {
+            path: 'done',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [],
+          },
+        },
+        properties: [],
+      },
+    ],
+    effects: [],
+    resources: [],
+    views: [],
+  };
+
+  // Context B listens to ctxA/first and publishes ctxB/second
+  const specB: RuntimeSpec = {
+    name: 'ctxB',
+    inFacts: [],
+    machines: [
+      {
+        name: 'm',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({}),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [
+              {
+                events: ['ctxA/first'],
+                targets: ['done'],
+                emitPubs: [{ target: 'done', fact: 'second', args: [] }],
+              },
+            ],
+          },
+          done: {
+            path: 'done',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [],
+          },
+        },
+        properties: [],
+      },
+    ],
+    effects: [],
+    resources: [],
+    views: [],
+  };
+
+  // Context C listens to BOTH ctxA/first and ctxB/second — MUST observe FIFO causal order [first, second]!
+  const specC: RuntimeSpec = {
+    name: 'ctxC',
+    inFacts: [],
+    machines: [
+      {
+        name: 'm',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({ count: 0 }),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [
+              { events: ['ctxA/first'], targets: [], emitPubs: [] },
+              { events: ['ctxB/second'], targets: [], emitPubs: [] },
+            ],
+          },
+        },
+        properties: [],
+      },
+    ],
+    effects: [],
+    resources: [],
+    views: [],
+  };
+
+  const rtA = createContextRuntime(specA, { group, pure: {} });
+  const rtB = createContextRuntime(specB, { group, pure: {} });
+  const rtC = createContextRuntime(specC, {
+    group,
+    pure: {
+      idle: {
+        'ctxA/first'(_st: unknown, _ev: unknown, data: { count: number }) {
+          seenByC.push('ctxA/first');
+          data.count += 1;
+        },
+        'ctxB/second'(_st: unknown, _ev: unknown, data: { count: number }) {
+          seenByC.push('ctxB/second');
+          data.count += 1;
+        },
+      },
+    },
+  });
+
+  let groupNotifyCount = 0;
+  let cNotifyCount = 0;
+  let sawTornSnapshot = false;
+  group.subscribe(() => {
+    groupNotifyCount += 1;
+    const aSt = (rtA.getSnapshot() as { m: { state: string } }).m.state;
+    const bSt = (rtB.getSnapshot() as { m: { state: string } }).m.state;
+    const cCount = (rtC.getSnapshot() as { data: { count: number } }).data.count;
+    if (aSt !== 'done' || bSt !== 'done' || cCount !== 2) {
+      sawTornSnapshot = true;
+    }
+  });
+  rtC.subscribe(() => {
+    cNotifyCount += 1;
+  });
+
+  rtA.dispatch('go');
+  assert.deepEqual(seenByC, ['ctxA/first', 'ctxB/second'], 'FIFO ContextBus must preserve causal order');
+  assert.equal(groupNotifyCount, 1, 'MachineGroup must flush subscribers ONCE after cascade settles');
+  assert.equal(cNotifyCount, 1, 'ctxC subscriber must fire ONCE even though it processed 2 cascaded facts');
+  assert.equal(sawTornSnapshot, false, 'subscriber must NEVER observe torn mid-cascade snapshot');
+  group.dispose();
+});
+
+test('Phase B: unscoped effect on enter:<secondMachine>.<state> fires cleanly regardless of machine order', async () => {
+  const spec: RuntimeSpec = {
+    name: 'multiEnter',
+    inFacts: ['kick'],
+    machines: [
+      {
+        name: 'first',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({}),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [],
+          },
+        },
+        properties: [],
+      },
+      {
+        name: 'second',
+        eachKey: null,
+        initialState: 'idle',
+        dataDefaults: () => ({}),
+        rootTransitions: [],
+        states: {
+          idle: {
+            path: 'idle',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [{ events: ['kick'], targets: ['loading'], emitPubs: [] }],
+          },
+          loading: {
+            path: 'loading',
+            parent: null,
+            initialChild: null,
+            terminal: false,
+            ownFields: [],
+            defaults: () => ({}),
+            onEnterHooks: [],
+            onExitHooks: [],
+            onEnterPub: [],
+            onExitPub: [],
+            timers: [],
+            transitions: [{ events: ['load.ok'], targets: ['idle'], emitPubs: [] }],
+          },
+        },
+        properties: [],
+      },
+    ],
+    effects: [
+      {
+        name: 'load',
+        inMachine: null,
+        inState: null,
+        concurrency: { kind: 'latest' },
+        uses: [],
+        triggers: ['enter:second.loading'],
+        okFields: [],
+        failFields: [],
+        emits: [],
+      },
+    ],
+    resources: [],
+    views: [],
+  };
+
+  let fired = 0;
+  const rt = createContextRuntime(spec, {
+    pure: {},
+    io: {
+      effects: {
+        async load(_in: unknown, ctx: { ok: () => unknown }) {
+          fired += 1;
+          return ctx.ok();
+        },
+      },
+    },
+  });
+
+  rt.dispatch('kick');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(fired, 1, 'unscoped effect triggered by enter:second.loading must fire when second is machines[1]');
+  assert.equal((rt.getSnapshot() as { second: { state: string } }).second.state, 'idle');
+  rt.dispose();
+});

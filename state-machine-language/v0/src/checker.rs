@@ -44,6 +44,7 @@ pub fn check_protocols(protocols: &[ProtocolDecl], shared_types: &[TypesFile]) -
             layer: String::new(),
             allow: Vec::new(),
             reaches: Vec::new(),
+            kernels: Vec::new(),
             types: Vec::new(),
             in_facts: Vec::new(),
             pub_facts: Vec::new(),
@@ -174,6 +175,7 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
             layer: String::new(),
             allow: Vec::new(),
             reaches: Vec::new(),
+            kernels: Vec::new(),
             types: Vec::new(),
             in_facts: Vec::new(),
             pub_facts: Vec::new(),
@@ -405,6 +407,12 @@ fn check_context(
     diags: &mut Vec<Diagnostic>,
 ) {
     let reaches_set: BTreeSet<&str> = c.reaches.iter().map(|s| s.as_str()).collect();
+    let mut seen_kernels: BTreeSet<&str> = BTreeSet::new();
+    for k in &c.kernels {
+        if !seen_kernels.insert(k.as_str()) {
+            diags.push(err(c, c.span, format!("duplicate kernel '{k}' in context '{}'", c.name)));
+        }
+    }
     let allow_set: BTreeSet<&str> = c.allow.iter().map(|s| s.as_str()).collect();
 
     // Symbol tables for this context (workspace-shared types + context-local types)

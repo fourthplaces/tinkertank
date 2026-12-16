@@ -818,12 +818,21 @@ pub fn emit_ts_context(
     }
     out.push_str("}\n\n");
 
-    // 6. Ports & branded effect results (non-optional capabilities for compile-time port enforcement!)
+    // 6. Ports, deterministic pure kernels & branded effect results (non-optional capabilities!)
     if ctx.reaches.is_empty() {
         out.push_str(&format!("export type {pascal}Ports = Record<string, never>;\n\n"));
     } else {
         out.push_str(&format!("export interface {pascal}Ports {{\n"));
         for cap in &ctx.reaches {
+            out.push_str(&format!("  readonly {cap}: unknown;\n"));
+        }
+        out.push_str("}\n\n");
+    }
+
+    let has_kernels = !ctx.kernels.is_empty();
+    if has_kernels {
+        out.push_str(&format!("export interface {pascal}Kernels {{\n"));
+        for cap in &ctx.kernels {
             out.push_str(&format!("  readonly {cap}: unknown;\n"));
         }
         out.push_str("}\n\n");
@@ -1173,7 +1182,14 @@ pub fn emit_ts_context(
     out.push_str("};\n\n");
 
     // 8. Strict zero-`any` PureContract (flat for 1 machine, namespaced per machine for orthogonal machines!)
-    out.push_str(&format!("export interface {pascal}PureContract {{\n"));
+    let kernel_param = if has_kernels { ", kernels: TKernels" } else { "" };
+    if has_kernels {
+        out.push_str(&format!(
+            "export interface {pascal}PureContract<TKernels extends {pascal}Kernels = {pascal}Kernels> {{\n"
+        ));
+    } else {
+        out.push_str(&format!("export interface {pascal}PureContract {{\n"));
+    }
     if !multi_machine {
         if let Some(m) = ctx.machines.first() {
             let (flat, idx_map, decl_map) = &machine_flats[m.name.as_str()];
@@ -1188,6 +1204,7 @@ pub fn emit_ts_context(
                 &effect_scopes,
                 &resource_scopes,
                 &machine_by_name,
+                kernel_param,
                 "  ",
                 &mut out,
             );
@@ -1207,6 +1224,7 @@ pub fn emit_ts_context(
                 &effect_scopes,
                 &resource_scopes,
                 &machine_by_name,
+                kernel_param,
                 "    ",
                 &mut out,
             );
@@ -1228,7 +1246,7 @@ pub fn emit_ts_context(
                 let is_keyed = machine_by_name.get(mname).is_some_and(|m| m.each_key.is_some());
                 let st_ty = ts_view_state_type(&pascal, &mp, v, is_keyed);
                 out.push_str(&format!(
-                    "    readonly {}: (state: {st_ty}, data: {pascal}{mp}Data) => {};\n",
+                    "    readonly {}: (state: {st_ty}, data: {pascal}{mp}Data{kernel_param}) => {};\n",
                     v.name,
                     ts_type(&v.ret_ty)
                 ));
@@ -1260,7 +1278,7 @@ pub fn emit_ts_context(
                     }
                 }
                 out.push_str(&format!(
-                    "    readonly {}: (reads: {{ {} }}) => {};\n",
+                    "    readonly {}: (reads: {{ {} }}{kernel_param}) => {};\n",
                     v.name,
                     fields.join("; "),
                     ts_type(&v.ret_ty)
@@ -1322,9 +1340,15 @@ pub fn emit_ts_context(
     }
 
     // 10. Factories
-    out.push_str(&format!(
-        "export function define{pascal}Pure(impl: {pascal}PureContract): {pascal}PureContract {{ return impl; }}\n"
-    ));
+    if has_kernels {
+        out.push_str(&format!(
+            "export function define{pascal}Pure<TKernels extends {pascal}Kernels = {pascal}Kernels>(impl: {pascal}PureContract<TKernels>): {pascal}PureContract<TKernels> {{ return impl; }}\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "export function define{pascal}Pure(impl: {pascal}PureContract): {pascal}PureContract {{ return impl; }}\n"
+        ));
+    }
     if has_io {
         out.push_str(&format!(
             "export function define{pascal}Io<TPorts extends {pascal}Ports = {pascal}Ports>(impl: {pascal}IoContract<TPorts>): {pascal}IoContract<TPorts> {{ return impl; }}\n\n"
@@ -1364,27 +1388,47 @@ pub fn emit_ts_context(
     };
 
     let needs_ports = has_io && !ctx.reaches.is_empty();
-    if has_io {
+    let generics = match (has_kernels, has_io) {
+        (true, true) => format!("<TKernels extends {pascal}Kernels = {pascal}Kernels, TPorts extends {pascal}Ports = {pascal}Ports>"),
+        (true, false) => format!("<TKernels extends {pascal}Kernels = {pascal}Kernels>"),
+        (false, true) => format!("<TPorts extends {pascal}Ports = {pascal}Ports>"),
+        (false, false) => String::new(),
+    };
+    let pure_ty = if has_kernels {
+        format!("{pascal}PureContract<TKernels>")
+    } else {
+        format!("{pascal}PureContract")
+    };
+    let kernels_field = if has_kernels {
+        "  readonly kernels: TKernels;\n"
+    } else {
+        ""
+    };
+    let io_and_ports = if has_io {
         let ports_field = if needs_ports {
             "  readonly ports: TPorts;\n"
         } else {
             "  readonly ports?: TPorts;\n"
         };
-        out.push_str(&format!(
-            "export function create{pascal}Context<TPorts extends {pascal}Ports = {pascal}Ports>(opts: {{\n  readonly pure: {pascal}PureContract;\n  readonly io: {pascal}IoContract<TPorts>;\n{ports_field}{initial_data_field}  readonly group?: MachineGroup;\n  readonly bus?: ContextBus;\n  readonly clock?: ClockPort;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
-        ));
+        format!("  readonly io: {pascal}IoContract<TPorts>;\n{ports_field}")
     } else {
-        out.push_str(&format!(
-            "export function create{pascal}Context(opts: {{\n  readonly pure: {pascal}PureContract;\n  readonly io?: {pascal}IoContract;\n  readonly ports?: {pascal}Ports;\n{initial_data_field}  readonly group?: MachineGroup;\n  readonly bus?: ContextBus;\n  readonly clock?: ClockPort;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
-        ));
-    }
+        format!("  readonly io?: {pascal}IoContract;\n  readonly ports?: {pascal}Ports;\n")
+    };
+    out.push_str(&format!(
+        "export function create{pascal}Context{generics}(opts: {{\n  readonly pure: {pure_ty};\n{kernels_field}{io_and_ports}{initial_data_field}  readonly group?: MachineGroup;\n  readonly bus?: ContextBus;\n  readonly clock?: ClockPort;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+    ));
+    let kernels_pass = if has_kernels {
+        "    kernels: opts.kernels as Readonly<Record<string, unknown>>,\n"
+    } else {
+        ""
+    };
     let init_data_pass = if ctx.machines.is_empty() {
         String::new()
     } else {
         "    initialData: opts.initialData as Readonly<Record<string, unknown>> | undefined,\n".into()
     };
     out.push_str(&format!(
-        "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: opts.pure,\n    io: opts.io,\n    ports: opts.ports as Readonly<Record<string, unknown>> | undefined,\n{init_data_pass}    group: opts.group,\n    bus: opts.bus,\n    clock: opts.clock,\n    enforceProperties: opts.enforceProperties,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+        "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: opts.pure,\n{kernels_pass}    io: opts.io,\n    ports: opts.ports as Readonly<Record<string, unknown>> | undefined,\n{init_data_pass}    group: opts.group,\n    bus: opts.bus,\n    clock: opts.clock,\n    enforceProperties: opts.enforceProperties,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
     ));
 
     out.push_str(&format!("  const inApi: {pascal}InApi = Object.freeze({{\n"));
@@ -1436,6 +1480,7 @@ fn emit_machine_pure_fields(
     effect_scopes: &BTreeMap<&str, Option<(String, String)>>,
     resource_scopes: &BTreeMap<&str, Option<(String, String)>>,
     machine_by_name: &BTreeMap<&str, &Machine>,
+    kernel_param: &str,
     indent: &str,
     out: &mut String,
 ) {
@@ -1463,14 +1508,14 @@ fn emit_machine_pure_fields(
                 let ev_ty = ts_event_type(ev, ctx, ctx_map, effect_scopes, resource_scopes, machine_by_name);
                 if t.targets.is_empty() {
                     out.push_str(&format!(
-                        "{indent}  readonly '{}'{opt}: (state: {pascal}{mp}State, ev: {ev_ty}, data: {pascal}{mp}Data) => void;\n",
+                        "{indent}  readonly '{}'{opt}: (state: {pascal}{mp}State, ev: {ev_ty}, data: {pascal}{mp}Data{kernel_param}) => void;\n",
                         ev.display()
                     ));
                 } else {
                     let (next_ty, ret_ty) =
                         ts_next_and_return(pascal, &mp, None, &t.targets, flat, idx_map, decl_map);
                     out.push_str(&format!(
-                        "{indent}  readonly '{}'{opt}: (state: {pascal}{mp}State, ev: {ev_ty}, next: {next_ty}, data: {pascal}{mp}Data) => {ret_ty};\n",
+                        "{indent}  readonly '{}'{opt}: (state: {pascal}{mp}State, ev: {ev_ty}, next: {next_ty}, data: {pascal}{mp}Data{kernel_param}) => {ret_ty};\n",
                         ev.display()
                     ));
                 }
@@ -1528,7 +1573,7 @@ fn emit_machine_pure_fields(
             let (next_ty, ret_ty) =
                 ts_next_and_return(pascal, &mp, Some(&fs.full_path), &tm.targets, flat, idx_map, decl_map);
             out.push_str(&format!(
-                "{indent}  readonly '{k}'{opt}: (state: {st_ty}, ev: {ev_ty}, next: {next_ty}, data: {pascal}{mp}Data) => {ret_ty};\n"
+                "{indent}  readonly '{k}'{opt}: (state: {st_ty}, ev: {ev_ty}, next: {next_ty}, data: {pascal}{mp}Data{kernel_param}) => {ret_ty};\n"
             ));
         }
         for t in &st.transitions {
@@ -1542,7 +1587,7 @@ fn emit_machine_pure_fields(
                 let ev_ty = ts_event_type(ev, ctx, ctx_map, effect_scopes, resource_scopes, machine_by_name);
                 if t.targets.is_empty() {
                     out.push_str(&format!(
-                        "{indent}  readonly '{}'{opt}: (state: {st_ty}, ev: {ev_ty}, data: {pascal}{mp}Data) => void;\n",
+                        "{indent}  readonly '{}'{opt}: (state: {st_ty}, ev: {ev_ty}, data: {pascal}{mp}Data{kernel_param}) => void;\n",
                         ev.display()
                     ));
                 } else {
@@ -1556,7 +1601,7 @@ fn emit_machine_pure_fields(
                         decl_map,
                     );
                     out.push_str(&format!(
-                        "{indent}  readonly '{}'{opt}: (state: {st_ty}, ev: {ev_ty}, next: {next_ty}, data: {pascal}{mp}Data) => {ret_ty};\n",
+                        "{indent}  readonly '{}'{opt}: (state: {st_ty}, ev: {ev_ty}, next: {next_ty}, data: {pascal}{mp}Data{kernel_param}) => {ret_ty};\n",
                         ev.display()
                     ));
                 }
@@ -1569,7 +1614,7 @@ fn emit_machine_pure_fields(
         out.push_str(&format!("{indent}readonly timers: {{\n"));
         for (fname, st_ty) in &dyn_timers {
             out.push_str(&format!(
-                "{indent}  readonly {fname}: (state: {st_ty}, data: {pascal}{mp}Data) => number | null;\n"
+                "{indent}  readonly {fname}: (state: {st_ty}, data: {pascal}{mp}Data{kernel_param}) => number | null;\n"
             ));
         }
         out.push_str(&format!("{indent}}};\n"));
@@ -1579,7 +1624,7 @@ fn emit_machine_pure_fields(
         out.push_str(&format!("{indent}readonly hooks: {{\n"));
         for (hname, st_ty) in &pure_hooks {
             out.push_str(&format!(
-                "{indent}  readonly {hname}: (state: {st_ty}, data: {pascal}{mp}Data) => void;\n"
+                "{indent}  readonly {hname}: (state: {st_ty}, data: {pascal}{mp}Data{kernel_param}) => void;\n"
             ));
         }
         out.push_str(&format!("{indent}}};\n"));
@@ -1589,7 +1634,7 @@ fn emit_machine_pure_fields(
         out.push_str(&format!("{indent}readonly properties: {{\n"));
         for (p, _) in &m.properties {
             out.push_str(&format!(
-                "{indent}  readonly {p:?}: (before: {pascal}Snapshot, after: {pascal}Snapshot, ev: {pascal}Event) => boolean;\n"
+                "{indent}  readonly {p:?}: (before: {pascal}Snapshot, after: {pascal}Snapshot, ev: {pascal}Event{kernel_param}) => boolean;\n"
             ));
         }
         out.push_str(&format!("{indent}}};\n"));

@@ -1217,12 +1217,12 @@ fn check_import_spec(
     let allowed_shared_types = is_shared_types_gen_import(import_path);
     match role {
         FileRole::Pure => {
-            if !allowed_own_gen && !(is_type_only && allowed_shared_types) {
+            if !allowed_own_gen && !(is_type_only && (allowed_shared_types || !is_forbidden_gen_type_pkg(import_path))) {
                 violations.push(TsViolation {
                     file: file_label.to_string(),
                     line,
                     message: format!(
-                        "pure file may only {verb} from its own '{ctx_name}.gen.ts' or `type` from 'types.gen.ts' (forbidden {verb} '{import_path}')"
+                        "pure file value {verb}s may only come from '{ctx_name}.gen.ts' (use `type` for kernel/protocol interfaces; forbidden {verb} '{import_path}')"
                     ),
                 });
             }
