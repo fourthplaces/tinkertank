@@ -933,19 +933,33 @@ fn is_within_scope(state_path: &str, scope: &str) -> bool {
 }
 
 fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, &StateDecl>) -> BTreeSet<String> {
+    fn mark(
+        p: String,
+        state_paths: &BTreeMap<String, &StateDecl>,
+        visited: &mut BTreeSet<String>,
+        q: &mut VecDeque<String>,
+    ) {
+        if state_paths.contains_key(&p) && visited.insert(p.clone()) {
+            q.push_back(p.clone());
+        }
+        // Direct substate entry (`-> parent.child`) enters every ancestor compound state too.
+        let mut cur = p.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('.') {
+            if state_paths.contains_key(parent) && visited.insert(parent.to_string()) {
+                q.push_back(parent.to_string());
+            }
+            cur = parent;
+        }
+    }
+
     let mut visited = BTreeSet::new();
     let mut q = VecDeque::new();
-    if state_paths.contains_key(initial) {
-        visited.insert(initial.to_string());
-        q.push_back(initial.to_string());
-    }
+    mark(initial.to_string(), state_paths, &mut visited, &mut q);
     for t in &m.root_transitions {
         for br in &t.targets {
             if let TargetBranch::State { path, .. } = br {
                 if let Some(p) = resolve_target_in_machine(None, path, state_paths) {
-                    if visited.insert(p.clone()) {
-                        q.push_back(p);
-                    }
+                    mark(p, state_paths, &mut visited, &mut q);
                 }
             }
         }
@@ -954,17 +968,13 @@ fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, 
         if let Some(st) = state_paths.get(&cur) {
             if let Some(init_ch) = &st.initial_child {
                 let cp = format!("{cur}.{init_ch}");
-                if state_paths.contains_key(&cp) && visited.insert(cp.clone()) {
-                    q.push_back(cp);
-                }
+                mark(cp, state_paths, &mut visited, &mut q);
             }
             for t in &st.transitions {
                 for br in &t.targets {
                     if let TargetBranch::State { path, .. } = br {
                         if let Some(p) = resolve_target_in_machine(Some(&cur), path, state_paths) {
-                            if visited.insert(p.clone()) {
-                                q.push_back(p);
-                            }
+                            mark(p, state_paths, &mut visited, &mut q);
                         }
                     }
                 }
@@ -973,9 +983,7 @@ fn compute_reachable(m: &Machine, initial: &str, state_paths: &BTreeMap<String, 
                 for br in &tm.targets {
                     if let TargetBranch::State { path, .. } = br {
                         if let Some(p) = resolve_target_in_machine(Some(&cur), path, state_paths) {
-                            if visited.insert(p.clone()) {
-                                q.push_back(p);
-                            }
+                            mark(p, state_paths, &mut visited, &mut q);
                         }
                     }
                 }

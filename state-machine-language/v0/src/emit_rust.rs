@@ -698,6 +698,10 @@ pub fn emit_rust_context(
     // 8. Keyed multi-instance wrapper when `machine foo (each key: string | u64)`
     if let Some((each_name, each_ty)) = &m.each_key {
         let kty = rust_type(each_ty);
+        let is_str_key = kty == "String";
+        let key_ref = if is_str_key { "&str".to_string() } else { format!("&{kty}") };
+        let key_owned = if is_str_key { "key.to_string()" } else { "key.clone()" };
+        let init_leaf_path = init_fs.map(|fs| fs.full_path.as_str()).unwrap_or("");
         out.push_str(&format!(
             "/// Keyed multi-instance container for `machine {} (each {each_name}: {})`.\n",
             m.name, kty
@@ -708,6 +712,18 @@ pub fn emit_rust_context(
         out.push_str("}\n\n");
         out.push_str(&format!("impl {pascal}KeyedMachine {{\n"));
         out.push_str("    pub fn new() -> Self { Self { instances: BTreeMap::new() } }\n\n");
+        out.push_str(&format!(
+            "    pub fn get(&self, key: {key_ref}) -> Option<&{pascal}Machine> {{\n        self.instances.get(key)\n    }}\n\n"
+        ));
+        out.push_str(&format!(
+            "    pub fn remove(&mut self, key: {key_ref}) -> Option<{pascal}Machine> {{\n        self.instances.remove(key)\n    }}\n\n"
+        ));
+        out.push_str(&format!(
+            "    /// Removes instances resting in the initial state `{init_leaf_path}` with zero active launches.\n"
+        ));
+        out.push_str(&format!(
+            "    pub fn prune_idle(&mut self) -> usize {{\n        let before = self.instances.len();\n        self.instances.retain(|_, m| m.state.path() != {init_leaf_path:?} || !m.active_launches.is_empty());\n        before - self.instances.len()\n    }}\n\n"
+        ));
         out.push_str(&format!(
             "    #[must_use]\n    pub fn step_keyed(&mut self, key: {kty}, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
         ));
@@ -733,19 +749,19 @@ pub fn emit_rust_context(
         out.push_str("        }\n");
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
-            "    #[must_use]\n    pub fn step_fenced(&mut self, key: &{kty}, launch_id: u64, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
+            "    #[must_use]\n    pub fn step_fenced(&mut self, key: {key_ref}, launch_id: u64, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
         ));
         out.push_str("        let mut out = Vec::new();\n");
         out.push_str("        if let Some(m) = self.instances.get_mut(key) {\n");
-        out.push_str("            for c in m.step_fenced(launch_id, event, pure) { out.push((key.clone(), c)); }\n");
+        out.push_str(&format!("            for c in m.step_fenced(launch_id, event, pure) {{ out.push(({key_owned}, c)); }}\n"));
         out.push_str("        }\n");
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
-            "    #[must_use]\n    pub fn step_timer(&mut self, key: &{kty}, activation_id: u64, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
+            "    #[must_use]\n    pub fn step_timer(&mut self, key: {key_ref}, activation_id: u64, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
         ));
         out.push_str("        let mut out = Vec::new();\n");
         out.push_str("        if let Some(m) = self.instances.get_mut(key) {\n");
-        out.push_str("            for c in m.step_timer(activation_id, event, pure) { out.push((key.clone(), c)); }\n");
+        out.push_str(&format!("            for c in m.step_timer(activation_id, event, pure) {{ out.push(({key_owned}, c)); }}\n"));
         out.push_str("        }\n");
         out.push_str("        out\n    }\n");
         out.push_str("}\n\n");

@@ -43,9 +43,27 @@ export function createMachineReactHooks(useSyncExternalStore: UseSyncExternalSto
     return useSyncExternalStore(group.subscribe, group.inspect, group.inspect);
   }
 
+  /**
+   * Binds a `.machine` context once into a lightweight `{ useView, useSnapshot, in }` bundle
+   * so React apps can wire any new context in 1 line with full TypeScript inference.
+   */
+  function bindContextHooks<
+    TSnapshot,
+    TViews extends Record<string, () => unknown>,
+    TIn extends Record<string, (...args: never[]) => unknown>,
+  >(ctx: SubscribableContext<TSnapshot, TViews> & { readonly in: TIn }) {
+    return {
+      useView: <TKey extends keyof TViews>(viewName: TKey): ReturnType<TViews[TKey]> =>
+        useMachineView(ctx, viewName),
+      useSnapshot: (): TSnapshot => useMachineSnapshot(ctx),
+      in: ctx.in,
+    } as const;
+  }
+
   return {
     useMachineView,
     useMachineSnapshot,
     useMachineInspector,
+    bindContextHooks,
   };
 }

@@ -738,7 +738,43 @@ mod tests {
         assert!(rs.contains("pub fn to_active_waiting(&self, reason: String) -> Option<Self>"), "missing sibling builder:\n{rs}");
         assert!(rs.contains("pub fn to_active_streaming(&self) -> Option<Self>"), "missing sibling builder:\n{rs}");
         assert!(rs.contains("pub struct RunsKeyedMachine"), "missing KeyedMachine:\n{rs}");
+        assert!(rs.contains("pub fn get(&self, key: &str)"), "missing &str get():\n{rs}");
+        assert!(rs.contains("pub fn remove(&mut self, key: &str)"), "missing &str remove():\n{rs}");
+        assert!(rs.contains("pub fn prune_idle(&mut self) -> usize"), "missing prune_idle():\n{rs}");
+        assert!(rs.contains("pub fn step_fenced(&mut self, key: &str,"), "missing &str step_fenced():\n{rs}");
         assert!(rs.contains("pub fn auto_verify("), "missing Rust auto_verify chaos fuzzer:\n{rs}");
         assert!(!rs.contains("unsafe"), "generated Rust must never contain unsafe!");
+    }
+
+    #[test]
+    fn direct_substate_entry_marks_ancestor_compound_reachable() {
+        let src = r#"
+            context installer (layer: domain, reaches: [runtime]) {
+              in start(fast: bool)
+              in cancel
+              machine job (each jobId: string) {
+                states initial idle {
+                  idle { on start -> active.preparing | active.installing }
+                  active {
+                    initial preparing
+                    on cancel -> idle
+                    on worker.ok -> done
+                    on worker.fail -> idle
+                    preparing {}
+                    installing {}
+                  }
+                  done { on cancel -> idle }
+                }
+              }
+              effect worker (in: active, concurrency: leading, uses: [runtime]) {
+                on enter active
+                ok ()
+                fail (msg: string)
+              }
+            }
+        "#;
+        let FileAst::Context(ctx) = parser::parse_file(src).expect("parse") else { panic!() };
+        let diags = checker::check_all(None, &[], &[ctx]);
+        assert!(diags.is_empty(), "direct substate entry must mark ancestor compound reachable: {diags:?}");
     }
 }
