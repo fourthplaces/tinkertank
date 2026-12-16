@@ -98,10 +98,102 @@ impl Parser {
             Ok(FileAst::Types(self.parse_types_file()?))
         } else if self.is_kw("context") {
             Ok(FileAst::Context(self.parse_context()?))
+        } else if self.is_kw("protocol") {
+            Ok(FileAst::Protocol(self.parse_protocol()?))
         } else {
             let t = self.peek();
-            Err(format!("{}:{}: expected 'workspace', 'types', or 'context', found {:?}", t.span.line, t.span.col, t.kind))
+            Err(format!(
+                "{}:{}: expected 'workspace', 'types', 'context', or 'protocol', found {:?}",
+                t.span.line, t.span.col, t.kind
+            ))
         }
+    }
+
+    fn parse_protocol(&mut self) -> Result<ProtocolDecl, String> {
+        let span = self.expect_kw("protocol")?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_kind(TokenKind::LBrace)?;
+        let mut types = Vec::new();
+        let mut states = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            if self.is_kw("struct") {
+                types.push(self.parse_struct()?);
+            } else if self.is_kw("enum") {
+                types.push(self.parse_enum()?);
+            } else if self.is_kw("value") {
+                types.push(self.parse_value_import()?);
+            } else if self.is_kw("initial") || self.is_kw("state") {
+                let initial = self.eat_kw("initial");
+                let sspan = self.expect_kw("state")?;
+                let (sname, _) = self.expect_ident()?;
+                self.expect_kind(TokenKind::LBrace)?;
+                let mut ops = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let (kind, ospan) = if self.is_kw("call") {
+                        (ProtocolOpKind::Call, self.expect_kw("call")?)
+                    } else if self.is_kw("stream") {
+                        (ProtocolOpKind::Stream, self.expect_kw("stream")?)
+                    } else {
+                        let t = self.peek();
+                        return Err(format!(
+                            "{}:{}: expected 'call' or 'stream' in protocol state '{sname}', found {:?}",
+                            t.span.line, t.span.col, t.kind
+                        ));
+                    };
+                    let (op_name, _) = self.expect_ident()?;
+                    let params = if self.eat_kind(TokenKind::LParen) {
+                        self.parse_field_list(TokenKind::RParen)?
+                    } else {
+                        Vec::new()
+                    };
+                    self.expect_kind(TokenKind::Arrow)?;
+                    self.expect_kind(TokenKind::LParen)?;
+                    let ok_fields = self.parse_field_list(TokenKind::RParen)?;
+                    let err_fields = if self.eat_kind(TokenKind::Pipe) {
+                        self.expect_kw("err")?;
+                        self.expect_kind(TokenKind::LParen)?;
+                        self.parse_field_list(TokenKind::RParen)?
+                    } else {
+                        Vec::new()
+                    };
+                    let next_state = if self.eat_kind(TokenKind::FatArrow) {
+                        let (ns, _) = self.expect_ident()?;
+                        Some(ns)
+                    } else {
+                        None
+                    };
+                    ops.push(ProtocolOp {
+                        kind,
+                        name: op_name,
+                        params,
+                        ok_fields,
+                        err_fields,
+                        next_state,
+                        span: ospan,
+                    });
+                }
+                self.expect_kind(TokenKind::RBrace)?;
+                states.push(ProtocolState {
+                    name: sname,
+                    initial,
+                    ops,
+                    span: sspan,
+                });
+            } else {
+                let t = self.peek();
+                return Err(format!(
+                    "{}:{}: unexpected token in protocol '{name}': {:?}",
+                    t.span.line, t.span.col, t.kind
+                ));
+            }
+        }
+        self.expect_kind(TokenKind::RBrace)?;
+        Ok(ProtocolDecl {
+            name,
+            span,
+            types,
+            states,
+        })
     }
 
     fn parse_types_file(&mut self) -> Result<TypesFile, String> {

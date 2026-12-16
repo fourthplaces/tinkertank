@@ -15,7 +15,7 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use ast::{Context, FileAst, TypesFile, Workspace};
+use ast::{Context, FileAst, ProtocolDecl, TypesFile, Workspace};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -41,17 +41,27 @@ fn main() {
                     }
                 }
             }
-            let (ws, shared_types, ctxs) = load_files(&files);
-            let diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
+            let (ws, shared_types, ctxs, protos) = load_files(&files);
+            let mut diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
+            diags.extend(checker::check_protocols(&protos, &shared_types));
             let mut ts_viols = Vec::new();
             if let Some(dir) = &check_dir {
                 ts_viols = ts_guard::check_context_dir(dir, &ctxs);
             }
             if diags.is_empty() && ts_viols.is_empty() {
-                if let Some(dir) = &check_dir {
-                    println!("machine check: OK ({} context(s), closed-world dir '{}' verified)", ctxs.len(), dir.display());
+                let proto_suffix = if protos.is_empty() {
+                    String::new()
                 } else {
-                    println!("machine check: OK ({} context(s))", ctxs.len());
+                    format!(", {} protocol(s)", protos.len())
+                };
+                if let Some(dir) = &check_dir {
+                    println!(
+                        "machine check: OK ({} context(s){proto_suffix}, closed-world dir '{}' verified)",
+                        ctxs.len(),
+                        dir.display()
+                    );
+                } else {
+                    println!("machine check: OK ({} context(s){proto_suffix})", ctxs.len());
                 }
             } else {
                 for d in &diags {
@@ -76,6 +86,7 @@ fn main() {
                 Ok(FileAst::Context(c)) => print!("{}", view::render_linear_statechart(&c)),
                 Ok(FileAst::Workspace(w)) => println!("workspace {} (layers: {:?})", w.name, w.layers),
                 Ok(FileAst::Types(tf)) => println!("types {} ({} declarations)", tf.name, tf.types.len()),
+                Ok(FileAst::Protocol(p)) => println!("protocol {} ({} states)", p.name, p.states.len()),
                 Err(e) => {
                     eprintln!("parse error in {path}: {e}");
                     process::exit(1);
@@ -195,8 +206,9 @@ fn run_build_and_check(
     check_dir: Option<&Path>,
     files: &[String],
 ) -> Result<String, String> {
-    let (ws, shared_types, ctxs) = try_load_files(files)?;
-    let diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
+    let (ws, shared_types, ctxs, protos) = try_load_files(files)?;
+    let mut diags = checker::check_all(ws.as_ref(), &shared_types, &ctxs);
+    diags.extend(checker::check_protocols(&protos, &shared_types));
     if !diags.is_empty() {
         return Err(diags.iter().map(|d| format!("ERROR {d}")).collect::<Vec<_>>().join("\n"));
     }
@@ -218,6 +230,13 @@ fn run_build_and_check(
                 println!("emitted {}", out_file.display());
                 emitted += 1;
             }
+            for p in &protos {
+                let rs = emit_rust::emit_rust_protocol(p, &shared_types);
+                let out_file = out_dir.join(format!("{}_proto_gen.rs", emit_rust::to_snake(&p.name)));
+                write_if_changed(&out_file, &rs)?;
+                println!("emitted {}", out_file.display());
+                emitted += 1;
+            }
         }
         _ => {
             if !shared_types.is_empty() {
@@ -230,6 +249,13 @@ fn run_build_and_check(
             for c in &ctxs {
                 let ts = emit_ts::emit_ts_context(c, &ctxs, &shared_types, runtime_import);
                 let out_file = out_dir.join(format!("{}.gen.ts", c.name));
+                write_if_changed(&out_file, &ts)?;
+                println!("emitted {}", out_file.display());
+                emitted += 1;
+            }
+            for p in &protos {
+                let ts = emit_ts::emit_ts_protocol(p, &shared_types);
+                let out_file = out_dir.join(format!("{}.proto.gen.ts", p.name));
                 write_if_changed(&out_file, &ts)?;
                 println!("emitted {}", out_file.display());
                 emitted += 1;
@@ -289,26 +315,31 @@ fn snapshot_watch_mtimes(files: &[String], check_dir: Option<&Path>) -> BTreeMap
     out
 }
 
-fn try_load_files(paths: &[String]) -> Result<(Option<Workspace>, Vec<TypesFile>, Vec<Context>), String> {
+fn try_load_files(
+    paths: &[String],
+) -> Result<(Option<Workspace>, Vec<TypesFile>, Vec<Context>, Vec<ProtocolDecl>), String> {
     let mut ws = None;
     let mut shared_types = Vec::new();
     let mut ctxs = Vec::new();
+    let mut protos = Vec::new();
     for p in paths {
         let src = fs::read_to_string(Path::new(p)).map_err(|e| format!("failed to read {p}: {e}"))?;
         match parser::parse_file(&src) {
             Ok(FileAst::Workspace(w)) => ws = Some(w),
             Ok(FileAst::Types(tf)) => shared_types.push(tf),
             Ok(FileAst::Context(c)) => ctxs.push(c),
+            Ok(FileAst::Protocol(pr)) => protos.push(pr),
             Err(e) => return Err(format!("parse error in {p}: {e}")),
         }
     }
-    Ok((ws, shared_types, ctxs))
+    Ok((ws, shared_types, ctxs, protos))
 }
 
-fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Context>) {
+fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Context>, Vec<ProtocolDecl>) {
     let mut ws = None;
     let mut shared_types = Vec::new();
     let mut ctxs = Vec::new();
+    let mut protos = Vec::new();
     for p in paths {
         let src = fs::read_to_string(Path::new(p)).unwrap_or_else(|e| {
             eprintln!("failed to read {p}: {e}");
@@ -318,13 +349,14 @@ fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Conte
             Ok(FileAst::Workspace(w)) => ws = Some(w),
             Ok(FileAst::Types(tf)) => shared_types.push(tf),
             Ok(FileAst::Context(c)) => ctxs.push(c),
+            Ok(FileAst::Protocol(pr)) => protos.push(pr),
             Err(e) => {
                 eprintln!("parse error in {p}: {e}");
                 process::exit(1);
             }
         }
     }
-    (ws, shared_types, ctxs)
+    (ws, shared_types, ctxs, protos)
 }
 
 #[cfg(test)]
@@ -365,7 +397,7 @@ mod tests {
         for (idx, b) in blocks.iter().enumerate() {
             match parser::parse_file(b) {
                 Ok(FileAst::Workspace(w)) => ws = Some(w),
-                Ok(FileAst::Types(_)) => {}
+                Ok(FileAst::Types(_)) | Ok(FileAst::Protocol(_)) => {}
                 Ok(FileAst::Context(c)) => ctxs.push(c),
                 Err(e) => panic!("EXAMPLES.md block #{idx} failed to parse: {e}\n---\n{b}"),
             }
@@ -1302,5 +1334,51 @@ mod tests {
         let bad_diags = checker::check_all(None, &[], &[bad]);
         assert!(bad_diags.iter().any(|d| d.message.contains("type mismatch")), "got: {bad_diags:?}");
         assert!(bad_diags.iter().any(|d| d.message.contains("does not exist")), "got: {bad_diags:?}");
+    }
+
+    #[test]
+    fn stateful_protocol_emits_session_typed_ts_mcp_and_forbid_unsafe_rust() {
+        let src = r#"
+            protocol hubApi {
+              initial state idle {
+                call startSession(folder: string) -> (sessionId: string) | err(message: string) => active
+              }
+              state active {
+                call sendPrompt(nodeId: string, text: string) -> (turnId: string) | err(message: string)
+                call closeSession() -> () | err(message: string) => idle
+                stream events(sinceSeq: u64) -> (seq: u64, kind: string)
+              }
+            }
+        "#;
+        let FileAst::Protocol(proto) = parser::parse_file(src).expect("parse protocol") else { panic!() };
+        let diags = checker::check_protocols(&[proto.clone()], &[]);
+        assert!(diags.is_empty(), "valid protocol must check cleanly: {diags:?}");
+
+        let ts = emit_ts::emit_ts_protocol(&proto, &[]);
+        assert!(ts.contains("export interface HubApiIdleClient"), "{ts}");
+        assert!(ts.contains("readonly client: HubApiActiveClient"), "startSession must transition client to Active:\n{ts}");
+        assert!(ts.contains("export interface HubApiActiveClient"), "{ts}");
+        assert!(ts.contains("export const HUB_API_MCP_TOOLS = ["), "missing MCP tool schemas:\n{ts}");
+        assert!(ts.contains("name: 'hubApi_sendPrompt'"), "{ts}");
+        assert!(ts_guard::check_ts_source("hubApi.proto.gen.ts", "hubApi", ts_guard::FileRole::Gen, &ts).is_empty());
+
+        let rs = emit_rust::emit_rust_protocol(&proto, &[]);
+        assert!(rs.contains("#![forbid(unsafe_code)]"), "{rs}");
+        assert!(rs.contains("pub enum HubApiProtocolState"), "{rs}");
+        assert!(rs.contains("(Self::Idle, \"startSession\") => Self::Active,"), "{rs}");
+        assert!(rs.contains("pub trait HubApiServer"), "{rs}");
+        assert!(rs.contains("pub const HUB_API_ROUTES:"), "{rs}");
+
+        // Reject unknown transition target state
+        let bad_proto_src = r#"
+            protocol badApi {
+              state idle {
+                call boom() -> () => nowhere
+              }
+            }
+        "#;
+        let FileAst::Protocol(bad) = parser::parse_file(bad_proto_src).unwrap() else { panic!() };
+        let bad_diags = checker::check_protocols(&[bad], &[]);
+        assert!(bad_diags.iter().any(|d| d.message.contains("unknown protocol state 'nowhere'")), "got: {bad_diags:?}");
     }
 }

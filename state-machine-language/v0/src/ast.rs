@@ -11,6 +11,40 @@ pub enum FileAst {
     Workspace(Workspace),
     Types(TypesFile),
     Context(Context),
+    Protocol(ProtocolDecl),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolOpKind {
+    Call,
+    Stream,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtocolOp {
+    pub kind: ProtocolOpKind,
+    pub name: String,
+    pub params: Vec<Field>,
+    pub ok_fields: Vec<Field>,
+    pub err_fields: Vec<Field>,
+    pub next_state: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtocolState {
+    pub name: String,
+    pub initial: bool,
+    pub ops: Vec<ProtocolOp>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtocolDecl {
+    pub name: String,
+    pub span: Span,
+    pub types: Vec<TypeDecl>,
+    pub states: Vec<ProtocolState>,
 }
 
 #[derive(Debug, Clone)]

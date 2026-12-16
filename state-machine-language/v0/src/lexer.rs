@@ -23,6 +23,7 @@ pub enum TokenKind {
     Equals,
     Question,
     Arrow,
+    FatArrow,
     Eof,
 }
 
@@ -63,9 +64,15 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 
         let span = Span { line, col };
 
-        // Arrow `->`
+        // Arrow `->` and FatArrow `=>`
         if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '>' {
             out.push(Token { kind: TokenKind::Arrow, span });
+            i += 2;
+            col += 2;
+            continue;
+        }
+        if ch == '=' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            out.push(Token { kind: TokenKind::FatArrow, span });
             i += 2;
             col += 2;
             continue;
