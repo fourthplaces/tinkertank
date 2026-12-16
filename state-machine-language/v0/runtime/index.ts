@@ -1720,16 +1720,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
   }
 
+  let cachedSnapshot: Record<string, unknown> = {};
+  let cachedInspection: ContextInspection | null = null;
+
   // Bootstrap all singleton machines
   for (const m of spec.machines) {
     if (!m.eachKey) {
       bootstrapInstance(m, '__singleton__');
     }
   }
+  cachedSnapshot = snapshot();
   reconcileResources();
   viewCache.clear();
-  let cachedSnapshot: Record<string, unknown> = snapshot();
-  let cachedInspection: ContextInspection | null = null;
+  cachedSnapshot = snapshot();
+  cachedInspection = null;
 
   const allowedIn = new Set(spec.inFacts);
 
