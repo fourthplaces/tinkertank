@@ -487,4 +487,59 @@ test('Red-Team Runtime Hardening: :: key collision, stay writeback, throwing eff
   assert.deepEqual(Object.keys((rt.getState().worker as Record<string, unknown>) ?? {}), []);
   assert.ok(closedResources.length >= 2);
   rt.dispose();
+
+  // 6. Ephemeral keyed machine (`autoPrune: true`) automatically prunes idle instances after transition back to initial state
+  const ephRt = createContextRuntime(
+    {
+      name: 'ephemeral',
+      inFacts: ['start', 'finish'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'task',
+          eachKey: 'id',
+          autoPrune: true,
+          initialState: 'idle',
+          dataDefaults: () => ({}),
+          states: {
+            idle: {
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [{ events: ['start'], targets: ['busy'], emitPubs: [] }],
+            },
+            busy: {
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onExitHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [{ events: ['finish'], targets: ['idle'], emitPubs: [] }],
+            },
+          },
+          rootTransitions: [],
+          properties: [],
+        },
+      ],
+      effects: [],
+      resources: [],
+      views: [],
+    },
+    { pure: {} },
+  );
+  ephRt.dispatch('start', { id: 'j1' });
+  assert.deepEqual(Object.keys((ephRt.getState().task as Record<string, unknown>) ?? {}), ['j1']);
+  ephRt.dispatch('finish', { id: 'j1' });
+  assert.deepEqual(Object.keys((ephRt.getState().task as Record<string, unknown>) ?? {}), []);
+  ephRt.dispose();
 });

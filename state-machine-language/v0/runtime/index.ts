@@ -139,6 +139,7 @@ export interface SpecState {
 export interface SpecMachine {
   readonly name: string;
   readonly eachKey: string | null;
+  readonly autoPrune?: boolean;
   readonly initialState: string | null;
   readonly dataDefaults: () => Record<string, unknown>;
   readonly rootTransitions: readonly SpecTransition[];
@@ -1732,6 +1733,29 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
     if (!type.startsWith('after:')) {
       triggerEffects(type, payload);
+    }
+
+    // Auto-prune ephemeral keyed machines once an instance rests in its initial leaf state
+    // with zero active timers/effects/resources.
+    for (const mspec of spec.machines) {
+      if (!mspec.eachKey || !mspec.autoPrune || !mspec.initialState) continue;
+      const initChain = descendToLeaf(mspec, mspec.initialState);
+      const initLeaf = initChain[initChain.length - 1];
+      const mInsts = instances.get(mspec.name)!;
+      for (const [k, inst] of Array.from(mInsts.entries())) {
+        const curLeaf = inst.stack[inst.stack.length - 1]?.path;
+        if (curLeaf !== initLeaf || inst.timers.length > 0) continue;
+        const hasFx = Array.from(activeEffects.values()).some(
+          (fx) => fx.machineName === mspec.name && fx.instanceKey === k,
+        );
+        if (hasFx) continue;
+        const hasRes = Array.from(activeResources.values()).some(
+          (r) => r.machineName === mspec.name && r.instanceKey === k,
+        );
+        if (hasRes) continue;
+        mInsts.delete(k);
+        dirtyMachines.add(mspec.name);
+      }
     }
 
     for (const mname of dirtyMachines) {

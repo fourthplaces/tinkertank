@@ -1477,6 +1477,9 @@ pub fn emit_rust_context(
         out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
         out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("        }\n");
+        if m.ephemeral {
+            out.push_str("        let _ = self.prune_idle();\n");
+        }
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
             "    #[must_use]\n    pub fn step_all(&mut self, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
@@ -1492,6 +1495,9 @@ pub fn emit_rust_context(
         out.push_str("                self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("            }\n");
         out.push_str("        }\n");
+        if m.ephemeral {
+            out.push_str("        let _ = self.prune_idle();\n");
+        }
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
             "    #[must_use]\n    pub fn step_fenced(&mut self, key: {key_ref}, launch_id: u64, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
@@ -1504,6 +1510,9 @@ pub fn emit_rust_context(
         out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
         out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("        }\n");
+        if m.ephemeral {
+            out.push_str("        let _ = self.prune_idle();\n");
+        }
         out.push_str("        out\n    }\n\n");
         out.push_str(&format!(
             "    #[must_use]\n    pub fn step_timer(&mut self, key: {key_ref}, activation_id: u64, event: {pascal}Event, pure: &impl {pascal}Pure) -> Vec<({kty}, {pascal}EffectCmd)> {{\n"
@@ -1516,6 +1525,9 @@ pub fn emit_rust_context(
         out.push_str("            self.next_activation_id = self.next_activation_id.max(m.next_activation_id);\n");
         out.push_str("            self.next_launch_id = self.next_launch_id.max(m.next_launch_id);\n");
         out.push_str("        }\n");
+        if m.ephemeral {
+            out.push_str("        let _ = self.prune_idle();\n");
+        }
         out.push_str("        out\n    }\n");
         out.push_str("}\n\n");
     }

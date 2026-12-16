@@ -1218,5 +1218,29 @@ mod tests {
         assert!(gen_rs.contains("m.next_launch_id = m.next_launch_id.max(self.next_launch_id);"), "missing KeyedMachine counter sync down:\n{gen_rs}");
         assert!(gen_rs.contains("pub fn new_with_pure("), "missing new_with_pure:\n{gen_rs}");
         assert!(gen_rs.contains("pub truncated: bool"), "missing BfsReport.truncated:\n{gen_rs}");
+
+        // 5. Compile-time readonly TS collections/structs + ephemeral keyed auto-pruning (TS & Rust)
+        let ro_src = r#"
+            context cache (layer: domain) {
+              struct Item { id: string, tags: string[], meta: Map<string, string> }
+              in start(item: Item)
+              in done
+              ephemeral machine job (each jobId: string) {
+                states initial idle {
+                  idle { on start -> active }
+                  active(item: Item) { on done -> idle }
+                }
+              }
+            }
+        "#;
+        let FileAst::Context(ro_ctx) = parser::parse_file(ro_src).unwrap() else { panic!() };
+        let ro_diags = checker::check_all(None, &[], &[ro_ctx.clone()]);
+        assert!(ro_diags.is_empty(), "diags: {ro_diags:?}");
+        let ro_ts = emit_ts::emit_ts_context(&ro_ctx, &[ro_ctx.clone()], &[], "../runtime");
+        assert!(ro_ts.contains("readonly tags: ReadonlyArray<string>;"), "missing ReadonlyArray:\n{ro_ts}");
+        assert!(ro_ts.contains("readonly meta: Readonly<Record<string, string>>;"), "missing Readonly<Record>:\n{ro_ts}");
+        assert!(ro_ts.contains("autoPrune: true,"), "missing autoPrune on ephemeral keyed machine:\n{ro_ts}");
+        let ro_rs = emit_rust::emit_rust_context(&ro_ctx, &[ro_ctx.clone()], &[]);
+        assert!(ro_rs.contains("let _ = self.prune_idle();"), "missing auto prune_idle in Rust ephemeral KeyedMachine:\n{ro_rs}");
     }
 }

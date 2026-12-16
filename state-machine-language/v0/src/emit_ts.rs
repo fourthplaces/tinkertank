@@ -307,7 +307,7 @@ fn emit_type_decl(td: &TypeDecl, out: &mut String) {
         TypeDecl::Struct { name, fields, .. } => {
             out.push_str(&format!("export interface {name} {{\n"));
             for f in fields {
-                out.push_str(&format!("  {}: {};\n", f.name, ts_type(&f.ty)));
+                out.push_str(&format!("  readonly {}: {};\n", f.name, ts_type(&f.ty)));
             }
             out.push_str("}\n\n");
         }
@@ -316,14 +316,14 @@ fn emit_type_decl(td: &TypeDecl, out: &mut String) {
                 .iter()
                 .map(|v| {
                     if v.fields.is_empty() {
-                        format!("{{ kind: '{}' }}", v.name)
+                        format!("{{ readonly kind: '{}' }}", v.name)
                     } else {
                         let fs: Vec<String> = v
                             .fields
                             .iter()
-                            .map(|f| format!("{}: {}", f.name, ts_type(&f.ty)))
+                            .map(|f| format!("readonly {}: {}", f.name, ts_type(&f.ty)))
                             .collect();
-                        format!("{{ kind: '{}'; {} }}", v.name, fs.join("; "))
+                        format!("{{ readonly kind: '{}'; {} }}", v.name, fs.join("; "))
                     }
                 })
                 .collect();
@@ -679,6 +679,9 @@ pub fn emit_ts_context(
         match &m.each_key {
             Some((k, _)) => out.push_str(&format!("      eachKey: '{k}',\n")),
             None => out.push_str("      eachKey: null,\n"),
+        }
+        if m.ephemeral && m.each_key.is_some() {
+            out.push_str("      autoPrune: true,\n");
         }
         match &m.initial_state {
             Some(init) => out.push_str(&format!("      initialState: '{init}',\n")),
@@ -1910,8 +1913,8 @@ fn ts_type(ty: &TypeRef) -> String {
             name,
         } => format!("{q}_{name}"),
         TypeRef::Optional(inner) => format!("({} | null)", ts_type(inner)),
-        TypeRef::List(inner) => format!("Array<{}>", ts_type(inner)),
-        TypeRef::Map(k, v) => format!("Record<{}, {}>", ts_type(k), ts_type(v)),
+        TypeRef::List(inner) => format!("ReadonlyArray<{}>", ts_type(inner)),
+        TypeRef::Map(k, v) => format!("Readonly<Record<{}, {}>>", ts_type(k), ts_type(v)),
         TypeRef::Union(parts) => parts.iter().map(ts_type).collect::<Vec<_>>().join(" | "),
     }
 }
