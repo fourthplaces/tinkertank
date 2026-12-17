@@ -2231,9 +2231,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
                 }
               }
             } else if (mspec.initialState) {
-              let cur: string | undefined = mspec.initialState;
+              let cur: string | null | undefined = mspec.initialState;
               while (cur) {
-                const sm = mspec.states[cur];
+                const sm: SpecState | undefined = mspec.states[cur];
                 if (sm?.transitions.some((t) => t.events.includes(name))) return true;
                 cur = sm?.initialChild;
               }
