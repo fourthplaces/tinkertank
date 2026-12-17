@@ -115,7 +115,7 @@ fn emit_rust_type_decl(td: &TypeDecl, out: &mut String) {
         }
         TypeDecl::ValueImport { name, from, .. } => {
             let safe_from = from.replace(['\r', '\n'], " ");
-            out.push_str(&format!("// External value type `{name}` (from {safe_from:?}) — bring into scope via Rust module.\n\n"));
+            out.push_str(&format!("// External value type `{name}` (from {safe_from:?})\nuse super::{name};\n\n"));
         }
     }
 }
