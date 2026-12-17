@@ -203,6 +203,8 @@ export interface CanvasToolContextHandle {
   readonly subscribe: (listener: () => void) => () => void;
   readonly subscribeView: (viewName: keyof CanvasToolViews & string, listener: () => void) => () => void;
   readonly in: CanvasToolInApi;
+  readonly canAccept: (event: string, key?: string | number) => boolean;
+  readonly getStateEpoch: () => number;
   readonly views: CanvasToolViews;
   readonly inspect: () => ContextInspection;
   readonly dispose: () => void;
@@ -239,6 +241,8 @@ export function createCanvasToolContext(opts: {
     subscribe: (listener) => rt.subscribe(listener),
     subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),
     in: inApi,
+    canAccept: (event, key) => rt.canAccept(event, key),
+    getStateEpoch: () => rt.getStateEpoch(),
     views: viewsApi,
     inspect: () => rt.inspect(),
     dispose: () => rt.dispose(),

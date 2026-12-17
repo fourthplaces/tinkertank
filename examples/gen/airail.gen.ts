@@ -245,6 +245,8 @@ export interface AirailContextHandle {
   readonly subscribe: (listener: () => void) => () => void;
   readonly subscribeView: (viewName: keyof AirailViews & string, listener: () => void) => () => void;
   readonly in: AirailInApi;
+  readonly canAccept: (event: string, key?: string | number) => boolean;
+  readonly getStateEpoch: () => number;
   readonly views: AirailViews;
   readonly inspect: () => ContextInspection;
   readonly dispose: () => void;
@@ -283,6 +285,8 @@ export function createAirailContext<TPorts extends AirailPorts = AirailPorts>(op
     subscribe: (listener) => rt.subscribe(listener),
     subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),
     in: inApi,
+    canAccept: (event, key) => rt.canAccept(event, key),
+    getStateEpoch: () => rt.getStateEpoch(),
     views: viewsApi,
     inspect: () => rt.inspect(),
     dispose: () => rt.dispose(),

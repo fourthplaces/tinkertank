@@ -1157,6 +1157,8 @@ pub fn emit_ts_context(
         "  readonly subscribeView: (viewName: keyof {pascal}Views & string, listener: () => void) => () => void;\n"
     ));
     out.push_str(&format!("  readonly in: {pascal}InApi;\n"));
+    out.push_str("  readonly canAccept: (event: string, key?: string | number) => boolean;\n");
+    out.push_str("  readonly getStateEpoch: () => number;\n");
     out.push_str(&format!("  readonly views: {pascal}Views;\n"));
     out.push_str("  readonly inspect: () => ContextInspection;\n");
     if has_keyed {
@@ -1261,7 +1263,7 @@ pub fn emit_ts_context(
         ""
     };
     out.push_str(&format!(
-        "  return {{\n    getSnapshot: () => rt.getSnapshot() as unknown as {pascal}Snapshot,\n    subscribe: (listener) => rt.subscribe(listener),\n    subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),\n    in: inApi,\n    views: viewsApi,\n    inspect: () => rt.inspect(),\n{prune_line}    dispose: () => rt.dispose(),\n  }};\n}}\n"
+        "  return {{\n    getSnapshot: () => rt.getSnapshot() as unknown as {pascal}Snapshot,\n    subscribe: (listener) => rt.subscribe(listener),\n    subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),\n    in: inApi,\n    canAccept: (event, key) => rt.canAccept(event, key),\n    getStateEpoch: () => rt.getStateEpoch(),\n    views: viewsApi,\n    inspect: () => rt.inspect(),\n{prune_line}    dispose: () => rt.dispose(),\n  }};\n}}\n"
     ));
 
     out

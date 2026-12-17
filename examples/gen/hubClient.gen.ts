@@ -342,6 +342,8 @@ export interface HubClientContextHandle {
   readonly subscribe: (listener: () => void) => () => void;
   readonly subscribeView: (viewName: keyof HubClientViews & string, listener: () => void) => () => void;
   readonly in: HubClientInApi;
+  readonly canAccept: (event: string, key?: string | number) => boolean;
+  readonly getStateEpoch: () => number;
   readonly views: HubClientViews;
   readonly inspect: () => ContextInspection;
   readonly dispose: () => void;
@@ -383,6 +385,8 @@ export function createHubClientContext<TPorts extends HubClientPorts = HubClient
     subscribe: (listener) => rt.subscribe(listener),
     subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),
     in: inApi,
+    canAccept: (event, key) => rt.canAccept(event, key),
+    getStateEpoch: () => rt.getStateEpoch(),
     views: viewsApi,
     inspect: () => rt.inspect(),
     dispose: () => rt.dispose(),

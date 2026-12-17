@@ -965,6 +965,8 @@ pub fn emit_rust_context(
     out.push_str(&format!("pub struct {pascal}Machine {{\n"));
     out.push_str(&format!("    pub state: {pascal}State,\n"));
     out.push_str(&format!("    pub data: {pascal}Data,\n"));
+    out.push_str("    state_epoch: u64,\n");
+    out.push_str("    dirty_views: u64,\n");
     out.push_str("    next_activation_id: u64,\n");
     out.push_str("    next_launch_id: u64,\n");
     out.push_str("    // Active node stack: (state_path, activation_id)\n");
@@ -972,7 +974,26 @@ pub fn emit_rust_context(
     out.push_str("    active_launches: BTreeMap<u64, ActiveLaunch>,\n");
     out.push_str("}\n\n");
 
+    let all_views_mask: u64 = if ctx.views.len() >= 64 {
+        u64::MAX
+    } else if ctx.views.is_empty() {
+        0
+    } else {
+        (1u64 << ctx.views.len()) - 1
+    };
+
     out.push_str(&format!("impl {pascal}Machine {{\n"));
+    for (vi, v) in ctx.views.iter().enumerate() {
+        if vi < 64 {
+            out.push_str(&format!(
+                "    pub const VIEW_{}_BIT: u64 = 1u64 << {vi};\n",
+                to_snake(&v.name).to_ascii_uppercase()
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "    pub const ALL_VIEWS_MASK: u64 = {all_views_mask}u64;\n\n"
+    ));
     out.push_str(&format!("    #[must_use]\n    pub fn new() -> (Self, Vec<{pascal}EffectCmd>) {{\n        Self::new_with_counters(1, 1)\n    }}\n\n"));
     out.push_str(&format!("    #[must_use]\n    pub fn new_with_pure(pure: &impl {pascal}Pure) -> (Self, Vec<{pascal}EffectCmd>) {{\n        Self::new_with_counters_and_pure(1, 1, pure)\n    }}\n\n"));
     out.push_str(&format!("    #[must_use]\n    fn new_with_counters(next_activation_id: u64, next_launch_id: u64) -> (Self, Vec<{pascal}EffectCmd>) {{\n"));
@@ -995,6 +1016,8 @@ pub fn emit_rust_context(
     out.push_str("        let mut m = Self {\n");
     out.push_str("            state,\n");
     out.push_str(&format!("            data: {pascal}Data::default(),\n"));
+    out.push_str("            state_epoch: 1,\n");
+    out.push_str("            dirty_views: Self::ALL_VIEWS_MASK,\n");
     out.push_str("            next_activation_id,\n");
     out.push_str("            next_launch_id,\n");
     out.push_str("            active_stack: Vec::new(),\n");
@@ -1024,6 +1047,8 @@ pub fn emit_rust_context(
     out.push_str("        let mut m = Self {\n");
     out.push_str("            state,\n");
     out.push_str(&format!("            data: {pascal}Data::default(),\n"));
+    out.push_str("            state_epoch: 1,\n");
+    out.push_str("            dirty_views: Self::ALL_VIEWS_MASK,\n");
     out.push_str("            next_activation_id,\n");
     out.push_str("            next_launch_id,\n");
     out.push_str("            active_stack: Vec::new(),\n");
@@ -1262,8 +1287,13 @@ pub fn emit_rust_context(
     out.push_str("                }\n");
     out.push_str("            }\n");
     out.push_str("            self.exit_to(lca, pure, &mut cmds);\n");
+    out.push_str("            let __changed_path = self.state.path() != next_state.path();\n");
     out.push_str("            self.state = next_state;\n");
+    out.push_str("            if __changed_path {\n                self.state_epoch += 1;\n            }\n");
+    out.push_str("            self.dirty_views |= Self::ALL_VIEWS_MASK;\n");
     out.push_str("            self.enter_chain(self.state.path(), lca, pure, &mut cmds);\n");
+    out.push_str("        } else {\n");
+    out.push_str("            self.dirty_views |= Self::ALL_VIEWS_MASK;\n");
     out.push_str("        }\n");
 
     // Trigger event-driven effects
@@ -1578,7 +1608,39 @@ pub fn emit_rust_context(
     out.push_str("    }\n\n");
     out.push_str("    pub fn active_activation_ids(&self) -> Vec<u64> {\n");
     out.push_str("        self.active_stack.iter().map(|(_, aid)| *aid).collect()\n");
-    out.push_str("    }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    /// Monotonic discrete-state epoch (increments ONLY on state path change).\n");
+    out.push_str("    pub fn state_epoch(&self) -> u64 {\n        self.state_epoch\n    }\n\n");
+    out.push_str("    /// Dirty view bitmask accumulated since last `take_dirty_views()`.\n");
+    out.push_str("    pub fn dirty_views(&self) -> u64 {\n        self.dirty_views\n    }\n\n");
+    out.push_str("    /// Atomically reads and clears the dirty view bitmask.\n");
+    out.push_str("    pub fn take_dirty_views(&mut self) -> u64 {\n        let mask = self.dirty_views;\n        self.dirty_views = 0;\n        mask\n    }\n\n");
+    out.push_str("    /// Explicitly mark specific view bit(s) dirty.\n");
+    out.push_str("    pub fn mark_view_dirty(&mut self, mask: u64) {\n        self.dirty_views |= mask;\n    }\n\n");
+    out.push_str("    /// O(1) static check: is `event` accepted in the current discrete state?\n");
+    out.push_str("    pub fn can_accept(&self, event: &str) -> bool {\n");
+    out.push_str("        matches!((self.state.path(), event),\n");
+    let mut can_accept_arms: Vec<String> = Vec::new();
+    for leaf in &leaves {
+        let mut chain = rust_chain_of(&leaf.full_path, &flat, &idx_map);
+        chain.reverse();
+        for (ev_key, _, _) in &ev_variants {
+            let accepted = chain
+                .iter()
+                .any(|sc| edge_by_scope_ev.contains_key(&(sc, ev_key.as_str())))
+                || edge_by_scope_ev.contains_key(&("", ev_key.as_str()));
+            if accepted {
+                can_accept_arms.push(format!("            ({:?}, {:?})", leaf.full_path, ev_key));
+            }
+        }
+    }
+    if can_accept_arms.is_empty() {
+        out.push_str("            (\"__never__\", \"__never__\")\n");
+    } else {
+        out.push_str(&can_accept_arms.join(" |\n"));
+        out.push('\n');
+    }
+    out.push_str("        )\n    }\n");
     for v in &ctx.views {
         let vfn = format!("view_{}", to_snake(&v.name));
         let vty = rust_type(&v.ret_ty);

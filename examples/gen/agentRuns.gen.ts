@@ -362,6 +362,8 @@ export interface AgentRunsContextHandle {
   readonly subscribe: (listener: () => void) => () => void;
   readonly subscribeView: (viewName: keyof AgentRunsViews & string, listener: () => void) => () => void;
   readonly in: AgentRunsInApi;
+  readonly canAccept: (event: string, key?: string | number) => boolean;
+  readonly getStateEpoch: () => number;
   readonly views: AgentRunsViews;
   readonly inspect: () => ContextInspection;
   readonly pruneIdle: () => number;
@@ -402,6 +404,8 @@ export function createAgentRunsContext<TPorts extends AgentRunsPorts = AgentRuns
     subscribe: (listener) => rt.subscribe(listener),
     subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),
     in: inApi,
+    canAccept: (event, key) => rt.canAccept(event, key),
+    getStateEpoch: () => rt.getStateEpoch(),
     views: viewsApi,
     inspect: () => rt.inspect(),
     pruneIdle: () => rt.pruneIdle(),

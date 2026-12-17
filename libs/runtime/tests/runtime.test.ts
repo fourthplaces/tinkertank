@@ -1447,19 +1447,104 @@ test('canAccept(event, key?) reflects exact active HSM state, root transitions, 
   assert.equal(rt.canAccept('resetAll'), true);
   assert.equal(rt.canAccept('undeclared'), false);
 
+  const epoch0 = rt.getStateEpoch();
   rt.dispatch('start', {});
   assert.equal(rt.canAccept('start'), false);
   assert.equal(rt.canAccept('cancel'), true);
+  const epoch1 = rt.getStateEpoch();
+  assert.ok(epoch1 > epoch0, 'discrete transition must bump stateEpoch');
 
-  // Keyed instance checks
+  // Keyed instance checks + epoch increments on spawn/transition/prune
   assert.equal(rt.canAccept('openItem', 'k1'), true);
   assert.equal(rt.canAccept('closeItem', 'k1'), false);
   rt.dispatch('openItem', { id: 'k1' });
+  const epoch2 = rt.getStateEpoch();
+  assert.ok(epoch2 > epoch1, 'keyed instance spawn/transition must bump stateEpoch');
   assert.equal(rt.canAccept('openItem', 'k1'), false);
   assert.equal(rt.canAccept('closeItem', 'k1'), true);
   assert.equal(rt.canAccept('openItem', 'k2'), true);
+  rt.dispatch('closeItem', { id: 'k1' });
+  const epoch3 = rt.getStateEpoch();
+  assert.ok(epoch3 > epoch2);
+  const pruned = rt.pruneIdle();
+  assert.equal(pruned, 1);
+  assert.ok(rt.getStateEpoch() > epoch3, 'pruneIdle removing keyed instance must bump stateEpoch');
 
   rt.dispose();
   assert.equal(rt.canAccept('cancel'), false);
+});
+
+test('stateEpoch does NOT increment on passive in-state data mutations', () => {
+  const rt = createContextRuntime(
+    {
+      name: 'epochPassiveDemo',
+      inFacts: ['editQuery', 'goActive'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'flow',
+          eachKey: null,
+          initialState: 'idle',
+          dataDefaults: () => ({ query: '' }),
+          rootTransitions: [],
+          states: {
+            idle: {
+              path: 'idle',
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                { events: ['editQuery'], targets: [], emitPubs: [] },
+                { events: ['goActive'], targets: ['active'], emitPubs: [] },
+              ],
+            },
+            active: {
+              path: 'active',
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [],
+            },
+          },
+          properties: [],
+        },
+      ],
+      views: [],
+      effects: [],
+      resources: [],
+    },
+    {
+      pure: {
+        flow: {
+          idle: {
+            editQuery: (_s: unknown, ev: { q: string }, data: { query: string }) => {
+              data.query = ev.q;
+            },
+            goActive: (_s: unknown, _ev: unknown, next: { active(): unknown }) => next.active(),
+          },
+          active: {},
+        },
+      },
+      io: {},
+    },
+  );
+  const e0 = rt.getStateEpoch();
+  rt.dispatch('editQuery', { q: 'a' });
+  rt.dispatch('editQuery', { q: 'ab' });
+  rt.dispatch('editQuery', { q: 'abc' });
+  assert.equal(rt.getStateEpoch(), e0, 'in-state data edits must NOT bump stateEpoch');
+  rt.dispatch('goActive', {});
+  assert.equal(rt.getStateEpoch(), e0 + 1, 'state transition must bump stateEpoch by 1');
+  rt.dispose();
 });
 

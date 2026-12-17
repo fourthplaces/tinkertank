@@ -229,6 +229,8 @@ export interface DropdownContextHandle {
   readonly subscribe: (listener: () => void) => () => void;
   readonly subscribeView: (viewName: keyof DropdownViews & string, listener: () => void) => () => void;
   readonly in: DropdownInApi;
+  readonly canAccept: (event: string, key?: string | number) => boolean;
+  readonly getStateEpoch: () => number;
   readonly views: DropdownViews;
   readonly inspect: () => ContextInspection;
   readonly dispose: () => void;
@@ -265,6 +267,8 @@ export function createDropdownContext(opts: {
     subscribe: (listener) => rt.subscribe(listener),
     subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),
     in: inApi,
+    canAccept: (event, key) => rt.canAccept(event, key),
+    getStateEpoch: () => rt.getStateEpoch(),
     views: viewsApi,
     inspect: () => rt.inspect(),
     dispose: () => rt.dispose(),

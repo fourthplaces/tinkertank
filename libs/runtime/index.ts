@@ -634,6 +634,8 @@ export interface RuntimeInstance {
   dispatch(name: string, payload?: Record<string, unknown>): void;
   /** Structural check: true iff at least one active state (or root transition) in this context accepts `name` (optionally scoped to keyed instance `key`). */
   canAccept(name: string, key?: string | number): boolean;
+  /** Monotonic counter incremented ONLY when a machine's discrete state path changes or a keyed instance is added/removed (NOT on in-state data updates). */
+  getStateEpoch(): number;
   evalView(name: string): unknown;
   inspect(): ContextInspection;
   propertyStats(): Record<string, number>;
@@ -670,6 +672,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   let disposed = false;
   let seq = 0;
+  let stateEpoch = 0;
   let nextActivationId = 1;
   let nextLaunchId = 1;
   let nextHandleId = 1;
@@ -1671,8 +1674,15 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
     }
 
+    const pathChanged =
+      curChain.length !== targetChain.length ||
+      curChain.some((p, idx) => p !== targetChain[idx]);
+
     exitStackTo(mspec, inst, lca);
     enterNodes(mspec, inst, targetChain, lca, fields);
+    if (pathChanged) {
+      stateEpoch += 1;
+    }
     invalidateMachineViews(mspec.name);
     reconcileResources(mspec.name);
   }
@@ -1685,6 +1695,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       timers: [],
     };
     instances.get(mspec.name)!.set(instanceKey, inst);
+    if (mspec.eachKey) {
+      stateEpoch += 1;
+    }
     if (mspec.initialState) {
       const chain = descendToLeaf(mspec, mspec.initialState);
       enterNodes(mspec, inst, chain, 0, {});
@@ -2040,6 +2053,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
           if (hasRes) continue;
           mInsts.delete(k);
+          stateEpoch += 1;
           markKeyDirty(mspec.name, k);
         }
       }
@@ -2259,6 +2273,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
       return false;
     },
+    getStateEpoch: () => stateEpoch,
     evalView,
     inspect(): ContextInspection {
       if (cachedInspection !== null) return cachedInspection;
@@ -2336,6 +2351,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         }
       }
       if (pruned > 0) {
+        stateEpoch += 1;
         for (const mname of dirtyMachines) {
           const mspec = machineMap.get(mname);
           if (mspec) refreshMachineSnap(mspec);
