@@ -632,6 +632,8 @@ export interface RuntimeInstance {
   /** Subscribe ONLY to changes affecting a specific declared view (O(1) selective invalidation). */
   subscribeView(viewName: string, listener: () => void, opts?: { readonly eager?: boolean }): () => void;
   dispatch(name: string, payload?: Record<string, unknown>): void;
+  /** Structural check: true iff at least one active state (or root transition) in this context accepts `name` (optionally scoped to keyed instance `key`). */
+  canAccept(name: string, key?: string | number): boolean;
   evalView(name: string): unknown;
   inspect(): ContextInspection;
   propertyStats(): Record<string, number>;
@@ -2210,6 +2212,52 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         throw new Error(`[${spec.name}] Undeclared 'in' fact '${name}'`);
       }
       enqueue(name, payload);
+    },
+    canAccept(name: string, key?: string | number): boolean {
+      if (disposed || !allowedIn.has(name)) return false;
+      for (const mspec of spec.machines) {
+        if (mspec.rootTransitions.some((t) => t.events.includes(name))) {
+          return true;
+        }
+        const mInsts = instances.get(mspec.name);
+        if (!mInsts) continue;
+        if (mspec.eachKey) {
+          if (key !== undefined) {
+            const inst = mInsts.get(String(key));
+            if (inst) {
+              for (let i = inst.stack.length - 1; i >= 0; i--) {
+                if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                  return true;
+                }
+              }
+            } else if (mspec.initialState) {
+              let cur: string | undefined = mspec.initialState;
+              while (cur) {
+                const sm = mspec.states[cur];
+                if (sm?.transitions.some((t) => t.events.includes(name))) return true;
+                cur = sm?.initialChild;
+              }
+            }
+          } else {
+            for (const inst of mInsts.values()) {
+              for (let i = inst.stack.length - 1; i >= 0; i--) {
+                if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                  return true;
+                }
+              }
+            }
+          }
+        } else {
+          const inst = mInsts.get('__singleton__');
+          if (!inst) continue;
+          for (let i = inst.stack.length - 1; i >= 0; i--) {
+            if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
     },
     evalView,
     inspect(): ContextInspection {

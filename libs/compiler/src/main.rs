@@ -1,6 +1,6 @@
 use machine::ast::{Context, FileAst, TypesFile, Workspace};
 use machine::emit::{rust as emit_rust, ts as emit_ts};
-use machine::{checker, parser, ts_guard, view};
+use machine::{checker, inspect, parser, ts_guard, view};
 
 use std::collections::BTreeMap;
 use std::env;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage:\n  machine check [--dir <contexts_dir>] <file.machine...>\n  machine view <file.machine>\n  machine build --emit ts|rust [--runtime <import>] --out <dir> <file.machine...>\n  machine dev --emit ts|rust [--runtime <import>] --out <dir> [--check-dir <dir>] [--interval-ms <ms>] <file.machine...>");
+        eprintln!("Usage:\n  machine check [--dir <contexts_dir>] <file.machine...>\n  machine view <file.machine>\n  machine inspect [--json] <file.machine>\n  machine build --emit ts|rust [--runtime <import>] --out <dir> <file.machine...>\n  machine dev --emit ts|rust [--runtime <import>] --out <dir> [--check-dir <dir>] [--interval-ms <ms>] <file.machine...>");
         process::exit(2);
     }
 
@@ -73,6 +73,29 @@ fn main() {
                 Ok(FileAst::Context(c)) => print!("{}", view::render_linear_statechart(&c)),
                 Ok(FileAst::Workspace(w)) => println!("workspace {} (layers: {:?})", w.name, w.layers),
                 Ok(FileAst::Types(tf)) => println!("types {} ({} declarations)", tf.name, tf.types.len()),
+                Err(e) => {
+                    eprintln!("parse error in {path}: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "inspect" => {
+            let path = args.iter().skip(1).find(|a| !a.starts_with("--")).unwrap_or_else(|| {
+                eprintln!("Usage: machine inspect [--json] <file.machine>");
+                process::exit(2);
+            });
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("failed to read {path}: {e}");
+                process::exit(1);
+            });
+            match parser::parse_file(&src) {
+                Ok(FileAst::Context(c)) => print!("{}", inspect::render_manifest_json(&c)),
+                Ok(FileAst::Workspace(w)) => {
+                    println!("{{\"schema\":\"machine.workspace.v1\",\"name\":\"{}\",\"layers\":{:?}}}", w.name, w.layers)
+                }
+                Ok(FileAst::Types(tf)) => {
+                    println!("{{\"schema\":\"machine.types.v1\",\"name\":\"{}\",\"count\":{}}}", tf.name, tf.types.len())
+                }
                 Err(e) => {
                     eprintln!("parse error in {path}: {e}");
                     process::exit(1);

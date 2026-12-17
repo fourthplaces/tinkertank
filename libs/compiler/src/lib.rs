@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod checker;
 pub mod emit;
+pub mod inspect;
 pub mod lexer;
 pub mod parser;
 pub mod ts_guard;

@@ -287,7 +287,11 @@ export async function verifyContext(
           for (const propName of m.properties) {
             propertyChecks[propName] = (propertyChecks[propName] ?? 0) + 1;
             const fn = getHandler(mpure.properties, propName);
-            if (!fn) continue;
+            if (!fn) {
+              throw new Error(
+                `[machine verify] Missing property handler in '${spec.name}': expected \`${m.name}.properties[${JSON.stringify(propName)}]\` in pure implementation`,
+              );
+            }
             if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
             for (const mutated of mutateSnapshotVariants(after, ev, spec)) {
               const res = callFn(fn, before, mutated, ev, opts.kernels ?? {});

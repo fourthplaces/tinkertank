@@ -1377,3 +1377,89 @@ test('latest deadline replacement cancels superseded timer and stay emit pub pre
   rt.dispose();
   assert.equal(pendingTimers, 0, 'dispose must leave zero pending deadline timers');
 });
+
+test('canAccept(event, key?) reflects exact active HSM state, root transitions, and keyed instances', () => {
+  const mkState = (path: string, event: string, target: string) => ({
+    path,
+    parent: null,
+    initialChild: null,
+    ownFields: [],
+    defaults: () => ({}),
+    onEnterHooks: [],
+    onEnterPub: [],
+    onExitPub: [],
+    timers: [],
+    transitions: [{ events: [event], targets: [target], emitPubs: [] }],
+  });
+  const rt = createContextRuntime(
+    {
+      name: 'canAcceptDemo',
+      inFacts: ['start', 'cancel', 'resetAll', 'openItem', 'closeItem'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'flow',
+          eachKey: null,
+          initialState: 'idle',
+          dataDefaults: () => ({}),
+          rootTransitions: [{ events: ['resetAll'], targets: ['idle'], emitPubs: [] }],
+          states: {
+            idle: mkState('idle', 'start', 'active'),
+            active: mkState('active', 'cancel', 'idle'),
+          },
+          properties: [],
+        },
+        {
+          name: 'items',
+          eachKey: 'id',
+          initialState: 'closed',
+          dataDefaults: () => ({}),
+          rootTransitions: [],
+          states: {
+            closed: mkState('closed', 'openItem', 'open'),
+            open: mkState('open', 'closeItem', 'closed'),
+          },
+          properties: [],
+        },
+      ],
+      views: [],
+      effects: [],
+      resources: [],
+    },
+    {
+      pure: {
+        flow: {
+          root: { resetAll: (_s: unknown, _e: unknown, next: { idle(): unknown }) => next.idle() },
+          idle: { start: (_s: unknown, _e: unknown, next: { active(): unknown }) => next.active() },
+          active: { cancel: (_s: unknown, _e: unknown, next: { idle(): unknown }) => next.idle() },
+        },
+        items: {
+          closed: { openItem: (_s: unknown, _e: unknown, next: { open(): unknown }) => next.open() },
+          open: { closeItem: (_s: unknown, _e: unknown, next: { closed(): unknown }) => next.closed() },
+        },
+      },
+      io: {},
+    },
+  );
+
+  assert.equal(rt.canAccept('start'), true);
+  assert.equal(rt.canAccept('cancel'), false);
+  assert.equal(rt.canAccept('resetAll'), true);
+  assert.equal(rt.canAccept('undeclared'), false);
+
+  rt.dispatch('start', {});
+  assert.equal(rt.canAccept('start'), false);
+  assert.equal(rt.canAccept('cancel'), true);
+
+  // Keyed instance checks
+  assert.equal(rt.canAccept('openItem', 'k1'), true);
+  assert.equal(rt.canAccept('closeItem', 'k1'), false);
+  rt.dispatch('openItem', { id: 'k1' });
+  assert.equal(rt.canAccept('openItem', 'k1'), false);
+  assert.equal(rt.canAccept('closeItem', 'k1'), true);
+  assert.equal(rt.canAccept('openItem', 'k2'), true);
+
+  rt.dispose();
+  assert.equal(rt.canAccept('cancel'), false);
+});
+
