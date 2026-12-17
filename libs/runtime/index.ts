@@ -636,7 +636,7 @@ export interface RuntimeInstance {
   canAccept(name: string, key?: string | number): boolean;
   /** Monotonic counter incremented ONLY when a machine's discrete state path changes or a keyed instance is added/removed (NOT on in-state data updates). */
   getStateEpoch(): number;
-  evalView(name: string): unknown;
+  evalView(name: string, params?: unknown): unknown;
   inspect(): ContextInspection;
   propertyStats(): Record<string, number>;
   /** Remove keyed machine instances currently resting in their initial state with zero active timers/effects/resources. */
@@ -1006,7 +1006,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
   }
 
-  function evalViewRaw(viewName: string): unknown {
+  function evalViewRaw(viewName: string, params?: unknown): unknown {
     const vmeta = viewMetaMap.get(viewName);
     if (!vmeta) return null;
     const fn = getHandler(pure.views, viewName);
@@ -1043,7 +1043,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
         }
       }
-      return callFn(fn, readsObj, kernels);
+      return params !== undefined ? callFn(fn, readsObj, params, kernels) : callFn(fn, readsObj, kernels);
     }
 
     const r = vmeta.reads[0] as { readonly kind: 'local'; readonly machine: string; readonly state: string | null };
@@ -1056,15 +1056,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       for (const [k, inst] of mInsts.entries()) {
         rec[k] = projectState(inst);
       }
-      return callFn(fn, rec, data, kernels);
+      return params !== undefined ? callFn(fn, rec, data, params, kernels) : callFn(fn, rec, data, kernels);
     }
     const inst = mInsts.get('__singleton__');
     if (!inst) return null;
     if (r.state && !activeNodeFor(inst, r.state)) return null;
-    return callFn(fn, projectState(inst), data, kernels);
+    return params !== undefined
+      ? callFn(fn, projectState(inst), data, params, kernels)
+      : callFn(fn, projectState(inst), data, kernels);
   }
 
-  function evalView(viewName: string): unknown {
+  function evalView(viewName: string, params?: unknown): unknown {
+    if (params !== undefined) {
+      return evalViewRaw(viewName, params);
+    }
     if (viewCache.has(viewName)) return viewCache.get(viewName);
     const val = evalViewRaw(viewName);
     viewCache.set(viewName, val);

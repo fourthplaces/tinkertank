@@ -943,8 +943,17 @@ pub fn emit_rust_context(
     for v in &ctx.views {
         let vfn = format!("view_{}", to_snake(&v.name));
         let vty = rust_type(&v.ret_ty);
+        let extra_params: String = v
+            .params
+            .iter()
+            .map(|p| {
+                let pty = rust_type(&p.ty);
+                let pty_arg = if pty == "String" { "&str".to_string() } else { pty };
+                format!(", {}: {pty_arg}", to_snake(&p.name))
+            })
+            .collect();
         out.push_str(&format!(
-            "    /// View `{}`\n    fn {vfn}(&self, state: &{pascal}State, data: &{pascal}Data) -> {vty};\n",
+            "    /// View `{}`\n    fn {vfn}(&self, state: &{pascal}State, data: &{pascal}Data{extra_params}) -> {vty};\n",
             v.name
         ));
     }
@@ -1644,8 +1653,22 @@ pub fn emit_rust_context(
     for v in &ctx.views {
         let vfn = format!("view_{}", to_snake(&v.name));
         let vty = rust_type(&v.ret_ty);
+        let extra_params: String = v
+            .params
+            .iter()
+            .map(|p| {
+                let pty = rust_type(&p.ty);
+                let pty_arg = if pty == "String" { "&str".to_string() } else { pty };
+                format!(", {}: {pty_arg}", to_snake(&p.name))
+            })
+            .collect();
+        let extra_args: String = v
+            .params
+            .iter()
+            .map(|p| format!(", {}", to_snake(&p.name)))
+            .collect();
         out.push_str(&format!(
-            "\n    pub fn {vfn}(&self, pure: &impl {pascal}Pure) -> {vty} {{\n        pure.{vfn}(&self.state, &self.data)\n    }}\n"
+            "\n    pub fn {vfn}(&self, pure: &impl {pascal}Pure{extra_params}) -> {vty} {{\n        pure.{vfn}(&self.state, &self.data{extra_args})\n    }}\n"
         ));
     }
     out.push_str("}\n\n");

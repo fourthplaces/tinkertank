@@ -1263,3 +1263,48 @@ fn effect_deadline_stay_emit_pub_and_dead_pub_fact_check() {
         "dead pub fact must be rejected by checker: {ddiags:?}"
     );
 }
+
+#[test]
+fn parameterized_views_emit_typed_rust_ts_and_manifest() {
+    let src = r#"
+        context tree (layer: domain) {
+          struct Row { id: string, label: string }
+          struct TreeWindow { total: u64, rows: Row[] }
+          in select(id: string)
+          machine flow {
+            data { selectedId: string = "" }
+            states initial idle {
+              idle { on select }
+            }
+          }
+          pub view treeWindow(offset: u64, limit: u64): TreeWindow reads flow
+        }
+    "#;
+    let FileAst::Context(ctx) = parser::parse_file(src).unwrap() else { panic!() };
+    let diags = checker::check_all(None, &[], std::slice::from_ref(&ctx));
+    assert!(diags.is_empty(), "parameterized view must check cleanly: {diags:?}");
+
+    let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "../runtime");
+    assert!(
+        ts.contains("readonly treeWindow: (params: { readonly offset: number; readonly limit: number }) => TreeWindow;"),
+        "TS Views interface missing parameterized signature:\n{ts}"
+    );
+    assert!(
+        ts.contains("treeWindow: (params) => rt.evalView('treeWindow', params) as TreeWindow"),
+        "TS viewsApi missing params forwarding:\n{ts}"
+    );
+
+    let rs = machine::emit::rust::emit_rust_context(&ctx, &[], &[]).unwrap();
+    assert!(
+        rs.contains("fn view_tree_window(&self, state: &TreeState, data: &TreeData, offset: u64, limit: u64) -> TreeWindow;"),
+        "Rust Pure trait missing parameterized view:\n{rs}"
+    );
+    assert!(
+        rs.contains("pub fn view_tree_window(&self, pure: &impl TreePure, offset: u64, limit: u64) -> TreeWindow"),
+        "Rust Machine missing parameterized view:\n{rs}"
+    );
+
+    let manifest = machine::inspect::render_manifest_json(&ctx);
+    assert!(manifest.contains("\"params\":"), "manifest missing view params:\n{manifest}");
+    assert!(manifest.contains("\"offset\": \"u64\""), "manifest missing offset param:\n{manifest}");
+}

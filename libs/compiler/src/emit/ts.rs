@@ -645,7 +645,20 @@ pub fn emit_ts_context(
         } else {
             ts_type(&v.ret_ty)
         };
-        out.push_str(&format!("  readonly {}: () => {ret};\n", v.name));
+        if v.params.is_empty() {
+            out.push_str(&format!("  readonly {}: () => {ret};\n", v.name));
+        } else {
+            let pfields: Vec<String> = v
+                .params
+                .iter()
+                .map(|p| format!("readonly {}: {}", p.name, ts_type(&p.ty)))
+                .collect();
+            out.push_str(&format!(
+                "  readonly {}: (params: {{ {} }}) => {ret};\n",
+                v.name,
+                pfields.join("; ")
+            ));
+        }
     }
     out.push_str("}\n\n");
 
@@ -1042,8 +1055,18 @@ pub fn emit_ts_context(
                 let mp = to_pascal(mname);
                 let is_keyed = machine_by_name.get(mname).is_some_and(|m| m.each_key.is_some());
                 let st_ty = ts_view_state_type(&pascal, &mp, v, is_keyed);
+                let param_arg = if v.params.is_empty() {
+                    String::new()
+                } else {
+                    let pfields: Vec<String> = v
+                        .params
+                        .iter()
+                        .map(|p| format!("readonly {}: {}", p.name, ts_type(&p.ty)))
+                        .collect();
+                    format!(", params: {{ {} }}", pfields.join("; "))
+                };
                 out.push_str(&format!(
-                    "    readonly {}: (state: {st_ty}, data: {pascal}{mp}Data{kernel_param}) => {};\n",
+                    "    readonly {}: (state: {st_ty}, data: {pascal}{mp}Data{param_arg}{kernel_param}) => {};\n",
                     v.name,
                     ts_type(&v.ret_ty)
                 ));
@@ -1074,8 +1097,18 @@ pub fn emit_ts_context(
                         ));
                     }
                 }
+                let param_arg = if v.params.is_empty() {
+                    String::new()
+                } else {
+                    let pfields: Vec<String> = v
+                        .params
+                        .iter()
+                        .map(|p| format!("readonly {}: {}", p.name, ts_type(&p.ty)))
+                        .collect();
+                    format!(", params: {{ {} }}", pfields.join("; "))
+                };
                 out.push_str(&format!(
-                    "    readonly {}: (reads: {{ {} }}{kernel_param}) => {};\n",
+                    "    readonly {}: (reads: {{ {} }}{param_arg}{kernel_param}) => {};\n",
                     v.name,
                     fields.join("; "),
                     ts_type(&v.ret_ty)
@@ -1250,10 +1283,17 @@ pub fn emit_ts_context(
         } else {
             ts_type(&v.ret_ty)
         };
-        out.push_str(&format!(
-            "    {}: () => rt.evalView('{}') as {ret},\n",
-            v.name, v.name
-        ));
+        if v.params.is_empty() {
+            out.push_str(&format!(
+                "    {}: () => rt.evalView('{}') as {ret},\n",
+                v.name, v.name
+            ));
+        } else {
+            out.push_str(&format!(
+                "    {}: (params) => rt.evalView('{}', params) as {ret},\n",
+                v.name, v.name
+            ));
+        }
     }
     out.push_str("  });\n");
 

@@ -561,6 +561,11 @@ impl Parser {
     fn parse_view(&mut self, is_pub: bool, span: Span) -> Result<ViewDecl, String> {
         self.expect_kw("view")?;
         let (name, _) = self.expect_ident()?;
+        let params = if self.eat_kind(TokenKind::LParen) {
+            self.parse_field_list(TokenKind::RParen)?
+        } else {
+            Vec::new()
+        };
         self.expect_kind(TokenKind::Colon)?;
         let ret_ty = self.parse_type_ref()?;
         self.expect_kw("reads")?;
@@ -572,7 +577,7 @@ impl Parser {
                 break;
             }
         }
-        Ok(ViewDecl { is_pub, name, ret_ty, reads, span })
+        Ok(ViewDecl { is_pub, name, params, ret_ty, reads, span })
     }
 
     fn parse_read_path(&mut self) -> Result<ReadPath, String> {

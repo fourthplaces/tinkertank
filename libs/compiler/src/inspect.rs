@@ -105,12 +105,18 @@ pub fn render_manifest_json(ctx: &Context) -> String {
             TypeRef::Named { name, .. } => struct_fields.get(name.as_str()).copied().unwrap_or(&[]),
             _ => &[],
         };
+        let params_part = if v.params.is_empty() {
+            String::new()
+        } else {
+            format!(", \"params\": {}", render_fields(&v.params))
+        };
         out.push_str(&format!(
-            "\n    {}: {{ \"pub\": {}, \"type\": {}, \"fields\": {} }}",
+            "\n    {}: {{ \"pub\": {}, \"type\": {}, \"fields\": {}{} }}",
             json_str(&v.name),
             if v.is_pub { "true" } else { "false" },
             json_str(&type_name),
-            render_fields(resolved_fields)
+            render_fields(resolved_fields),
+            params_part
         ));
     }
     if !ctx.views.is_empty() {

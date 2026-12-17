@@ -245,6 +245,7 @@ pub enum TriggerAtom {
 pub struct ViewDecl {
     pub is_pub: bool,
     pub name: String,
+    pub params: Vec<Field>,
     pub ret_ty: TypeRef,
     pub reads: Vec<ReadPath>,
     pub span: Span,
