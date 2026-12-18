@@ -1,0 +1,2038 @@
+//! Zero-dependency launch-fenced HSM runtime for `.machine` v0.
+//!
+//! Guarantees:
+//! - Real Harel/Samek hierarchical states (LCA exit innermost-out, enter outermost-in,
+//!   ancestor-field preservation on sibling transitions, leaf-to-root event bubbling).
+//! - Orthogonal multi-machine regions per context.
+//! - Keyed multi-instance machines (`each <keyField>: string | u64`) with per-instance
+//!   effect/resource/timer fencing and unkeyed broadcast routing.
+//! - Fixed (`after 2s`) and dynamic (`after retryDelayMs`) state-scoped timers via `ClockPort`.
+//! - Three monotonic fence tokens: `activationId` (per state node), `launchId` (per effect run),
+//!   and `handleId` (per keyed resource handle) + auto-attached key on emits.
+//! - Open-vs-abort resource cleanup race safety.
+export const realClock = {
+    now: () => Date.now(),
+    setTimeout(fn, ms) {
+        const h = globalThis.setTimeout(fn, ms);
+        return () => globalThis.clearTimeout(h);
+    },
+};
+function createContextBus() {
+    const listeners = new Set();
+    const queue = [];
+    let draining = false;
+    return {
+        publish(fact, payload) {
+            queue.push({ fact, payload });
+            if (draining)
+                return;
+            draining = true;
+            try {
+                while (queue.length > 0) {
+                    const next = queue.shift();
+                    for (const fn of Array.from(listeners)) {
+                        fn(next.fact, next.payload);
+                    }
+                }
+            }
+            finally {
+                draining = false;
+            }
+        },
+        subscribe(fn) {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+        },
+    };
+}
+function asRecord(v) {
+    return v && typeof v === 'object' ? v : {};
+}
+function getHandler(table, key) {
+    const rec = asRecord(table);
+    const fn = rec[key];
+    return typeof fn === 'function' ? fn : undefined;
+}
+function callFn(fn, ...args) {
+    return fn(...args);
+}
+function isPlainObject(v) {
+    if (typeof v !== 'object' || v === null || Array.isArray(v))
+        return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+}
+/**
+ * Shallow-safe structural clone used ONLY for property `before` snapshots and flight recorder.
+ * Preserves opaque `value type` instances (`Uint8Array`, `Map`, `Set`, class instances) and
+ * avoids `JSON.parse(JSON.stringify(...))` overhead/corruption.
+ */
+function cloneSnapshot(v, depth = 0) {
+    if (v === null || typeof v !== 'object' || depth > 8)
+        return v;
+    if (Array.isArray(v)) {
+        const out = new Array(v.length);
+        for (let i = 0; i < v.length; i++)
+            out[i] = cloneSnapshot(v[i], depth + 1);
+        return out;
+    }
+    if (!isPlainObject(v))
+        return v;
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+        out[k] = cloneSnapshot(val, depth + 1);
+    }
+    return out;
+}
+function packArgs(fields, args) {
+    if (args.length === 1 && fields.length > 0 && isPlainObject(args[0]) && fields[0] in args[0]) {
+        return { ...args[0] };
+    }
+    const obj = {};
+    for (let i = 0; i < fields.length; i++) {
+        obj[fields[i]] = args[i];
+    }
+    return obj;
+}
+function resourceKeyOf(item) {
+    if (typeof item === 'string' || typeof item === 'number')
+        return String(item);
+    if (isPlainObject(item) && typeof item.id === 'string')
+        return item.id;
+    throw new Error(`Invalid resource key item (expected string, number, or { id: string }): ${JSON.stringify(item)}`);
+}
+function isPromiseLike(v) {
+    return ((typeof v === 'object' || typeof v === 'function') &&
+        v !== null &&
+        'then' in v &&
+        typeof v.then === 'function');
+}
+function ancestorsOf(mspec, path) {
+    const chain = [];
+    let cur = path;
+    while (cur) {
+        chain.push(cur);
+        cur = mspec.states[cur]?.parent ?? null;
+    }
+    chain.reverse();
+    return chain;
+}
+function descendToLeaf(mspec, path) {
+    const chain = ancestorsOf(mspec, path);
+    let cur = path;
+    while (true) {
+        const initCh = mspec.states[cur]?.initialChild ?? null;
+        if (!initCh)
+            break;
+        cur = `${cur}.${initCh}`;
+        chain.push(cur);
+    }
+    return chain;
+}
+export function createMachineGroup(opts) {
+    const clock = opts?.clock ?? realClock;
+    const rawBus = createContextBus();
+    const maxTrace = opts?.maxTraceEvents ?? 0;
+    const members = new Map();
+    const listeners = new Set();
+    const regListeners = new Set();
+    const flightTrace = [];
+    let traceSeq = 0;
+    let cachedInspection = null;
+    let batchDepth = 0;
+    const deferredNotifiers = new Set();
+    const flushDeferred = () => {
+        while (deferredNotifiers.size > 0) {
+            const toRun = Array.from(deferredNotifiers);
+            deferredNotifiers.clear();
+            for (const fn of toRun)
+                fn();
+        }
+    };
+    const runBatch = (fn) => {
+        batchDepth += 1;
+        try {
+            return fn();
+        }
+        finally {
+            batchDepth -= 1;
+            if (batchDepth === 0) {
+                flushDeferred();
+            }
+        }
+    };
+    const bus = {
+        publish(fact, payload) {
+            runBatch(() => rawBus.publish(fact, payload));
+        },
+        subscribe(fn) {
+            return rawBus.subscribe(fn);
+        },
+    };
+    const deferNotify = (fn) => {
+        if (batchDepth > 0) {
+            deferredNotifiers.add(fn);
+            return;
+        }
+        fn();
+    };
+    const notifyGroupListeners = () => {
+        for (const fn of listeners)
+            fn();
+    };
+    const notify = () => {
+        cachedInspection = null;
+        deferNotify(notifyGroupListeners);
+    };
+    return {
+        clock,
+        bus,
+        batch: runBatch,
+        deferNotify,
+        register(name, rt) {
+            let key = name;
+            let idx = 2;
+            while (members.has(key)) {
+                key = `${name}#${idx++}`;
+            }
+            const unsub = rt.subscribe(notify);
+            members.set(key, { rt, unsub });
+            for (const rl of regListeners)
+                rl(key, rt);
+            notify();
+            return () => {
+                const entry = members.get(key);
+                if (entry && entry.rt === rt) {
+                    entry.unsub();
+                    members.delete(key);
+                    notify();
+                }
+            };
+        },
+        recordEvent(context, at, type, payload) {
+            if (maxTrace <= 0)
+                return;
+            flightTrace.push({
+                seq: ++traceSeq,
+                at,
+                context,
+                type,
+                payload: cloneSnapshot(payload),
+            });
+            if (flightTrace.length > maxTrace) {
+                flightTrace.shift();
+            }
+        },
+        getContext(name) {
+            return members.get(name)?.rt;
+        },
+        onRegister(listener) {
+            regListeners.add(listener);
+            return () => {
+                regListeners.delete(listener);
+            };
+        },
+        inspect() {
+            if (cachedInspection !== null)
+                return cachedInspection;
+            const out = {};
+            for (const [k, { rt }] of members.entries()) {
+                out[k] = rt.inspect();
+            }
+            cachedInspection = Object.freeze(out);
+            return cachedInspection;
+        },
+        exportTrace() {
+            return Object.freeze(flightTrace.slice());
+        },
+        clearTrace() {
+            flightTrace.length = 0;
+        },
+        replayTrace(trace, replayClock) {
+            let replayed = 0;
+            let prevAt = null;
+            for (const entry of trace) {
+                if (replayClock && prevAt !== null && entry.at > prevAt) {
+                    replayClock.advance(entry.at - prevAt);
+                }
+                prevAt = entry.at;
+                // Skip internal effect/timer/cross-context events during external input replay
+                if (entry.type.includes('.') || entry.type.includes('/') || entry.type.startsWith('after:')) {
+                    continue;
+                }
+                const member = members.get(entry.context);
+                if (member) {
+                    member.rt.dispatch(entry.type, { ...entry.payload });
+                    replayed += 1;
+                }
+            }
+            return replayed;
+        },
+        names() {
+            return Array.from(members.keys());
+        },
+        size() {
+            return members.size;
+        },
+        subscribe(listener) {
+            listeners.add(listener);
+            return () => {
+                listeners.delete(listener);
+            };
+        },
+        dispose() {
+            const entries = Array.from(members.values()).reverse();
+            members.clear();
+            flightTrace.length = 0;
+            cachedInspection = null;
+            for (const { rt, unsub } of entries) {
+                unsub();
+                rt.dispose();
+            }
+            listeners.clear();
+            regListeners.clear();
+        },
+    };
+}
+export function createContextRuntime(spec, opts) {
+    if (opts.group && opts.clock) {
+        throw new Error(`[${spec.name}] Pass either 'group' or 'clock', not both (MachineGroup owns the shared clock)`);
+    }
+    const clock = opts.group?.clock ?? opts.clock ?? realClock;
+    const ports = opts.ports ?? {};
+    const kernels = opts.kernels ?? {};
+    const bus = opts.group?.bus ?? createContextBus();
+    const pure = asRecord(opts.pure);
+    const scheduleNotify = (fn) => {
+        if (opts.group) {
+            opts.group.deferNotify(fn);
+        }
+        else {
+            fn();
+        }
+    };
+    const io = asRecord(opts.io);
+    const enforceProperties = opts.enforceProperties ?? false;
+    const hasProperties = enforceProperties && spec.machines.some((m) => m.properties.length > 0);
+    const MAX_RECENT_EVENTS = 50;
+    const recentEventsRing = new Array(MAX_RECENT_EVENTS);
+    let recentEventsWrite = 0;
+    let recentEventsCount = 0;
+    let disposed = false;
+    let seq = 0;
+    let stateEpoch = 0;
+    let nextActivationId = 1;
+    let nextLaunchId = 1;
+    let nextHandleId = 1;
+    const machineMap = new Map();
+    const machineHandledEvents = new Map();
+    const eventToMachines = new Map();
+    const contextHandledFacts = new Set();
+    const triggerToEffects = new Map();
+    for (const eff of spec.effects) {
+        for (const tr of eff.triggers) {
+            let list = triggerToEffects.get(tr);
+            if (!list) {
+                list = [];
+                triggerToEffects.set(tr, list);
+            }
+            list.push(eff);
+            if (!tr.startsWith('enter:'))
+                contextHandledFacts.add(tr);
+        }
+    }
+    const autoPruneMachines = [];
+    const machineData = new Map();
+    const instances = new Map(); // machineName -> instanceKey -> MachineInstance
+    const machineStateSnaps = new Map();
+    const machineDataSnaps = new Map();
+    for (const m of spec.machines) {
+        machineMap.set(m.name, m);
+        const handled = new Set();
+        for (const t of m.rootTransitions) {
+            for (const ev of t.events)
+                handled.add(ev);
+        }
+        for (const smeta of Object.values(m.states)) {
+            for (const t of smeta.transitions) {
+                for (const ev of t.events)
+                    handled.add(ev);
+            }
+        }
+        for (const eff of spec.effects) {
+            const targetM = eff.inMachine ?? spec.machines[0]?.name;
+            if (targetM === m.name) {
+                for (const tr of eff.triggers) {
+                    if (!tr.startsWith('enter:'))
+                        handled.add(tr);
+                }
+            }
+        }
+        machineHandledEvents.set(m.name, handled);
+        for (const ev of handled) {
+            contextHandledFacts.add(ev);
+            let list = eventToMachines.get(ev);
+            if (!list) {
+                list = [];
+                eventToMachines.set(ev, list);
+            }
+            list.push(m);
+        }
+        if (m.eachKey && m.autoPrune && m.initialState) {
+            const initChain = descendToLeaf(m, m.initialState);
+            const initLeaf = initChain[initChain.length - 1];
+            if (initLeaf)
+                autoPruneMachines.push({ mspec: m, initLeaf });
+        }
+        const defaults = m.dataDefaults();
+        if (opts.initialData) {
+            const initSrc = asRecord(opts.initialData[m.name]);
+            for (const [k, v] of Object.entries(initSrc)) {
+                if (v !== undefined)
+                    defaults[k] = v;
+            }
+        }
+        machineData.set(m.name, defaults);
+        instances.set(m.name, new Map());
+    }
+    const activeEffects = new Map();
+    const effectQueues = new Map();
+    const activeResources = new Map(); // JSON.stringify([resName, instKey, key])
+    const propertyTriggerCount = new Map();
+    for (const m of spec.machines) {
+        for (const name of m.properties)
+            propertyTriggerCount.set(name, 0);
+    }
+    const queue = [];
+    let draining = false;
+    const unsubBus = bus.subscribe((fact, payload) => {
+        if (!contextHandledFacts.has(fact))
+            return;
+        enqueue(fact, payload);
+    });
+    function pureForMachine(machineName) {
+        return asRecord(pure[machineName]);
+    }
+    function projectState(inst) {
+        const leaf = inst.stack[inst.stack.length - 1];
+        const merged = { state: leaf ? leaf.path : '' };
+        for (const node of inst.stack) {
+            for (const [k, v] of Object.entries(node.fields)) {
+                merged[k] = v;
+            }
+        }
+        return merged;
+    }
+    function writeBackState(mspec, inst, projected) {
+        for (const node of inst.stack) {
+            const smeta = mspec.states[node.path];
+            if (!smeta)
+                continue;
+            for (const f of smeta.ownFields) {
+                if (f in projected) {
+                    node.fields[f] = projected[f];
+                }
+            }
+        }
+    }
+    function activeNodeFor(inst, statePath) {
+        return inst.stack.find((n) => n.path === statePath);
+    }
+    function isStateActive(inst, scopeState) {
+        // Unscoped effects/resources (scopeState === null) live for the context/instance
+        // lifetime, not for whichever top-level state happens to be active on stack[0].
+        if (!scopeState)
+            return 0;
+        const node = activeNodeFor(inst, scopeState);
+        return node ? node.activationId : null;
+    }
+    function refreshMachineSnap(m, changedKeys) {
+        const mInsts = instances.get(m.name);
+        if (m.eachKey) {
+            const prev = machineStateSnaps.get(m.name);
+            if (changedKeys && prev) {
+                const rec = { ...prev };
+                for (const k of changedKeys) {
+                    const inst = mInsts.get(k);
+                    if (inst) {
+                        rec[k] = projectState(inst);
+                    }
+                    else {
+                        delete rec[k];
+                    }
+                }
+                machineStateSnaps.set(m.name, rec);
+            }
+            else {
+                const rec = {};
+                for (const [k, inst] of mInsts.entries()) {
+                    rec[k] = projectState(inst);
+                }
+                machineStateSnaps.set(m.name, rec);
+            }
+        }
+        else {
+            const inst = mInsts.get('__singleton__');
+            machineStateSnaps.set(m.name, inst ? projectState(inst) : {});
+        }
+        machineDataSnaps.set(m.name, { ...(machineData.get(m.name) ?? {}) });
+    }
+    function assembleSnapshot() {
+        const out = {};
+        for (const m of spec.machines) {
+            out[m.name] = machineStateSnaps.get(m.name) ?? {};
+            out[`${m.name}Data`] = machineDataSnaps.get(m.name) ?? {};
+        }
+        return out;
+    }
+    function propertySnapshot(type, fence) {
+        const out = {};
+        const isTimer = type.startsWith('after:');
+        for (const m of spec.machines) {
+            const couldStep = (!fence?.machineName || fence.machineName === m.name) &&
+                (isTimer ||
+                    (machineHandledEvents.get(m.name)?.has(type) ?? false) ||
+                    Boolean(m.eachKey && m.autoPrune));
+            if (!couldStep) {
+                out[m.name] = machineStateSnaps.get(m.name) ?? {};
+                out[`${m.name}Data`] = machineDataSnaps.get(m.name) ?? {};
+                continue;
+            }
+            const mInsts = instances.get(m.name);
+            if (m.eachKey) {
+                const rec = {};
+                for (const [k, inst] of mInsts.entries()) {
+                    rec[k] = cloneSnapshot(projectState(inst));
+                }
+                out[m.name] = rec;
+            }
+            else {
+                const inst = mInsts.get('__singleton__');
+                out[m.name] = inst ? cloneSnapshot(projectState(inst)) : {};
+            }
+            out[`${m.name}Data`] = cloneSnapshot(machineData.get(m.name) ?? {});
+        }
+        return out;
+    }
+    function isFenceValid(fence) {
+        if (!fence)
+            return true;
+        if (fence.activationId !== undefined) {
+            const mInsts = fence.machineName ? instances.get(fence.machineName) : undefined;
+            const inst = mInsts && fence.instanceKey ? mInsts.get(fence.instanceKey) : undefined;
+            if (!inst || !inst.stack.some((n) => n.activationId === fence.activationId)) {
+                return false;
+            }
+        }
+        if (fence.launchId !== undefined && !activeEffects.has(fence.launchId))
+            return false;
+        if (fence.handleId !== undefined) {
+            let alive = false;
+            for (const r of activeResources.values()) {
+                if (r.handleId === fence.handleId && !r.revoked) {
+                    alive = true;
+                    break;
+                }
+            }
+            if (!alive)
+                return false;
+        }
+        return true;
+    }
+    function enqueue(type, payload, fence) {
+        if (disposed)
+            return;
+        queue.push({ type, payload, fence });
+        if (draining)
+            return;
+        const drainQueue = () => {
+            draining = true;
+            try {
+                while (!disposed && queue.length > 0) {
+                    const item = queue.shift();
+                    if (!isFenceValid(item.fence))
+                        continue;
+                    processEvent(item.type, item.payload, item.fence);
+                }
+            }
+            finally {
+                draining = false;
+            }
+        };
+        if (opts.group) {
+            opts.group.batch(drainQueue);
+        }
+        else {
+            drainQueue();
+        }
+    }
+    function cancelNodeTimers(inst, statePath, activationId) {
+        const keep = [];
+        for (const tm of inst.timers) {
+            if (tm.statePath === statePath && tm.activationId === activationId) {
+                tm.cancel();
+            }
+            else {
+                keep.push(tm);
+            }
+        }
+        inst.timers = keep;
+    }
+    function abortEffectsInNode(machineName, instanceKey, statePath, activationId) {
+        for (const [lid, fx] of Array.from(activeEffects.entries())) {
+            if (fx.machineName === machineName &&
+                fx.instanceKey === instanceKey &&
+                fx.scopeState === statePath &&
+                fx.activationId === activationId) {
+                activeEffects.delete(lid);
+                fx.cancelDeadline?.();
+                fx.cancelDeadline = undefined;
+                fx.controller.abort();
+            }
+        }
+        const prefix = `${JSON.stringify([machineName, instanceKey, statePath, activationId]).slice(0, -1)},`;
+        for (const qk of Array.from(effectQueues.keys())) {
+            if (qk.startsWith(prefix))
+                effectQueues.delete(qk);
+        }
+    }
+    function teardownResource(handle) {
+        handle.revoked = true;
+        handle.controller.abort();
+        if (handle.cleanup) {
+            const fn = handle.cleanup;
+            handle.cleanup = null;
+            void Promise.resolve(fn()).catch((err) => {
+                console.warn('[machine] resource cleanup failed:', err);
+            });
+        }
+    }
+    function abortResourcesInNode(machineName, instanceKey, statePath, activationId) {
+        for (const [rk, res] of Array.from(activeResources.entries())) {
+            if (res.machineName === machineName &&
+                res.instanceKey === instanceKey &&
+                res.scopeState === statePath &&
+                res.activationId === activationId) {
+                activeResources.delete(rk);
+                teardownResource(res);
+            }
+        }
+    }
+    const viewCache = new Map();
+    const viewSubscribers = new Map();
+    const eagerViewSubscribers = new Map();
+    const viewMetaMap = new Map();
+    const machineToViews = new Map();
+    const crossDepToViews = new Map(); // targetCtx -> targetView -> localViewNames
+    function invalidateMachineViews(machineName) {
+        const vs = machineToViews.get(machineName);
+        if (vs) {
+            for (const vname of vs)
+                viewCache.delete(vname);
+        }
+    }
+    for (const v of spec.views) {
+        viewMetaMap.set(v.name, v);
+        for (const r of v.reads) {
+            if (r.kind === 'local') {
+                const list = machineToViews.get(r.machine) ?? [];
+                if (!list.includes(v.name))
+                    list.push(v.name);
+                machineToViews.set(r.machine, list);
+            }
+            else {
+                let vm = crossDepToViews.get(r.context);
+                if (!vm) {
+                    vm = new Map();
+                    crossDepToViews.set(r.context, vm);
+                }
+                const list = vm.get(r.view) ?? [];
+                if (!list.includes(v.name))
+                    list.push(v.name);
+                vm.set(r.view, list);
+            }
+        }
+    }
+    function evalViewRaw(viewName, params) {
+        const vmeta = viewMetaMap.get(viewName);
+        if (!vmeta)
+            return null;
+        const fn = getHandler(pure.views, viewName);
+        if (!fn)
+            return null;
+        const isSingleLocal = vmeta.reads.length === 1 && vmeta.reads[0].kind === 'local';
+        if (!isSingleLocal) {
+            const readsObj = {};
+            for (const r of vmeta.reads) {
+                if (r.kind === 'cross') {
+                    const otherRt = opts.group?.getContext(r.context);
+                    if (!otherRt) {
+                        throw new Error(`[${spec.name}] View '${viewName}' reads '${r.context}/${r.view}', but context '${r.context}' is not registered in the same MachineGroup`);
+                    }
+                    readsObj[`${r.context}/${r.view}`] = otherRt.evalView(r.view);
+                }
+                else {
+                    const mspec = machineMap.get(r.machine);
+                    if (!mspec)
+                        return null;
+                    const data = machineData.get(r.machine) ?? {};
+                    const mInsts = instances.get(r.machine);
+                    if (mspec.eachKey) {
+                        const rec = {};
+                        for (const [k, inst] of mInsts.entries()) {
+                            rec[k] = projectState(inst);
+                        }
+                        readsObj[r.machine] = { state: rec, data };
+                    }
+                    else {
+                        const inst = mInsts.get('__singleton__');
+                        if (!inst)
+                            return null;
+                        if (r.state && !activeNodeFor(inst, r.state))
+                            return null;
+                        readsObj[r.machine] = { state: projectState(inst), data };
+                    }
+                }
+            }
+            return params !== undefined ? callFn(fn, readsObj, params, kernels) : callFn(fn, readsObj, kernels);
+        }
+        const r = vmeta.reads[0];
+        const mspec = machineMap.get(r.machine);
+        if (!mspec)
+            return null;
+        const data = machineData.get(r.machine) ?? {};
+        const mInsts = instances.get(r.machine);
+        if (mspec.eachKey) {
+            const rec = {};
+            for (const [k, inst] of mInsts.entries()) {
+                rec[k] = projectState(inst);
+            }
+            return params !== undefined ? callFn(fn, rec, data, params, kernels) : callFn(fn, rec, data, kernels);
+        }
+        const inst = mInsts.get('__singleton__');
+        if (!inst)
+            return null;
+        if (r.state && !activeNodeFor(inst, r.state))
+            return null;
+        return params !== undefined
+            ? callFn(fn, projectState(inst), data, params, kernels)
+            : callFn(fn, projectState(inst), data, kernels);
+    }
+    function evalView(viewName, params) {
+        if (params !== undefined) {
+            return evalViewRaw(viewName, params);
+        }
+        if (viewCache.has(viewName))
+            return viewCache.get(viewName);
+        const val = evalViewRaw(viewName);
+        viewCache.set(viewName, val);
+        return val;
+    }
+    function reconcileResources(changedMachine) {
+        if (spec.resources.length === 0)
+            return;
+        const changedViews = changedMachine !== undefined ? machineToViews.get(changedMachine) : undefined;
+        for (const rmeta of spec.resources) {
+            const targetMachine = rmeta.inMachine ?? spec.machines[0]?.name ?? null;
+            if (changedMachine !== undefined &&
+                targetMachine !== changedMachine &&
+                (!rmeta.eachView || !(changedViews?.includes(rmeta.eachView) ?? false))) {
+                continue;
+            }
+            const mspec = targetMachine ? machineMap.get(targetMachine) : undefined;
+            const targetInsts = [];
+            if (targetMachine && mspec) {
+                const mInsts = instances.get(targetMachine);
+                for (const inst of mInsts.values()) {
+                    if (isStateActive(inst, rmeta.inState) !== null) {
+                        targetInsts.push(inst);
+                    }
+                }
+            }
+            const desiredEntries = [];
+            if (targetInsts.length > 0) {
+                for (const inst of targetInsts) {
+                    const actId = isStateActive(inst, rmeta.inState) ?? 0;
+                    if (rmeta.eachView) {
+                        const list = evalViewRaw(rmeta.eachView);
+                        if (Array.isArray(list)) {
+                            for (const item of list) {
+                                const key = resourceKeyOf(item);
+                                desiredEntries.push({
+                                    rk: JSON.stringify([rmeta.name, inst.instanceKey, key]),
+                                    key,
+                                    item,
+                                    inst,
+                                    actId,
+                                });
+                            }
+                        }
+                    }
+                    else {
+                        const key = inst.instanceKey;
+                        desiredEntries.push({
+                            rk: JSON.stringify([rmeta.name, inst.instanceKey, '__singleton__']),
+                            key,
+                            item: mspec?.eachKey ? inst.instanceKey : undefined,
+                            inst,
+                            actId,
+                        });
+                    }
+                }
+            }
+            else if (!rmeta.inState) {
+                if (rmeta.eachView) {
+                    const list = evalViewRaw(rmeta.eachView);
+                    if (Array.isArray(list)) {
+                        for (const item of list) {
+                            const key = resourceKeyOf(item);
+                            desiredEntries.push({
+                                rk: JSON.stringify([rmeta.name, '__singleton__', key]),
+                                key,
+                                item,
+                                inst: null,
+                                actId: 0,
+                            });
+                        }
+                    }
+                }
+                else {
+                    desiredEntries.push({
+                        rk: JSON.stringify([rmeta.name, '__singleton__', '__singleton__']),
+                        key: '__singleton__',
+                        item: undefined,
+                        inst: null,
+                        actId: 0,
+                    });
+                }
+            }
+            const desiredKeys = new Set(desiredEntries.map((d) => d.rk));
+            for (const [rk, handle] of Array.from(activeResources.entries())) {
+                if (handle.resourceName === rmeta.name && !desiredKeys.has(rk)) {
+                    activeResources.delete(rk);
+                    teardownResource(handle);
+                }
+            }
+            for (const { rk, key, item, inst, actId } of desiredEntries) {
+                if (activeResources.has(rk))
+                    continue;
+                const impl = getHandler(io.resources, rmeta.name);
+                if (!impl)
+                    continue;
+                const handleId = nextHandleId++;
+                const controller = new AbortController();
+                const instKey = inst?.instanceKey ?? '__singleton__';
+                const handle = {
+                    handleId,
+                    resourceName: rmeta.name,
+                    key,
+                    machineName: targetMachine,
+                    instanceKey: instKey,
+                    scopeState: rmeta.inState,
+                    activationId: actId,
+                    controller,
+                    revoked: false,
+                };
+                activeResources.set(rk, handle);
+                const eachKeyField = mspec?.eachKey ?? null;
+                const emit = {};
+                for (const em of rmeta.emits) {
+                    emit[em.name] = (...args) => {
+                        if (handle.revoked || disposed)
+                            return;
+                        const payload = packArgs(em.fields, args);
+                        if (rmeta.eachView)
+                            payload.key = key;
+                        if (eachKeyField && instKey !== '__singleton__')
+                            payload[eachKeyField] = instKey;
+                        enqueue(`${rmeta.name}.${em.name}`, payload, { handleId });
+                    };
+                }
+                const scopedPorts = {};
+                for (const u of rmeta.uses) {
+                    if (u in ports)
+                        scopedPorts[u] = ports[u];
+                }
+                const ctx = { ...scopedPorts, signal: controller.signal, emit };
+                let started;
+                try {
+                    started = callFn(impl, item, ctx);
+                }
+                catch (err) {
+                    if (activeResources.get(rk) === handle)
+                        activeResources.delete(rk);
+                    teardownResource(handle);
+                    console.warn(`[${spec.name}] resource '${rmeta.name}' threw synchronously:`, err);
+                    continue;
+                }
+                if (typeof started === 'function') {
+                    const cleanupFn = started;
+                    if (handle.revoked || disposed) {
+                        void Promise.resolve(cleanupFn()).catch((err) => {
+                            console.warn('[machine] sync resource cleanup failed:', err);
+                        });
+                    }
+                    else {
+                        handle.cleanup = cleanupFn;
+                    }
+                }
+                else if (isPromiseLike(started)) {
+                    void Promise.resolve(started)
+                        .then((cleanupFn) => {
+                        if (typeof cleanupFn === 'function') {
+                            const fn = cleanupFn;
+                            if (handle.revoked || disposed) {
+                                void Promise.resolve(fn()).catch((err) => {
+                                    console.warn('[machine] async resource cleanup failed:', err);
+                                });
+                            }
+                            else {
+                                handle.cleanup = fn;
+                            }
+                        }
+                    })
+                        .catch((err) => {
+                        if (activeResources.get(rk) === handle)
+                            activeResources.delete(rk);
+                        teardownResource(handle);
+                        console.warn(`[${spec.name}] resource '${rmeta.name}' rejected:`, err);
+                    });
+                }
+            }
+        }
+    }
+    function triggerEffects(triggerKey, evPayload, specificInst) {
+        const matchingEffects = triggerToEffects.get(triggerKey);
+        if (!matchingEffects)
+            return;
+        for (const emeta of matchingEffects) {
+            if (specificInst) {
+                if (emeta.inMachine && emeta.inMachine !== specificInst.machineName)
+                    continue;
+                const actId = isStateActive(specificInst.inst, emeta.inState);
+                if (actId === null)
+                    continue;
+                launchEffect(emeta, evPayload, specificInst.machineName, specificInst.inst, actId);
+                continue;
+            }
+            let mname = emeta.inMachine;
+            if (!mname && triggerKey.startsWith('enter:')) {
+                const rest = triggerKey.slice('enter:'.length);
+                const dot = rest.indexOf('.');
+                if (dot > 0) {
+                    const cand = rest.slice(0, dot);
+                    if (machineMap.has(cand))
+                        mname = cand;
+                }
+            }
+            mname = mname ?? spec.machines[0]?.name ?? null;
+            if (!mname)
+                continue;
+            const mspec = machineMap.get(mname);
+            const mInsts = instances.get(mname);
+            if (mspec?.eachKey) {
+                const rawKey = evPayload[mspec.eachKey];
+                if (typeof rawKey === 'string' || typeof rawKey === 'number') {
+                    const inst = mInsts.get(String(rawKey));
+                    if (inst) {
+                        const actId = isStateActive(inst, emeta.inState);
+                        if (actId !== null)
+                            launchEffect(emeta, evPayload, mname, inst, actId);
+                    }
+                }
+                else {
+                    for (const inst of mInsts.values()) {
+                        const actId = isStateActive(inst, emeta.inState);
+                        if (actId !== null)
+                            launchEffect(emeta, evPayload, mname, inst, actId);
+                    }
+                }
+            }
+            else {
+                const inst = mInsts.get('__singleton__');
+                if (!inst)
+                    continue;
+                const actId = isStateActive(inst, emeta.inState);
+                if (actId === null)
+                    continue;
+                launchEffect(emeta, evPayload, mname, inst, actId);
+            }
+        }
+    }
+    function launchEffect(emeta, evPayload, machineName, inst, actId) {
+        const impl = getHandler(io.effects, emeta.name);
+        if (!impl)
+            return;
+        const scopeState = emeta.inState;
+        const instKey = inst.instanceKey;
+        const conc = emeta.concurrency;
+        const concKey = conc.kind === 'leading_by' || conc.kind === 'queue_by'
+            ? String(evPayload[conc.field] ?? '')
+            : '__default__';
+        if (conc.kind === 'latest') {
+            for (const [lid, fx] of Array.from(activeEffects.entries())) {
+                if (fx.effectName === emeta.name &&
+                    fx.machineName === machineName &&
+                    fx.instanceKey === instKey &&
+                    fx.activationId === actId) {
+                    activeEffects.delete(lid);
+                    fx.cancelDeadline?.();
+                    fx.cancelDeadline = undefined;
+                    fx.controller.abort();
+                }
+            }
+        }
+        else if (conc.kind === 'leading' || conc.kind === 'leading_by') {
+            for (const fx of activeEffects.values()) {
+                if (!fx.settled &&
+                    fx.effectName === emeta.name &&
+                    fx.machineName === machineName &&
+                    fx.instanceKey === instKey &&
+                    fx.activationId === actId &&
+                    fx.concKey === concKey) {
+                    return;
+                }
+            }
+        }
+        else if (conc.kind === 'queue_by') {
+            const qKey = JSON.stringify([machineName, instKey, scopeState ?? '', actId, emeta.name, concKey]);
+            const busy = (effectQueues.get(qKey)?.length ?? 0) > 0 ||
+                Array.from(activeEffects.values()).some((fx) => !fx.settled &&
+                    fx.effectName === emeta.name &&
+                    fx.machineName === machineName &&
+                    fx.instanceKey === instKey &&
+                    fx.activationId === actId &&
+                    fx.concKey === concKey);
+            if (busy) {
+                const q = effectQueues.get(qKey) ?? [];
+                q.push(() => {
+                    if (!disposed &&
+                        instances.get(machineName)?.get(instKey) === inst &&
+                        isStateActive(inst, scopeState) === actId) {
+                        runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey);
+                    }
+                    else {
+                        effectQueues.delete(qKey);
+                    }
+                });
+                effectQueues.set(qKey, q);
+                return;
+            }
+            runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey);
+            return;
+        }
+        runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, null);
+    }
+    function runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey) {
+        const impl = getHandler(io.effects, emeta.name);
+        if (!impl)
+            return;
+        const mspec = machineMap.get(machineName);
+        const eachKeyField = mspec?.eachKey ?? null;
+        const instKey = inst.instanceKey;
+        const launchId = nextLaunchId++;
+        const controller = new AbortController();
+        const activeEntry = {
+            launchId,
+            effectName: emeta.name,
+            machineName,
+            instanceKey: instKey,
+            scopeState,
+            activationId: actId,
+            controller,
+            concKey,
+        };
+        activeEffects.set(launchId, activeEntry);
+        const drainQueuedNext = () => {
+            if (!qKey || disposed)
+                return;
+            const stillBusy = Array.from(activeEffects.values()).some((fx) => !fx.settled &&
+                fx.effectName === emeta.name &&
+                fx.machineName === machineName &&
+                fx.instanceKey === instKey &&
+                fx.activationId === actId &&
+                fx.concKey === concKey);
+            if (!stillBusy) {
+                const q = effectQueues.get(qKey);
+                if (q && q.length > 0) {
+                    const nextRun = q.shift();
+                    if (q.length === 0)
+                        effectQueues.delete(qKey);
+                    nextRun();
+                }
+            }
+        };
+        if (typeof emeta.deadlineMs === 'number' && emeta.deadlineMs > 0) {
+            const deadlineMs = emeta.deadlineMs;
+            activeEntry.cancelDeadline = clock.setTimeout(() => {
+                const fx = activeEffects.get(launchId);
+                if (!fx || fx.settled || disposed)
+                    return;
+                fx.settled = true;
+                fx.cancelDeadline = undefined;
+                fx.controller.abort();
+                const payload = emeta.failFields.length > 0
+                    ? packArgs(emeta.failFields, [
+                        `effect '${emeta.name}' timed out after ${deadlineMs}ms`,
+                    ])
+                    : {};
+                if (eachKeyField && instKey !== '__singleton__')
+                    payload[eachKeyField] = instKey;
+                try {
+                    enqueue(`${emeta.name}.fail`, payload, { launchId });
+                }
+                finally {
+                    activeEffects.delete(launchId);
+                    drainQueuedNext();
+                }
+            }, deadlineMs);
+        }
+        const emit = {};
+        for (const em of emeta.emits) {
+            emit[em.name] = (...args) => {
+                const fx = activeEffects.get(launchId);
+                if (!fx || fx.settled || disposed)
+                    return;
+                const payload = packArgs(em.fields, args);
+                if (eachKeyField && instKey !== '__singleton__')
+                    payload[eachKeyField] = instKey;
+                enqueue(`${emeta.name}.${em.name}`, payload, { launchId });
+            };
+        }
+        const scopedPorts = {};
+        for (const u of emeta.uses) {
+            if (u in ports)
+                scopedPorts[u] = ports[u];
+        }
+        const effectData = emeta.inMachine || spec.machines.length <= 1
+            ? { ...(machineData.get(machineName) ?? {}) }
+            : Object.fromEntries(spec.machines.map((m) => [m.name, { ...(machineData.get(m.name) ?? {}) }]));
+        const ctx = {
+            ...scopedPorts,
+            signal: controller.signal,
+            data: effectData,
+            ok: (...args) => ({ __effect: emeta.name, __kind: 'ok', args }),
+            fail: (...args) => ({ __effect: emeta.name, __kind: 'fail', args }),
+            emit,
+        };
+        const arg = emeta.triggers.some((t) => t.startsWith('enter:')) && Object.keys(evPayload).length === 0
+            ? {
+                ...projectState(inst),
+                ...(eachKeyField && instKey !== '__singleton__' ? { [eachKeyField]: instKey } : {}),
+            }
+            : evPayload;
+        let started;
+        try {
+            started = callFn(impl, arg, ctx);
+        }
+        catch (err) {
+            started = Promise.reject(err);
+        }
+        void Promise.resolve(started)
+            .then((raw) => {
+            const fx = activeEffects.get(launchId);
+            if (!fx || fx.settled || disposed)
+                return;
+            fx.settled = true;
+            fx.cancelDeadline?.();
+            fx.cancelDeadline = undefined;
+            const res = isPlainObject(raw) ? raw : null;
+            if (res && res.__effect !== emeta.name) {
+                throw new Error(`[${spec.name}] Effect '${emeta.name}' returned foreign result from '${res.__effect}'`);
+            }
+            const isOk = res?.__kind === 'ok';
+            const payload = isOk
+                ? packArgs(emeta.okFields, res.args)
+                : packArgs(emeta.failFields, res?.args ?? ['effect failed']);
+            if (eachKeyField && instKey !== '__singleton__')
+                payload[eachKeyField] = instKey;
+            const evName = isOk ? `${emeta.name}.ok` : `${emeta.name}.fail`;
+            enqueue(evName, payload, { launchId });
+        }, (err) => {
+            const fx = activeEffects.get(launchId);
+            if (!fx || fx.settled || disposed)
+                return;
+            fx.settled = true;
+            fx.cancelDeadline?.();
+            fx.cancelDeadline = undefined;
+            const msg = err instanceof Error ? err.message : String(err);
+            const payload = packArgs(emeta.failFields, [msg]);
+            if (eachKeyField && instKey !== '__singleton__')
+                payload[eachKeyField] = instKey;
+            enqueue(`${emeta.name}.fail`, payload, { launchId });
+        })
+            .finally(() => {
+            const fx = activeEffects.get(launchId);
+            if (fx) {
+                fx.cancelDeadline?.();
+                fx.cancelDeadline = undefined;
+                activeEffects.delete(launchId);
+            }
+            drainQueuedNext();
+        });
+    }
+    function exitStackTo(mspec, inst, targetDepth) {
+        while (inst.stack.length > targetDepth) {
+            const node = inst.stack[inst.stack.length - 1];
+            const smeta = mspec.states[node.path];
+            cancelNodeTimers(inst, node.path, node.activationId);
+            abortEffectsInNode(mspec.name, inst.instanceKey, node.path, node.activationId);
+            abortResourcesInNode(mspec.name, inst.instanceKey, node.path, node.activationId);
+            if (smeta && smeta.onExitPub.length > 0) {
+                const projected = projectState(inst);
+                for (const pub of smeta.onExitPub) {
+                    const payload = {};
+                    for (const a of pub.args)
+                        payload[a] = projected[a];
+                    if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+                        payload[mspec.eachKey] = inst.instanceKey;
+                    }
+                    bus.publish(pub.fact, payload);
+                }
+            }
+            inst.stack.pop();
+        }
+    }
+    function enterNodes(mspec, inst, chain, startIdx, inputFields) {
+        const mpure = pureForMachine(mspec.name);
+        const data = machineData.get(mspec.name) ?? {};
+        const entered = [];
+        for (let i = startIdx; i < chain.length; i++) {
+            const path = chain[i];
+            const smeta = mspec.states[path];
+            if (!smeta)
+                continue;
+            const defaults = smeta.defaults();
+            const ownFields = { ...defaults };
+            for (const f of smeta.ownFields) {
+                if (f in inputFields)
+                    ownFields[f] = inputFields[f];
+            }
+            const actId = nextActivationId++;
+            inst.stack.push({ path, activationId: actId, fields: ownFields });
+            entered.push({ path, actId });
+            const projected = projectState(inst);
+            if (smeta.onEnterSet && smeta.onEnterSet.length > 0) {
+                const dataUpdates = [];
+                for (const a of smeta.onEnterSet) {
+                    const val = evalSetAssignValue(a, {}, projected, data);
+                    if (a.target === 'state') {
+                        projected[a.field] = val;
+                    }
+                    else {
+                        dataUpdates.push([a.field, val]);
+                    }
+                }
+                for (const [k, v] of dataUpdates)
+                    data[k] = v;
+                writeBackState(mspec, inst, projected);
+            }
+            for (const hname of smeta.onEnterHooks) {
+                const hfn = getHandler(mpure.hooks, hname);
+                if (hfn) {
+                    callFn(hfn, projected, data, kernels);
+                    writeBackState(mspec, inst, projected);
+                }
+            }
+            for (const pub of smeta.onEnterPub) {
+                const payload = {};
+                for (const a of pub.args)
+                    payload[a] = projected[a];
+                if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+                    payload[mspec.eachKey] = inst.instanceKey;
+                }
+                bus.publish(pub.fact, payload);
+            }
+            for (const tm of smeta.timers) {
+                let ms = null;
+                if (tm.delay.kind === 'fixed') {
+                    ms = tm.delay.ms;
+                }
+                else {
+                    const fn = getHandler(mpure.timers, tm.delay.fnName);
+                    if (fn) {
+                        const raw = callFn(fn, projectState(inst), data, kernels);
+                        if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+                            ms = raw;
+                        }
+                    }
+                }
+                if (ms !== null) {
+                    const cancel = clock.setTimeout(() => {
+                        const p = {};
+                        if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+                            p[mspec.eachKey] = inst.instanceKey;
+                        }
+                        enqueue(tm.key, p, {
+                            machineName: mspec.name,
+                            instanceKey: inst.instanceKey,
+                            activationId: actId,
+                        });
+                    }, ms);
+                    inst.timers.push({ statePath: path, activationId: actId, cancel });
+                }
+            }
+        }
+        // Trigger `enter:<state>` and `enter:<machine>.<state>` effects AFTER full leaf stack is entered
+        for (const { path } of entered) {
+            triggerEffects(`enter:${path}`, {}, { machineName: mspec.name, inst });
+            triggerEffects(`enter:${mspec.name}.${path}`, {}, { machineName: mspec.name, inst });
+        }
+    }
+    function transitionInstance(mspec, inst, targetPath, fields) {
+        const targetChain = descendToLeaf(mspec, targetPath);
+        const curChain = inst.stack.map((n) => n.path);
+        let lca = 0;
+        const selfIdx = curChain.indexOf(targetPath);
+        if (selfIdx !== -1) {
+            // External self-transition or ancestor self-transition: exit targetPath and below, then re-enter!
+            lca = selfIdx;
+        }
+        else {
+            while (lca < curChain.length && lca < targetChain.length && curChain[lca] === targetChain[lca]) {
+                lca++;
+            }
+        }
+        const pathChanged = curChain.length !== targetChain.length ||
+            curChain.some((p, idx) => p !== targetChain[idx]);
+        exitStackTo(mspec, inst, lca);
+        enterNodes(mspec, inst, targetChain, lca, fields);
+        if (pathChanged) {
+            stateEpoch += 1;
+        }
+        invalidateMachineViews(mspec.name);
+        reconcileResources(mspec.name);
+    }
+    function bootstrapInstance(mspec, instanceKey) {
+        const inst = {
+            machineName: mspec.name,
+            instanceKey,
+            stack: [],
+            timers: [],
+        };
+        instances.get(mspec.name).set(instanceKey, inst);
+        if (mspec.eachKey) {
+            stateEpoch += 1;
+        }
+        if (mspec.initialState) {
+            const chain = descendToLeaf(mspec, mspec.initialState);
+            enterNodes(mspec, inst, chain, 0, {});
+        }
+        return inst;
+    }
+    function makeNextBuilders(allowedTargets) {
+        const next = {};
+        for (const t of allowedTargets) {
+            if (t === 'stay') {
+                next.stay = () => ({ __target: 'stay' });
+            }
+            else {
+                const fn = (fields = {}) => ({ __target: t, fields });
+                next[t] = fn;
+                // Also expose short leaf alias if unambiguous (e.g. `waitingApproval` for `running.waitingApproval`)
+                const leaf = t.includes('.') ? t.slice(t.lastIndexOf('.') + 1) : t;
+                if (!(leaf in next))
+                    next[leaf] = fn;
+            }
+        }
+        return next;
+    }
+    function parseDecision(raw, allowedTargets) {
+        if (!isPlainObject(raw) || typeof raw.__target !== 'string')
+            return null;
+        if (!allowedTargets.includes(raw.__target)) {
+            throw new Error(`[${spec.name}] Undeclared transition target '${raw.__target}' (allowed: ${allowedTargets.join(', ')})`);
+        }
+        return {
+            __target: raw.__target,
+            fields: isPlainObject(raw.fields) ? raw.fields : {},
+        };
+    }
+    function checkProperties(before, after, ev) {
+        if (!enforceProperties)
+            return;
+        for (const m of spec.machines) {
+            const mpure = pureForMachine(m.name);
+            for (const propName of m.properties) {
+                const fn = getHandler(mpure.properties, propName);
+                if (!fn)
+                    continue;
+                const result = callFn(fn, before, after, ev, kernels);
+                if (result === false) {
+                    throw new Error(`[${spec.name}] Property violated: "${propName}" on event "${String(ev.type)}"`);
+                }
+                if (result === true) {
+                    propertyTriggerCount.set(propName, (propertyTriggerCount.get(propName) ?? 0) + 1);
+                }
+            }
+        }
+    }
+    function resolveAutoBind(autoBind, fallbackTarget, payload, prevProjected) {
+        if (!autoBind) {
+            return { __target: fallbackTarget, fields: payload };
+        }
+        if (autoBind.target === 'stay') {
+            return { __target: 'stay' };
+        }
+        const fields = {};
+        for (const arg of autoBind.args) {
+            fields[arg] = arg in payload ? payload[arg] : prevProjected[arg];
+        }
+        return { __target: autoBind.target, fields };
+    }
+    function evalSetAssignValue(a, payload, prevProjected, data) {
+        if (a.kind === 'lit')
+            return a.value();
+        if (a.kind === 'ev')
+            return payload[a.source];
+        if (a.kind === 'state')
+            return prevProjected[a.source];
+        return data[a.source];
+    }
+    function applySetToDecision(dec, assigns, payload, prevProjected, data) {
+        if (!assigns || assigns.length === 0)
+            return dec;
+        const fields = { ...(dec.fields ?? {}) };
+        const dataUpdates = [];
+        for (const a of assigns) {
+            const val = evalSetAssignValue(a, payload, prevProjected, data);
+            if (a.target === 'state') {
+                fields[a.field] = val;
+            }
+            else {
+                dataUpdates.push([a.field, val]);
+            }
+        }
+        for (const [k, v] of dataUpdates) {
+            data[k] = v;
+        }
+        return { __target: dec.__target, fields };
+    }
+    function stepMachineInstance(mspec, inst, type, payload, stamped, fence) {
+        const mpure = pureForMachine(mspec.name);
+        const data = machineData.get(mspec.name) ?? {};
+        const prevProjected = projectState(inst);
+        // 1. Timer match on exact fenced node
+        if (fence?.activationId !== undefined && type.startsWith('after:')) {
+            const node = inst.stack.find((n) => n.activationId === fence.activationId);
+            const smeta = node ? mspec.states[node.path] : undefined;
+            const timer = smeta?.timers.find((t) => t.key === type);
+            if (node && timer) {
+                const handler = getHandler(mpure[node.path], type);
+                const next = makeNextBuilders(timer.targets);
+                const projected = projectState(inst);
+                const raw = handler
+                    ? callFn(handler, projected, stamped, next, data, kernels)
+                    : applySetToDecision(resolveAutoBind(timer.autoBind, timer.targets[0], payload, prevProjected), timer.set, payload, prevProjected, data);
+                const res = parseDecision(raw, timer.targets);
+                if (res && res.__target !== 'stay') {
+                    transitionInstance(mspec, inst, res.__target, res.fields ?? {});
+                }
+                else {
+                    if (handler) {
+                        writeBackState(mspec, inst, projected);
+                    }
+                    else if (res?.fields && Object.keys(res.fields).length > 0) {
+                        writeBackState(mspec, inst, { ...projected, ...res.fields });
+                    }
+                    invalidateMachineViews(mspec.name);
+                    reconcileResources(mspec.name);
+                }
+                return true;
+            }
+            return false;
+        }
+        // 2. Bubble from leaf state up through ancestors to machine root (first match wins!)
+        let matched;
+        let scopeKey = 'root';
+        for (let i = inst.stack.length - 1; i >= 0; i--) {
+            const p = inst.stack[i].path;
+            const smeta = mspec.states[p];
+            const found = smeta?.transitions.find((t) => t.events.includes(type));
+            if (found) {
+                matched = found;
+                scopeKey = p;
+                break;
+            }
+        }
+        if (!matched) {
+            matched = mspec.rootTransitions.find((t) => t.events.includes(type));
+            scopeKey = 'root';
+        }
+        if (matched) {
+            const handler = getHandler(mpure[scopeKey], type);
+            if (matched.targets.length === 0) {
+                const projected = projectState(inst);
+                if (handler) {
+                    callFn(handler, projected, stamped, data, kernels);
+                    writeBackState(mspec, inst, projected);
+                }
+                else if (matched.set && matched.set.length > 0) {
+                    const dataUpdates = [];
+                    for (const a of matched.set) {
+                        const val = evalSetAssignValue(a, payload, prevProjected, data);
+                        if (a.target === 'state') {
+                            projected[a.field] = val;
+                        }
+                        else {
+                            dataUpdates.push([a.field, val]);
+                        }
+                    }
+                    for (const [k, v] of dataUpdates) {
+                        data[k] = v;
+                    }
+                    writeBackState(mspec, inst, projected);
+                }
+                invalidateMachineViews(mspec.name);
+                reconcileResources(mspec.name);
+            }
+            else {
+                const next = makeNextBuilders(matched.targets);
+                const projected = projectState(inst);
+                const raw = handler
+                    ? callFn(handler, projected, stamped, next, data, kernels)
+                    : applySetToDecision(resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected), matched.set, payload, prevProjected, data);
+                const res = parseDecision(raw, matched.targets);
+                if (res && res.__target !== 'stay') {
+                    const ep = matched.emitPubs.find((x) => x.target === res.__target);
+                    transitionInstance(mspec, inst, res.__target, res.fields ?? {});
+                    if (ep) {
+                        const p = {};
+                        for (const a of ep.args) {
+                            p[a] = Object.prototype.hasOwnProperty.call(payload, a)
+                                ? payload[a]
+                                : Object.prototype.hasOwnProperty.call(prevProjected, a)
+                                    ? prevProjected[a]
+                                    : data[a];
+                        }
+                        if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+                            p[mspec.eachKey] = inst.instanceKey;
+                        }
+                        bus.publish(`${spec.name}/${ep.fact}`, p);
+                    }
+                }
+                else {
+                    if (handler) {
+                        writeBackState(mspec, inst, projected);
+                    }
+                    else if (res?.fields && Object.keys(res.fields).length > 0) {
+                        writeBackState(mspec, inst, { ...projected, ...res.fields });
+                    }
+                    invalidateMachineViews(mspec.name);
+                    reconcileResources(mspec.name);
+                    const ep = matched.emitPubs.find((x) => x.target === 'stay');
+                    if (ep) {
+                        const curProjected = projectState(inst);
+                        const p = {};
+                        for (const a of ep.args) {
+                            p[a] = Object.prototype.hasOwnProperty.call(payload, a)
+                                ? payload[a]
+                                : Object.prototype.hasOwnProperty.call(curProjected, a)
+                                    ? curProjected[a]
+                                    : data[a];
+                        }
+                        if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+                            p[mspec.eachKey] = inst.instanceKey;
+                        }
+                        bus.publish(`${spec.name}/${ep.fact}`, p);
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    function processEvent(type, payload, fence) {
+        const before = hasProperties ? propertySnapshot(type, fence) : null;
+        const stamped = { ...payload, type, $id: `${spec.name}-${++seq}`, $at: clock.now() };
+        recentEventsRing[recentEventsWrite] = { at: stamped.$at, type };
+        recentEventsWrite = (recentEventsWrite + 1) % MAX_RECENT_EVENTS;
+        if (recentEventsCount < MAX_RECENT_EVENTS)
+            recentEventsCount += 1;
+        if (opts.group) {
+            opts.group.recordEvent(spec.name, stamped.$at, type, payload);
+        }
+        const dirtyMachines = new Set();
+        let dirtyKeyedKeys = null;
+        const markKeyDirty = (mname, key) => {
+            dirtyMachines.add(mname);
+            if (!dirtyKeyedKeys)
+                dirtyKeyedKeys = new Map();
+            let set = dirtyKeyedKeys.get(mname);
+            if (!set) {
+                set = new Set();
+                dirtyKeyedKeys.set(mname, set);
+            }
+            set.add(key);
+        };
+        const getDirtyKeys = (mname) => dirtyKeyedKeys?.get(mname);
+        const isTimer = type.startsWith('after:');
+        const candidateMachines = isTimer
+            ? fence?.machineName
+                ? (() => {
+                    const m = machineMap.get(fence.machineName);
+                    return m ? [m] : [];
+                })()
+                : spec.machines
+            : (eventToMachines.get(type) ?? []);
+        for (const mspec of candidateMachines) {
+            if (fence?.machineName && fence.machineName !== mspec.name)
+                continue;
+            const mInsts = instances.get(mspec.name);
+            if (mspec.eachKey) {
+                const rawKey = payload[mspec.eachKey];
+                if (typeof rawKey === 'string' || typeof rawKey === 'number') {
+                    const k = String(rawKey);
+                    const existing = mInsts.get(k);
+                    if (!existing && !machineHandledEvents.get(mspec.name)?.has(type)) {
+                        continue;
+                    }
+                    const inst = existing ?? bootstrapInstance(mspec, k);
+                    if (!existing)
+                        markKeyDirty(mspec.name, k);
+                    if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
+                        markKeyDirty(mspec.name, k);
+                    }
+                }
+                else {
+                    // Unkeyed broadcast event (e.g. hubClient/left) routes to all active instances!
+                    for (const inst of Array.from(mInsts.values())) {
+                        if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
+                            markKeyDirty(mspec.name, inst.instanceKey);
+                        }
+                    }
+                }
+            }
+            else {
+                const inst = mInsts.get('__singleton__');
+                if (inst && stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
+                    dirtyMachines.add(mspec.name);
+                }
+            }
+        }
+        if (!isTimer) {
+            triggerEffects(type, payload);
+        }
+        // Auto-prune ephemeral keyed machines once an instance rests in its initial leaf state
+        // with zero active timers/effects/resources.
+        if (autoPruneMachines.length > 0) {
+            for (const { mspec, initLeaf } of autoPruneMachines) {
+                const mInsts = instances.get(mspec.name);
+                if (mInsts.size === 0)
+                    continue;
+                for (const [k, inst] of mInsts) {
+                    const curLeaf = inst.stack[inst.stack.length - 1]?.path;
+                    if (curLeaf !== initLeaf || inst.timers.length > 0)
+                        continue;
+                    let hasFx = false;
+                    for (const fx of activeEffects.values()) {
+                        if (fx.machineName === mspec.name && fx.instanceKey === k) {
+                            hasFx = true;
+                            break;
+                        }
+                    }
+                    if (hasFx)
+                        continue;
+                    let hasRes = false;
+                    for (const r of activeResources.values()) {
+                        if (r.machineName === mspec.name && r.instanceKey === k) {
+                            hasRes = true;
+                            break;
+                        }
+                    }
+                    if (hasRes)
+                        continue;
+                    mInsts.delete(k);
+                    stateEpoch += 1;
+                    markKeyDirty(mspec.name, k);
+                }
+            }
+        }
+        for (const mname of dirtyMachines) {
+            const mspec = machineMap.get(mname);
+            if (mspec)
+                refreshMachineSnap(mspec, getDirtyKeys(mname));
+        }
+        const after = dirtyMachines.size > 0 ? assembleSnapshot() : cachedSnapshot;
+        cachedSnapshot = after;
+        cachedInspection = null;
+        const dirtyViews = new Set();
+        for (const mname of dirtyMachines) {
+            const vs = machineToViews.get(mname);
+            if (vs) {
+                for (const vname of vs) {
+                    viewCache.delete(vname);
+                    dirtyViews.add(vname);
+                }
+            }
+        }
+        if (hasProperties && before) {
+            checkProperties(before, after, stamped);
+        }
+        if (opts.onEvent) {
+            opts.onEvent(stamped, after);
+        }
+        for (const vname of dirtyViews) {
+            const esubs = eagerViewSubscribers.get(vname);
+            if (esubs) {
+                for (const fn of esubs)
+                    fn();
+            }
+            const vsubs = viewSubscribers.get(vname);
+            if (vsubs) {
+                for (const fn of vsubs)
+                    scheduleNotify(fn);
+            }
+        }
+        if (dirtyMachines.size > 0) {
+            for (const fn of subscribers)
+                scheduleNotify(fn);
+        }
+    }
+    const subscribers = new Set();
+    let groupRegUnsub = null;
+    const attachedCrossContexts = new Map();
+    function attachCrossContext(targetCtxName, targetRt) {
+        const depViews = crossDepToViews.get(targetCtxName);
+        if (!depViews)
+            return;
+        const prev = attachedCrossContexts.get(targetCtxName);
+        if (prev && prev.rt === targetRt)
+            return;
+        if (prev) {
+            for (const u of prev.unsubs)
+                u();
+            attachedCrossContexts.delete(targetCtxName);
+        }
+        const unsubs = [];
+        for (const [targetView, localViews] of depViews.entries()) {
+            const unsub = targetRt.subscribeView(targetView, () => {
+                if (disposed)
+                    return;
+                for (const lv of localViews) {
+                    viewCache.delete(lv);
+                }
+                reconcileResources();
+                for (const lv of localViews) {
+                    const esubs = eagerViewSubscribers.get(lv);
+                    if (esubs) {
+                        for (const fn of esubs)
+                            fn();
+                    }
+                    const vsubs = viewSubscribers.get(lv);
+                    if (vsubs) {
+                        for (const fn of vsubs)
+                            scheduleNotify(fn);
+                    }
+                }
+                for (const fn of subscribers)
+                    scheduleNotify(fn);
+            }, { eager: true });
+            unsubs.push(unsub);
+        }
+        attachedCrossContexts.set(targetCtxName, { rt: targetRt, unsubs });
+        // Invalidate local views that read the newly attached or replaced context
+        for (const localViews of depViews.values()) {
+            for (const lv of localViews)
+                viewCache.delete(lv);
+        }
+        if (prev) {
+            reconcileResources();
+            for (const localViews of depViews.values()) {
+                for (const lv of localViews) {
+                    const esubs = eagerViewSubscribers.get(lv);
+                    if (esubs) {
+                        for (const fn of esubs)
+                            fn();
+                    }
+                    const vsubs = viewSubscribers.get(lv);
+                    if (vsubs) {
+                        for (const fn of vsubs)
+                            scheduleNotify(fn);
+                    }
+                }
+            }
+            for (const fn of subscribers)
+                scheduleNotify(fn);
+        }
+    }
+    let cachedSnapshot = {};
+    let cachedInspection = null;
+    // Bootstrap all singleton machines while holding `draining = true` so any re-entrant
+    // `on_enter emit pub` events queue safely until `cachedSnapshot` is initialized!
+    draining = true;
+    try {
+        for (const m of spec.machines) {
+            if (!m.eachKey) {
+                bootstrapInstance(m, '__singleton__');
+            }
+        }
+        for (const m of spec.machines)
+            refreshMachineSnap(m);
+        cachedSnapshot = assembleSnapshot();
+        reconcileResources();
+        viewCache.clear();
+        for (const m of spec.machines)
+            refreshMachineSnap(m);
+        cachedSnapshot = assembleSnapshot();
+        cachedInspection = null;
+    }
+    finally {
+        draining = false;
+    }
+    if (queue.length > 0 && !disposed) {
+        draining = true;
+        try {
+            while (queue.length > 0 && !disposed) {
+                const next = queue.shift();
+                if (!isFenceValid(next.fence))
+                    continue;
+                processEvent(next.type, next.payload, next.fence);
+            }
+        }
+        finally {
+            draining = false;
+        }
+    }
+    const allowedIn = new Set(spec.inFacts);
+    let unregisterFromGroup = null;
+    const rtInstance = {
+        getSnapshot: () => cachedSnapshot,
+        subscribe(listener) {
+            subscribers.add(listener);
+            return () => {
+                subscribers.delete(listener);
+            };
+        },
+        subscribeView(viewName, listener, subOpts) {
+            const targetMap = subOpts?.eager ? eagerViewSubscribers : viewSubscribers;
+            let set = targetMap.get(viewName);
+            if (!set) {
+                set = new Set();
+                targetMap.set(viewName, set);
+            }
+            set.add(listener);
+            return () => {
+                set.delete(listener);
+                if (set.size === 0)
+                    targetMap.delete(viewName);
+            };
+        },
+        dispatch(name, payload = {}) {
+            if (!allowedIn.has(name)) {
+                throw new Error(`[${spec.name}] Undeclared 'in' fact '${name}'`);
+            }
+            enqueue(name, payload);
+        },
+        canAccept(name, key) {
+            if (disposed || !allowedIn.has(name))
+                return false;
+            for (const mspec of spec.machines) {
+                if (mspec.rootTransitions.some((t) => t.events.includes(name))) {
+                    return true;
+                }
+                const mInsts = instances.get(mspec.name);
+                if (!mInsts)
+                    continue;
+                if (mspec.eachKey) {
+                    if (key !== undefined) {
+                        const inst = mInsts.get(String(key));
+                        if (inst) {
+                            for (let i = inst.stack.length - 1; i >= 0; i--) {
+                                if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                                    return true;
+                                }
+                            }
+                        }
+                        else if (mspec.initialState) {
+                            let cur = mspec.initialState;
+                            while (cur) {
+                                const sm = mspec.states[cur];
+                                if (sm?.transitions.some((t) => t.events.includes(name)))
+                                    return true;
+                                cur = sm?.initialChild;
+                            }
+                        }
+                    }
+                    else {
+                        for (const inst of mInsts.values()) {
+                            for (let i = inst.stack.length - 1; i >= 0; i--) {
+                                if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                else {
+                    const inst = mInsts.get('__singleton__');
+                    if (!inst)
+                        continue;
+                    for (let i = inst.stack.length - 1; i >= 0; i--) {
+                        if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        },
+        getStateEpoch: () => stateEpoch,
+        evalView,
+        inspect() {
+            if (cachedInspection !== null)
+                return cachedInspection;
+            const timers = [];
+            for (const [mName, mInsts] of instances.entries()) {
+                for (const [iKey, inst] of mInsts.entries()) {
+                    for (const tm of inst.timers) {
+                        timers.push({
+                            machine: mName,
+                            instanceKey: iKey,
+                            statePath: tm.statePath,
+                            activationId: tm.activationId,
+                        });
+                    }
+                }
+            }
+            const effects = Array.from(activeEffects.values()).map((fx) => ({
+                launchId: fx.launchId,
+                effect: fx.effectName,
+                scopeState: fx.scopeState,
+                instanceKey: fx.instanceKey,
+            }));
+            const resources = Array.from(activeResources.values()).map((r) => ({
+                handleId: r.handleId,
+                resource: r.resourceName,
+                key: r.key,
+                scopeState: r.scopeState,
+            }));
+            const recentOut = [];
+            const startIdx = recentEventsCount < MAX_RECENT_EVENTS ? 0 : recentEventsWrite;
+            for (let i = 0; i < recentEventsCount; i++) {
+                const entry = recentEventsRing[(startIdx + i) % MAX_RECENT_EVENTS];
+                if (entry)
+                    recentOut.push(entry);
+            }
+            cachedInspection = Object.freeze({
+                context: spec.name,
+                disposed,
+                snapshot: cachedSnapshot,
+                activeTimers: timers,
+                activeEffects: effects,
+                activeResources: resources,
+                recentEvents: recentOut,
+            });
+            return cachedInspection;
+        },
+        propertyStats: () => Object.fromEntries(propertyTriggerCount.entries()),
+        pruneIdle() {
+            let pruned = 0;
+            const dirtyMachines = new Set();
+            for (const mspec of spec.machines) {
+                if (!mspec.eachKey || !mspec.initialState)
+                    continue;
+                const initChain = descendToLeaf(mspec, mspec.initialState);
+                const initLeaf = initChain[initChain.length - 1];
+                const mInsts = instances.get(mspec.name);
+                for (const [k, inst] of Array.from(mInsts.entries())) {
+                    const curLeaf = inst.stack[inst.stack.length - 1]?.path;
+                    if (curLeaf !== initLeaf || inst.timers.length > 0)
+                        continue;
+                    const hasFx = Array.from(activeEffects.values()).some((fx) => fx.machineName === mspec.name && fx.instanceKey === k);
+                    if (hasFx)
+                        continue;
+                    const hasRes = Array.from(activeResources.values()).some((r) => r.machineName === mspec.name && r.instanceKey === k);
+                    if (hasRes)
+                        continue;
+                    mInsts.delete(k);
+                    dirtyMachines.add(mspec.name);
+                    pruned += 1;
+                }
+            }
+            if (pruned > 0) {
+                stateEpoch += 1;
+                for (const mname of dirtyMachines) {
+                    const mspec = machineMap.get(mname);
+                    if (mspec)
+                        refreshMachineSnap(mspec);
+                }
+                cachedSnapshot = assembleSnapshot();
+                cachedInspection = null;
+                for (const mname of dirtyMachines) {
+                    const vs = machineToViews.get(mname);
+                    if (vs) {
+                        for (const vname of vs) {
+                            viewCache.delete(vname);
+                            const vsubs = viewSubscribers.get(vname);
+                            if (vsubs) {
+                                for (const fn of vsubs)
+                                    fn();
+                            }
+                        }
+                    }
+                }
+                for (const fn of subscribers)
+                    fn();
+            }
+            return pruned;
+        },
+        dispose() {
+            if (disposed)
+                return;
+            disposed = true;
+            cachedInspection = null;
+            unregisterFromGroup?.();
+            unregisterFromGroup = null;
+            groupRegUnsub?.();
+            groupRegUnsub = null;
+            for (const { unsubs } of attachedCrossContexts.values()) {
+                for (const u of unsubs)
+                    u();
+            }
+            attachedCrossContexts.clear();
+            subscribers.clear();
+            viewSubscribers.clear();
+            eagerViewSubscribers.clear();
+            viewCache.clear();
+            effectQueues.clear();
+            queue.length = 0;
+            recentEventsRing.fill(undefined);
+            recentEventsWrite = 0;
+            recentEventsCount = 0;
+            unsubBus();
+            for (const mInsts of instances.values()) {
+                for (const inst of mInsts.values()) {
+                    for (const tm of inst.timers)
+                        tm.cancel();
+                    inst.timers = [];
+                }
+            }
+            for (const fx of activeEffects.values()) {
+                fx.cancelDeadline?.();
+                fx.cancelDeadline = undefined;
+                fx.controller.abort();
+            }
+            activeEffects.clear();
+            for (const r of activeResources.values())
+                teardownResource(r);
+            activeResources.clear();
+        },
+    };
+    if (opts.group) {
+        unregisterFromGroup = opts.group.register(spec.name, rtInstance);
+        if (crossDepToViews.size > 0) {
+            for (const targetCtxName of crossDepToViews.keys()) {
+                const existing = opts.group.getContext(targetCtxName);
+                if (existing)
+                    attachCrossContext(targetCtxName, existing);
+            }
+            groupRegUnsub = opts.group.onRegister((regName, regRt) => {
+                if (crossDepToViews.has(regName)) {
+                    attachCrossContext(regName, regRt);
+                }
+            });
+        }
+    }
+    return rtInstance;
+}
