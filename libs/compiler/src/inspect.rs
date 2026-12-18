@@ -8,6 +8,16 @@ pub fn render_manifest_json(ctx: &Context) -> String {
 }
 
 pub fn render_manifest_json_with_types(ctx: &Context, shared_types: &[TypesFile]) -> String {
+    render_manifest_json_with_provenance(ctx, shared_types, &[])
+}
+
+/// Renders `machine.manifest.v1` with optional `provenance.inputs` (`(path, sha256_hex)`)
+/// so Air Rail closed-mode checks verify live source freshness on disk.
+pub fn render_manifest_json_with_provenance(
+    ctx: &Context,
+    shared_types: &[TypesFile],
+    provenance_inputs: &[(String, String)],
+) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\n");
     out.push_str("  \"schema\": \"machine.manifest.v1\",\n");
@@ -218,7 +228,22 @@ pub fn render_manifest_json_with_types(ctx: &Context, shared_types: &[TypesFile]
     if !ctx.resources.is_empty() {
         out.push_str("\n  ");
     }
-    out.push_str("]\n}\n");
+    if provenance_inputs.is_empty() {
+        out.push_str("]\n}\n");
+    } else {
+        out.push_str("],\n  \"provenance\": {\n    \"inputs\": [");
+        for (idx, (path, sha)) in provenance_inputs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\n      {{ \"path\": {}, \"sha256\": {} }}",
+                json_str(path),
+                json_str(&format!("sha256:{sha}"))
+            ));
+        }
+        out.push_str("\n    ]\n  }\n}\n");
+    }
     out
 }
 

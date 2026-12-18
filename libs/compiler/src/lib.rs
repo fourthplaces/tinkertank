@@ -9,5 +9,6 @@ pub mod emit;
 pub mod inspect;
 pub mod lexer;
 pub mod parser;
+pub mod sha256;
 pub mod ts_guard;
 pub mod view;

@@ -587,7 +587,9 @@ export function createContextRuntime(spec, opts) {
                 activeEffects.delete(lid);
                 fx.cancelDeadline?.();
                 fx.cancelDeadline = undefined;
-                fx.controller.abort();
+                if (!fx.settled) {
+                    fx.controller.abort();
+                }
             }
         }
         const prefix = `${JSON.stringify([machineName, instanceKey, statePath, activationId]).slice(0, -1)},`;
@@ -978,7 +980,9 @@ export function createContextRuntime(spec, opts) {
                     activeEffects.delete(lid);
                     fx.cancelDeadline?.();
                     fx.cancelDeadline = undefined;
-                    fx.controller.abort();
+                    if (!fx.settled) {
+                        fx.controller.abort();
+                    }
                 }
             }
         }
@@ -2011,7 +2015,9 @@ export function createContextRuntime(spec, opts) {
             for (const fx of activeEffects.values()) {
                 fx.cancelDeadline?.();
                 fx.cancelDeadline = undefined;
-                fx.controller.abort();
+                if (!fx.settled) {
+                    fx.controller.abort();
+                }
             }
             activeEffects.clear();
             for (const r of activeResources.values())

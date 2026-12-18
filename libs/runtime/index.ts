@@ -937,7 +937,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         activeEffects.delete(lid);
         fx.cancelDeadline?.();
         fx.cancelDeadline = undefined;
-        fx.controller.abort();
+        if (!fx.settled) {
+          fx.controller.abort();
+        }
       }
     }
     const prefix = `${JSON.stringify([machineName, instanceKey, statePath, activationId]).slice(0, -1)},`;
@@ -1331,7 +1333,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           activeEffects.delete(lid);
           fx.cancelDeadline?.();
           fx.cancelDeadline = undefined;
-          fx.controller.abort();
+          if (!fx.settled) {
+            fx.controller.abort();
+          }
         }
       }
     } else if (conc.kind === 'leading' || conc.kind === 'leading_by') {
@@ -2410,7 +2414,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       for (const fx of activeEffects.values()) {
         fx.cancelDeadline?.();
         fx.cancelDeadline = undefined;
-        fx.controller.abort();
+        if (!fx.settled) {
+          fx.controller.abort();
+        }
       }
       activeEffects.clear();
       for (const r of activeResources.values()) teardownResource(r);

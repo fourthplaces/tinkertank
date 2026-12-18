@@ -1046,7 +1046,6 @@ test('unscoped queue_by effect survives top-level machine[0] state transitions',
   assert.equal((rt.getSnapshot().m as { state: string }).state, 'ready');
   rt.dispose();
 });
-
 test('examples/gen/*.gen.ts matches current release machine compiler output byte-for-byte', async () => {
   const { execFileSync } = await import('node:child_process');
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
@@ -1260,7 +1259,6 @@ test('effect deadlineMs aborts hung queue_by effect via ClockPort, emits fail, i
   assert.equal(Object.is(objSnap1, objSnap2), true, 'object selector must return identical snapshot when view unchanged');
   rt.dispose();
 });
-
 test('latest deadline replacement cancels superseded timer and stay emit pub preserves explicit null', () => {
   const baseClock = createFakeClock();
   let pendingTimers = 0;
@@ -1545,6 +1543,138 @@ test('stateEpoch does NOT increment on passive in-state data mutations', () => {
   assert.equal(rt.getStateEpoch(), e0, 'in-state data edits must NOT bump stateEpoch');
   rt.dispatch('goActive', {});
   assert.equal(rt.getStateEpoch(), e0 + 1, 'state transition must bump stateEpoch by 1');
+  rt.dispose();
+});
+test('settled effect transitioning out of scope state does not spuriously abort its AbortSignal', async () => {
+  let completedSignal: AbortSignal | null = null;
+  let completedAborts = 0;
+  let cancelledSignal: AbortSignal | null = null;
+  let cancelledAborts = 0;
+  let releasePending: (() => void) | null = null;
+
+  const rt = createContextRuntime(
+    {
+      name: 'settledAbortRegression',
+      inFacts: ['startOk', 'startCancel', 'cancel'],
+      pubFacts: [],
+      machines: [
+        {
+          name: 'worker',
+          eachKey: null,
+          initialState: 'idle',
+          dataDefaults: () => ({}),
+          rootTransitions: [],
+          states: {
+            idle: {
+              path: 'idle',
+              parent: null,
+              initialChild: null,
+              ownFields: [],
+              defaults: () => ({}),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                { events: ['startOk'], targets: ['running'], emitPubs: [] },
+                { events: ['startCancel'], targets: ['running'], emitPubs: [] },
+              ],
+            },
+            running: {
+              path: 'running',
+              parent: null,
+              initialChild: null,
+              ownFields: ['mode'],
+              defaults: () => ({ mode: 'ok' }),
+              onEnterHooks: [],
+              onEnterPub: [],
+              onExitPub: [],
+              timers: [],
+              transitions: [
+                { events: ['run.ok', 'run.fail', 'cancel'], targets: ['idle'], emitPubs: [] },
+              ],
+            },
+          },
+          properties: [],
+        },
+      ],
+      views: [],
+      effects: [
+        {
+          name: 'run',
+          inMachine: 'worker',
+          inState: 'running',
+          triggers: ['enter:running'],
+          uses: [],
+          concurrency: { kind: 'default' },
+          deadlineMs: null,
+          okFields: [],
+          failFields: ['error'],
+          emits: [],
+        },
+      ],
+      resources: [],
+    },
+    {
+      pure: {
+        worker: {
+          idle: {
+            startOk: (_s: unknown, _ev: unknown, next: { running(p: { mode: string }): unknown }) =>
+              next.running({ mode: 'ok' }),
+            startCancel: (_s: unknown, _ev: unknown, next: { running(p: { mode: string }): unknown }) =>
+              next.running({ mode: 'cancel' }),
+          },
+          running: {
+            'run.ok': (_s: unknown, _ev: unknown, next: { idle(): unknown }) => next.idle(),
+            'run.fail': (_s: unknown, _ev: unknown, next: { idle(): unknown }) => next.idle(),
+            cancel: (_s: unknown, _ev: unknown, next: { idle(): unknown }) => next.idle(),
+          },
+        },
+      },
+      io: {
+        effects: {
+          run: async (arg: { mode?: string }, ctx: { signal: AbortSignal; ok(): unknown }) => {
+            if (arg.mode === 'ok') {
+              completedSignal = ctx.signal;
+              ctx.signal.addEventListener('abort', () => {
+                completedAborts += 1;
+              });
+              await Promise.resolve();
+              return ctx.ok();
+            }
+            cancelledSignal = ctx.signal;
+            ctx.signal.addEventListener('abort', () => {
+              cancelledAborts += 1;
+            });
+            await new Promise<void>((resolve) => {
+              releasePending = resolve;
+            });
+            return ctx.ok();
+          },
+        },
+      },
+    },
+  );
+
+  // 1. Effect resolves normally and run.ok exits `running` -> `idle`: signal MUST NOT abort!
+  rt.dispatch('startOk', {});
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal((rt.getSnapshot().worker as { state: string }).state, 'idle');
+  assert.ok(completedSignal, 'expected completed effect to run');
+  assert.equal((completedSignal as AbortSignal).aborted, false, 'settled effect signal must NOT be aborted');
+  assert.equal(completedAborts, 0, 'abort listener must NOT fire on cleanly settled effect');
+
+  // 2. Effect genuinely cancelled via `cancel` transition out of `running` -> `idle`: signal MUST abort!
+  rt.dispatch('startCancel', {});
+  await Promise.resolve();
+  assert.equal((rt.getSnapshot().worker as { state: string }).state, 'running');
+  rt.dispatch('cancel', {});
+  assert.equal((rt.getSnapshot().worker as { state: string }).state, 'idle');
+  assert.ok(cancelledSignal, 'expected cancellable effect to run');
+  assert.equal((cancelledSignal as AbortSignal).aborted, true, 'cancelled effect signal MUST abort');
+  assert.equal(cancelledAborts, 1, 'abort listener MUST fire once on real cancellation');
+  (releasePending as (() => void) | null)?.();
+
   rt.dispose();
 });
 

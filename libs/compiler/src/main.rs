@@ -1,6 +1,6 @@
 use machine::ast::{Context, FileAst, TypesFile, Workspace};
 use machine::emit::{rust as emit_rust, ts as emit_ts};
-use machine::{checker, diff, inspect, parser, ts_guard, view};
+use machine::{checker, diff, inspect, parser, sha256, ts_guard, view};
 
 use std::collections::BTreeMap;
 use std::env;
@@ -81,6 +81,7 @@ fn main() {
         }
         "inspect" => {
             let mut out_dir: Option<PathBuf> = None;
+            let mut kernel_dirs: Vec<PathBuf> = Vec::new();
             let mut files: Vec<String> = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -98,6 +99,14 @@ fn main() {
                         collect_machine_files(Path::new(d), &mut files);
                         i += 2;
                     }
+                    "--kernel-dir" => {
+                        let Some(d) = args.get(i + 1) else {
+                            eprintln!("machine inspect: --kernel-dir requires a directory path");
+                            process::exit(2);
+                        };
+                        kernel_dirs.push(PathBuf::from(d));
+                        i += 2;
+                    }
                     other if other.starts_with("--") => i += 1,
                     other => {
                         files.push(other.to_string());
@@ -108,15 +117,72 @@ fn main() {
             files.sort();
             files.dedup();
             if files.is_empty() {
-                eprintln!("Usage: machine inspect [--json] [--out <dir>] [--dir <machines_dir>...] [<files.machine...>]");
+                eprintln!("Usage: machine inspect [--json] [--out <dir>] [--dir <machines_dir>...] [--kernel-dir <dir>...] [<files.machine...>]");
                 process::exit(2);
             }
-            let (ws, shared_types, ctxs) = match try_load_files(&files) {
-                Ok(v) => v,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    process::exit(1);
+            // Read each source file ONCE so provenance SHA-256 digests match the exact parsed bytes!
+            let mut ws: Option<Workspace> = None;
+            let mut shared_types: Vec<TypesFile> = Vec::new();
+            let mut type_sources: Vec<(String, String)> = Vec::new();
+            let mut ctxs: Vec<Context> = Vec::new();
+            let mut ctx_source_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+            for f in &files {
+                let bytes = match fs::read(f) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("failed to read {f}: {e}");
+                        process::exit(1);
+                    }
+                };
+                let digest = sha256::sha256_hex(&bytes);
+                let src = match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("non-UTF-8 file {f}: {e}");
+                        process::exit(1);
+                    }
+                };
+                match parser::parse_file(&src) {
+                    Ok(FileAst::Workspace(w)) => ws = Some(w),
+                    Ok(FileAst::Types(tf)) => {
+                        type_sources.push((f.clone(), digest));
+                        shared_types.push(tf);
+                    }
+                    Ok(FileAst::Context(c)) => {
+                        ctx_source_map.insert(c.name.clone(), (f.clone(), digest));
+                        ctxs.push(c);
+                    }
+                    Err(e) => {
+                        eprintln!("parse error in {f}: {e}");
+                        process::exit(1);
+                    }
                 }
+            }
+            let collect_provenance = |ctx_name: &str| -> Vec<(String, String)> {
+                let mut inputs = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                if let Some((f, digest)) = ctx_source_map.get(ctx_name) {
+                    if seen.insert(f.clone()) {
+                        inputs.push((f.clone(), digest.clone()));
+                    }
+                    // Include ALL shared `types.machine` inputs that contributed to the manifest!
+                    for (tf_path, tf_digest) in &type_sources {
+                        if seen.insert(tf_path.clone()) {
+                            inputs.push((tf_path.clone(), tf_digest.clone()));
+                        }
+                    }
+                    // Discover pure kernels using the unified helper (explicit `--kernel-dir`s,
+                    // adjacent to `.machine`, and `../src/machines/contexts/` Dotwork layout).
+                    for k in discover_kernel_files(Path::new(f), ctx_name, &kernel_dirs) {
+                        let key = k.to_string_lossy().into_owned();
+                        if seen.insert(key.clone()) {
+                            if let Ok(kbytes) = fs::read(&k) {
+                                inputs.push((key, sha256::sha256_hex(&kbytes)));
+                            }
+                        }
+                    }
+                }
+                inputs
             };
             if let Some(dir) = out_dir {
                 if let Err(e) = fs::create_dir_all(&dir) {
@@ -124,7 +190,8 @@ fn main() {
                     process::exit(1);
                 }
                 for c in &ctxs {
-                    let json = inspect::render_manifest_json_with_types(c, &shared_types);
+                    let prov = collect_provenance(&c.name);
+                    let json = inspect::render_manifest_json_with_provenance(c, &shared_types, &prov);
                     let dest = dir.join(format!("{}.manifest.v1.json", c.name));
                     if let Err(e) = write_if_changed(&dest, &json) {
                         eprintln!("machine inspect: {e}");
@@ -133,7 +200,11 @@ fn main() {
                     println!("emitted {}", dest.display());
                 }
             } else if ctxs.len() == 1 {
-                print!("{}", inspect::render_manifest_json_with_types(&ctxs[0], &shared_types));
+                let prov = collect_provenance(&ctxs[0].name);
+                print!(
+                    "{}",
+                    inspect::render_manifest_json_with_provenance(&ctxs[0], &shared_types, &prov)
+                );
             } else if ctxs.len() > 1 {
                 eprintln!(
                     "machine inspect: {} contexts loaded; pass `--out <dir>` to emit per-context `*.manifest.v1.json` files",
@@ -323,16 +394,43 @@ fn parse_context_src(label: &str, src: &str) -> Context {
 fn cmd_diff(args: &[String]) {
     let mut git_base: Option<String> = None;
     let mut summary = false;
+    let mut kernel_paths: Vec<String> = Vec::new();
+    let mut base_kernel_paths: Vec<String> = Vec::new();
+    let mut kernel_dirs: Vec<PathBuf> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--git-base" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("Usage: machine diff <head.machine> --git-base <ref[:path]> [--summary]");
+                    eprintln!("Usage: machine diff <head.machine> --git-base <ref[:path]> [--kernel <pure_file>] [--kernel-dir <dir>] [--summary]");
                     process::exit(2);
                 };
                 git_base = Some(v.clone());
+                i += 2;
+            }
+            "--kernel" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("machine diff: --kernel requires a path");
+                    process::exit(2);
+                };
+                kernel_paths.push(v.clone());
+                i += 2;
+            }
+            "--base-kernel" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("machine diff: --base-kernel requires a path");
+                    process::exit(2);
+                };
+                base_kernel_paths.push(v.clone());
+                i += 2;
+            }
+            "--kernel-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("machine diff: --kernel-dir requires a directory");
+                    process::exit(2);
+                };
+                kernel_dirs.push(PathBuf::from(v));
                 i += 2;
             }
             "--base" => {
@@ -358,6 +456,9 @@ fn cmd_diff(args: &[String]) {
         }
     }
 
+    let base_ref_only = git_base
+        .as_deref()
+        .map(|g| g.split_once(':').map(|(r, _)| r).unwrap_or(g).to_string());
     let (base_label, base_src, head_path) = if let Some(git_ref) = git_base {
         let Some(head) = positional.first() else {
             eprintln!("Usage: machine diff <head.machine> --git-base <ref[:path]> [--summary]");
@@ -399,7 +500,107 @@ fn cmd_diff(args: &[String]) {
     let base_ctx = parse_context_src(&base_label, &base_src);
     let head_ctx = parse_context_src(&head_path, &head_src);
 
-    let findings = diff::semantic_diff(&base_ctx, &head_ctx);
+    // Auto-discover pure kernels symmetrically for head AND (in two-file mode) base,
+    // using normalized machine paths and stable non-colliding relative kernel labels.
+    let explicit_head_kernels = !kernel_paths.is_empty();
+    let explicit_base_kernels = !base_kernel_paths.is_empty();
+    let head_candidates = discover_kernel_candidates(Path::new(&head_path), &head_ctx.name, &kernel_dirs);
+    if !explicit_head_kernels {
+        for candidate in &head_candidates {
+            if candidate.exists() {
+                kernel_paths.push(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if base_ref_only.is_none() && !explicit_base_kernels {
+        for candidate in discover_kernel_files(Path::new(&base_label), &base_ctx.name, &kernel_dirs) {
+            base_kernel_paths.push(candidate.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut base_kernels_owned: Vec<(String, String)> = Vec::new();
+    let mut head_kernels_owned: Vec<(String, String)> = Vec::new();
+    let mut seen_head_labels = std::collections::BTreeSet::new();
+    let mut seen_base_labels = std::collections::BTreeSet::new();
+
+    for kp in &kernel_paths {
+        let kpath = Path::new(kp);
+        let label = kernel_identity_label(kpath, Some(Path::new(&head_path)));
+        if !seen_head_labels.insert(label.clone()) {
+            eprintln!("machine diff: duplicate head kernel identity '{label}' (from '{kp}')");
+            process::exit(2);
+        }
+        match fs::read_to_string(kpath) {
+            Ok(head_k) => head_kernels_owned.push((label.clone(), head_k)),
+            Err(e) if explicit_head_kernels => {
+                eprintln!("machine diff: failed to read explicit --kernel '{kp}': {e}");
+                process::exit(2);
+            }
+            Err(_) => {}
+        }
+        if let Some(git_ref) = &base_ref_only {
+            if let Some(rel) = repo_relative_path(kpath) {
+                let spec = format!("{git_ref}:{rel}");
+                if let Ok(base_k) = git_show_file(&spec, kpath.parent()) {
+                    if seen_base_labels.insert(label.clone()) {
+                        base_kernels_owned.push((label, base_k));
+                    }
+                }
+            }
+        }
+    }
+    // In --git-base mode, also check standard candidate locations in the base git ref so a
+    // deleted pure kernel in head is caught instead of silently vanishing!
+    if let Some(git_ref) = &base_ref_only {
+        for cand in &head_candidates {
+            let label = kernel_identity_label(cand, Some(Path::new(&head_path)));
+            if seen_base_labels.contains(&label) {
+                continue;
+            }
+            if let Some(rel) = repo_relative_path(cand) {
+                let spec = format!("{git_ref}:{rel}");
+                if let Ok(base_k) = git_show_file(&spec, Path::new(&head_path).parent()) {
+                    seen_base_labels.insert(label.clone());
+                    base_kernels_owned.push((label, base_k));
+                }
+            }
+        }
+    }
+    for bkp in &base_kernel_paths {
+        let bpath = Path::new(bkp);
+        let anchor = if base_ref_only.is_none() {
+            Some(Path::new(&base_label))
+        } else {
+            Some(Path::new(&head_path))
+        };
+        let label = kernel_identity_label(bpath, anchor);
+        if !seen_base_labels.insert(label.clone()) {
+            eprintln!("machine diff: duplicate base kernel identity '{label}' (from '{bkp}')");
+            process::exit(2);
+        }
+        match fs::read_to_string(bpath) {
+            Ok(base_k) => base_kernels_owned.push((label, base_k)),
+            Err(e) if explicit_base_kernels => {
+                eprintln!("machine diff: failed to read explicit --base-kernel '{bkp}': {e}");
+                process::exit(2);
+            }
+            Err(_) => {}
+        }
+    }
+    let base_kernel_refs: Vec<(&str, &str)> = base_kernels_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let head_kernel_refs: Vec<(&str, &str)> = head_kernels_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let findings = if base_kernel_refs.is_empty() && head_kernel_refs.is_empty() {
+        diff::semantic_diff(&base_ctx, &head_ctx)
+    } else {
+        diff::semantic_diff_with_kernels(&base_ctx, &head_ctx, &base_kernel_refs, &head_kernel_refs)
+    };
     if summary {
         print!("{}", diff::render_review_card(&base_ctx, &head_ctx, &findings));
         if !findings.is_empty() {
@@ -558,6 +759,77 @@ fn try_load_files(
         }
     }
     Ok((ws, shared_types, ctxs))
+}
+
+fn discover_kernel_candidates(machine_path: &Path, ctx_name: &str, extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    // Normalize the machine path BEFORE computing parent/grandparent so equivalent relative forms
+    // like `machines/session.machine` and `./machines/session.machine` ALWAYS discover identical kernels!
+    let normalized_machine = fs::canonicalize(machine_path).unwrap_or_else(|_| {
+        if machine_path.is_absolute() {
+            machine_path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|c| c.join(machine_path))
+                .unwrap_or_else(|_| machine_path.to_path_buf())
+        }
+    });
+    let stem = normalized_machine
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(ctx_name);
+    let mut search_dirs: Vec<PathBuf> = extra_dirs.to_vec();
+    if let Some(parent) = normalized_machine.parent() {
+        search_dirs.push(parent.to_path_buf());
+        if let Some(grandparent) = parent.parent() {
+            search_dirs.push(grandparent.join("src/machines/contexts"));
+            search_dirs.push(grandparent.join("src/machines"));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for dir in search_dirs {
+        for base_name in [ctx_name, stem] {
+            for ext in ["pure.ts", "pure.rs"] {
+                let candidate = dir.join(format!("{base_name}.{ext}"));
+                let key = fs::canonicalize(&candidate)
+                    .unwrap_or_else(|_| candidate.clone())
+                    .to_string_lossy()
+                    .into_owned();
+                if seen.insert(key) {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn discover_kernel_files(machine_path: &Path, ctx_name: &str, extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    discover_kernel_candidates(machine_path, ctx_name, extra_dirs)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect()
+}
+
+fn kernel_identity_label(kernel_path: &Path, anchor_machine_path: Option<&Path>) -> String {
+    let k_norm = fs::canonicalize(kernel_path).unwrap_or_else(|_| kernel_path.to_path_buf());
+    if let Some(anchor) = anchor_machine_path {
+        let a_norm = fs::canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf());
+        if let Some(parent) = a_norm.parent() {
+            if let Ok(rel) = k_norm.strip_prefix(parent) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+            if let Some(grandparent) = parent.parent() {
+                if let Ok(rel) = k_norm.strip_prefix(grandparent) {
+                    return rel.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+    }
+    if let Some(rel) = repo_relative_path(kernel_path) {
+        return rel;
+    }
+    k_norm.to_string_lossy().replace('\\', "/")
 }
 
 fn load_files(paths: &[String]) -> (Option<Workspace>, Vec<TypesFile>, Vec<Context>) {

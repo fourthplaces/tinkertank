@@ -374,3 +374,269 @@ pub fn render_review_card(
     );
     out
 }
+
+/// Computes a comment- and formatting-insensitive canonical SHA-256 digest of a pure kernel source
+/// (`*.pure.ts` or `*.pure.rs`) while preserving string literals verbatim.
+/// Language-aware (`is_rust`): properly handles Rust `'a` / `'static` lifetimes and char literals
+/// without misinterpreting them as open string quotes!
+pub fn canonical_kernel_sha256_for(name: &str, src: &str) -> String {
+    let is_rust = name.ends_with(".rs");
+    let bytes = src.as_bytes();
+    let is_ident_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut norm = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut pending_space = false;
+    let mut last_byte: Option<u8> = None;
+    let push_token_byte = |norm: &mut String, pending_space: &mut bool, last_byte: &mut Option<u8>, c: u8| {
+        if *pending_space {
+            if let Some(prev) = *last_byte {
+                if is_ident_byte(prev) && is_ident_byte(c) {
+                    norm.push(' ');
+                }
+            }
+            *pending_space = false;
+        }
+        norm.push(c as char);
+        *last_byte = Some(c);
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment `// ...`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            pending_space = true;
+            continue;
+        }
+        // Rust char literal vs lifetime (`'a` / `'static`)
+        if is_rust && b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                push_token_byte(&mut norm, &mut pending_space, &mut last_byte, b'\'');
+                norm.push(bytes[i + 1] as char);
+                norm.push('\'');
+                last_byte = Some(b'\'');
+                i += 3;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                push_token_byte(&mut norm, &mut pending_space, &mut last_byte, b'\'');
+                norm.push('\\');
+                i += 2;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    norm.push(c as char);
+                    last_byte = Some(c);
+                    i += 1;
+                    if c == b'\'' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Rust lifetime (`'a`, `'static`)
+            push_token_byte(&mut norm, &mut pending_space, &mut last_byte, b'\'');
+            i += 1;
+            continue;
+        }
+        // String literal (`"`, `` ` ``, and in TS `'`) — preserve exact contents including whitespace
+        if b == b'"' || (!is_rust && (b == b'\'' || b == b'`')) {
+            let quote = b;
+            push_token_byte(&mut norm, &mut pending_space, &mut last_byte, quote);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                norm.push(c as char);
+                last_byte = Some(c);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    let esc = bytes[i];
+                    norm.push(esc as char);
+                    last_byte = Some(esc);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        push_token_byte(&mut norm, &mut pending_space, &mut last_byte, b);
+        i += 1;
+    }
+    crate::sha256::sha256_hex(norm.as_bytes())
+}
+
+pub fn canonical_kernel_sha256(src: &str) -> String {
+    canonical_kernel_sha256_for("kernel.ts", src)
+}
+
+/// Extended semantic diff that ALSO compares raw SHA-256 digests of pure kernels whenever a context
+/// declares `property "..."` laws. Uses exact raw source hashes (not lexical approximations) so no
+/// behavior-bearing edit can ever slip past unnoticed. Reports `CHANGED — REVIEW REQUIRED`.
+pub fn semantic_diff_with_kernels(
+    base: &Context,
+    head: &Context,
+    base_kernels: &[(&str, &str)],
+    head_kernels: &[(&str, &str)],
+) -> Vec<MachineDiffFinding> {
+    let mut findings = semantic_diff(base, head);
+    let has_properties = head.machines.iter().any(|m| !m.properties.is_empty())
+        || base.machines.iter().any(|m| !m.properties.is_empty());
+    if !has_properties {
+        return findings;
+    }
+
+    let base_map: BTreeMap<&str, String> = base_kernels
+        .iter()
+        .map(|(name, src)| (*name, crate::sha256::sha256_hex(src.as_bytes())))
+        .collect();
+    let head_map: BTreeMap<&str, String> = head_kernels
+        .iter()
+        .map(|(name, src)| (*name, crate::sha256::sha256_hex(src.as_bytes())))
+        .collect();
+
+    for (name, head_hash) in &head_map {
+        match base_map.get(name) {
+            Some(base_hash) if base_hash != head_hash => {
+                findings.push(MachineDiffFinding {
+                    severity: "CHANGED — REVIEW REQUIRED",
+                    category: "property_predicate",
+                    message: format!(
+                        "pure kernel '{name}' backing properties in '{}' changed (base={} -> head={}); review executable predicates and transitive helpers",
+                        head.name,
+                        &base_hash[..12],
+                        &head_hash[..12]
+                    ),
+                });
+            }
+            None => {
+                findings.push(MachineDiffFinding {
+                    severity: "CHANGED — REVIEW REQUIRED",
+                    category: "property_predicate",
+                    message: format!(
+                        "pure kernel '{name}' added for '{}' (head={}); review executable property predicates",
+                        head.name,
+                        &head_hash[..12]
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    for (name, base_hash) in &base_map {
+        if !head_map.contains_key(name) {
+            findings.push(MachineDiffFinding {
+                severity: "REGRESSION",
+                category: "property_predicate",
+                message: format!(
+                    "pure kernel '{name}' backing properties in '{}' was removed (base={})",
+                    head.name,
+                    &base_hash[..12]
+                ),
+            });
+        }
+    }
+    findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::FileAst;
+
+    #[test]
+    fn transitive_kernel_hash_flags_weakened_helper_behind_unchanged_property_string() {
+        let src = r#"
+context transfer (layer: domain) {
+  in submit
+  machine flow {
+    states initial idle {
+      idle { on submit -> stay }
+    }
+    property "never exceeds daily cap"
+  }
+}
+"#;
+        let FileAst::Context(base) = crate::parser::parse_file(src).unwrap() else {
+            panic!("expected context");
+        };
+        let FileAst::Context(head) = crate::parser::parse_file(src).unwrap() else {
+            panic!("expected context");
+        };
+
+        let kernel_v1 = r#"
+// Helper used by property predicate with Rust lifetimes
+fn under_cap<'a>(_label: &'a str, v: u64) -> bool { v <= 500 }
+fn check_prop(v: u64) -> bool { under_cap("daily", v) }
+"#;
+        // Identical source bytes -> zero findings!
+        assert!(
+            semantic_diff_with_kernels(
+                &base,
+                &head,
+                &[("transfer.pure.rs", kernel_v1)],
+                &[("transfer.pure.rs", kernel_v1)]
+            )
+            .is_empty()
+        );
+
+        // Opt-in lexical canonicalizer still handles Rust lifetimes & multi-line reformatting cleanly
+        let kernel_v1_reformatted = r#"
+fn under_cap<'a>(
+    _label: &'a str,
+    v: u64
+) -> bool {
+    v <= 500
+}
+fn check_prop(v: u64) -> bool {
+    under_cap("daily", v)
+}
+"#;
+        assert_eq!(
+            canonical_kernel_sha256_for("transfer.pure.rs", kernel_v1),
+            canonical_kernel_sha256_for("transfer.pure.rs", kernel_v1_reformatted)
+        );
+        // Default exact-hash mode flags even reformatting so no string/regex/lexer edge case can evade review.
+        assert_eq!(
+            semantic_diff_with_kernels(
+                &base,
+                &head,
+                &[("transfer.pure.rs", kernel_v1)],
+                &[("transfer.pure.rs", kernel_v1_reformatted)],
+            )
+            .len(),
+            1
+        );
+
+        // Any edit to kernel (including formatting or weakening helper `500` -> `50000`) flags CHANGED — REVIEW REQUIRED!
+        let kernel_weakened = r#"
+fn under_cap<'a>(_label: &'a str, v: u64) -> bool { v <= 50000 }
+fn check_prop(v: u64) -> bool { under_cap("daily", v) }
+"#;
+        let findings = semantic_diff_with_kernels(
+            &base,
+            &head,
+            &[("transfer.pure.rs", kernel_v1)],
+            &[("transfer.pure.rs", kernel_weakened)],
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, "CHANGED — REVIEW REQUIRED");
+        assert_eq!(findings[0].category, "property_predicate");
+    }
+}
