@@ -80,26 +80,60 @@ fn main() {
             }
         }
         "inspect" => {
-            let path = args.iter().skip(1).find(|a| !a.starts_with("--")).unwrap_or_else(|| {
-                eprintln!("Usage: machine inspect [--json] <file.machine>");
+            let mut out_dir: Option<PathBuf> = None;
+            let mut files: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => i += 1,
+                    "--out" => {
+                        out_dir = args.get(i + 1).map(PathBuf::from);
+                        i += 2;
+                    }
+                    other if other.starts_with("--") => i += 1,
+                    other => {
+                        files.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            if files.is_empty() {
+                eprintln!("Usage: machine inspect [--json] [--out <dir>] <files.machine...>");
                 process::exit(2);
-            });
-            let src = fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("failed to read {path}: {e}");
-                process::exit(1);
-            });
-            match parser::parse_file(&src) {
-                Ok(FileAst::Context(c)) => print!("{}", inspect::render_manifest_json(&c)),
-                Ok(FileAst::Workspace(w)) => {
-                    println!("{{\"schema\":\"machine.workspace.v1\",\"name\":\"{}\",\"layers\":{:?}}}", w.name, w.layers)
-                }
-                Ok(FileAst::Types(tf)) => {
-                    println!("{{\"schema\":\"machine.types.v1\",\"name\":\"{}\",\"count\":{}}}", tf.name, tf.types.len())
-                }
-                Err(e) => {
-                    eprintln!("parse error in {path}: {e}");
+            }
+            let (ws, shared_types, ctxs) = match try_load_files(&files) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
                     process::exit(1);
                 }
+            };
+            if let Some(dir) = out_dir {
+                if let Err(e) = fs::create_dir_all(&dir) {
+                    eprintln!("machine inspect: failed to create {}: {e}", dir.display());
+                    process::exit(1);
+                }
+                for c in &ctxs {
+                    let json = inspect::render_manifest_json_with_types(c, &shared_types);
+                    let dest = dir.join(format!("{}.manifest.v1.json", c.name));
+                    if let Err(e) = write_if_changed(&dest, &json) {
+                        eprintln!("machine inspect: {e}");
+                        process::exit(1);
+                    }
+                    println!("emitted {}", dest.display());
+                }
+            } else if ctxs.len() == 1 {
+                print!("{}", inspect::render_manifest_json_with_types(&ctxs[0], &shared_types));
+            } else if ctxs.len() > 1 {
+                eprintln!(
+                    "machine inspect: {} contexts loaded; pass `--out <dir>` to emit per-context `*.manifest.v1.json` files",
+                    ctxs.len()
+                );
+                process::exit(2);
+            } else if let Some(w) = ws {
+                println!("{{\"schema\":\"machine.workspace.v1\",\"name\":\"{}\",\"layers\":{:?}}}", w.name, w.layers);
+            } else if let Some(tf) = shared_types.first() {
+                println!("{{\"schema\":\"machine.types.v1\",\"name\":\"{}\",\"count\":{}}}", tf.name, tf.types.len());
             }
         }
         "build" => {

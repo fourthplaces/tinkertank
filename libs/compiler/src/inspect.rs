@@ -1,9 +1,13 @@
 //! Zero-dependency `machine.manifest.v1` JSON exporter for Air Rail (`.rail`) and external tooling.
 
-use crate::ast::{Context, EventRef, Field, Machine, StateDecl, TypeDecl, TypeRef};
+use crate::ast::{Context, EventRef, Field, Machine, StateDecl, TypeDecl, TypeRef, TypesFile};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn render_manifest_json(ctx: &Context) -> String {
+    render_manifest_json_with_types(ctx, &[])
+}
+
+pub fn render_manifest_json_with_types(ctx: &Context, shared_types: &[TypesFile]) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\n");
     out.push_str("  \"schema\": \"machine.manifest.v1\",\n");
@@ -13,11 +17,40 @@ pub fn render_manifest_json(ctx: &Context) -> String {
     out.push_str(&format!("  \"allow\": {},\n", json_str_array(&ctx.allow)));
     out.push_str(&format!("  \"reaches\": {},\n", json_str_array(&ctx.reaches)));
 
+    // Collect shared `types.machine` declarations first, then context-local declarations
+    // so imported structs & enums populate both `"types"` and `"views.*.fields"`.
+    let mut all_type_decls: Vec<&TypeDecl> = Vec::new();
+    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    for td in &ctx.types {
+        match td {
+            TypeDecl::Struct { name, .. }
+            | TypeDecl::Enum { name, .. }
+            | TypeDecl::ValueImport { name, .. } => {
+                if seen_names.insert(name.as_str()) {
+                    all_type_decls.push(td);
+                }
+            }
+        }
+    }
+    for tf in shared_types {
+        for td in &tf.types {
+            match td {
+                TypeDecl::Struct { name, .. }
+                | TypeDecl::Enum { name, .. }
+                | TypeDecl::ValueImport { name, .. } => {
+                    if seen_names.insert(name.as_str()) {
+                        all_type_decls.push(td);
+                    }
+                }
+            }
+        }
+    }
+
     // structs & enums (exported for exhaustive union/field verification)
     let mut struct_fields: BTreeMap<&str, &[Field]> = BTreeMap::new();
     out.push_str("  \"types\": {");
     let mut type_idx = 0usize;
-    for td in &ctx.types {
+    for td in all_type_decls {
         match td {
             TypeDecl::Struct { name, fields, .. } => {
                 struct_fields.insert(name.as_str(), fields.as_slice());
@@ -43,7 +76,17 @@ pub fn render_manifest_json(ctx: &Context) -> String {
                     json_str_array(&vnames)
                 ));
             }
-            TypeDecl::ValueImport { .. } => {}
+            TypeDecl::ValueImport { name, from, .. } => {
+                if type_idx > 0 {
+                    out.push(',');
+                }
+                type_idx += 1;
+                out.push_str(&format!(
+                    "\n    {}: {{ \"kind\": \"value\", \"from\": {} }}",
+                    json_str(name),
+                    json_str(from)
+                ));
+            }
         }
     }
     if type_idx > 0 {

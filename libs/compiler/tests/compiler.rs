@@ -1308,3 +1308,36 @@ fn parameterized_views_emit_typed_rust_ts_and_manifest() {
     assert!(manifest.contains("\"params\":"), "manifest missing view params:\n{manifest}");
     assert!(manifest.contains("\"offset\": \"u64\""), "manifest missing offset param:\n{manifest}");
 }
+
+#[test]
+fn inspect_resolves_shared_types_machine_structs_enums_and_view_fields_without_workspace() {
+    let types_src = r#"
+        types shared {
+          enum TabKind { chat, canvas, settings }
+          struct HubView { activeTab: TabKind, unread: u64 }
+        }
+    "#;
+    let ctx_src = r#"
+        context hub (layer: domain) {
+          in selectTab(tab: TabKind)
+          machine flow {
+            data { activeTab: TabKind = TabKind.chat, unread: u64 = 0 }
+            states initial ready {
+              ready { on selectTab }
+            }
+          }
+          pub view ui: HubView reads flow
+        }
+    "#;
+    let FileAst::Types(tf) = parser::parse_file(types_src).unwrap() else { panic!() };
+    let FileAst::Context(ctx) = parser::parse_file(ctx_src).unwrap() else { panic!() };
+
+    // Must check cleanly with NO workspace.machine (when .rail owns the repo layer DAG)
+    let diags = checker::check_all(None, std::slice::from_ref(&tf), std::slice::from_ref(&ctx));
+    assert!(diags.is_empty(), "workspace-less check with shared types must pass: {diags:?}");
+
+    let manifest = machine::inspect::render_manifest_json_with_types(&ctx, std::slice::from_ref(&tf));
+    assert!(manifest.contains("\"TabKind\": { \"kind\": \"enum\", \"variants\": [\"chat\", \"canvas\", \"settings\"] }"), "missing shared enum:\n{manifest}");
+    assert!(manifest.contains("\"HubView\": { \"kind\": \"struct\", \"fields\": {\"activeTab\": \"TabKind\", \"unread\": \"u64\"} }"), "missing shared struct:\n{manifest}");
+    assert!(manifest.contains("\"ui\": { \"pub\": true, \"type\": \"HubView\", \"fields\": {\"activeTab\": \"TabKind\", \"unread\": \"u64\"} }"), "missing resolved view fields:\n{manifest}");
+}
