@@ -86,6 +86,9 @@ machine view examples/airail.machine
 # Export machine.manifest.v1 JSON resolving shared types.machine (auto-discovers all *.machine via --dir!)
 machine inspect --json --out ./manifests --dir ./machines
 
+# Fail-closed behavioral PR review card (blocks deleted `property` laws, new `reaches`/`allow`/`effect`/`resource`, or relaxed deadlines)
+machine diff machines/chat.machine --git-base origin/main --summary
+
 # Closed-world static + TS purity verification (bans any, as, fetch, Date.now, timers, globals in *.pure.ts)
 machine check --dir examples/gen \
   examples/workspace.machine examples/hub.machine examples/airail.machine \
@@ -130,7 +133,7 @@ machine check --dir examples/gen \
 Requires **Rust** (stable) and **Node.js 22+**.
 
 ```bash
-# 1. Run all 27 Rust compiler, static-guard, inspect, and emitter tests
+# 1. Run all 28 Rust compiler, static-guard, inspect, diff, and emitter tests
 RUSTC_WRAPPER='' cargo test
 
 # 2. Build the `machine` CLI binary

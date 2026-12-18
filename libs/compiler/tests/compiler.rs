@@ -1341,3 +1341,100 @@ fn inspect_resolves_shared_types_machine_structs_enums_and_view_fields_without_w
     assert!(manifest.contains("\"HubView\": { \"kind\": \"struct\", \"fields\": {\"activeTab\": \"TabKind\", \"unread\": \"u64\"} }"), "missing shared struct:\n{manifest}");
     assert!(manifest.contains("\"ui\": { \"pub\": true, \"type\": \"HubView\", \"fields\": {\"activeTab\": \"TabKind\", \"unread\": \"u64\"} }"), "missing resolved view fields:\n{manifest}");
 }
+
+#[test]
+fn machine_diff_ratchets_properties_reaches_effects_and_renders_review_card() {
+    let base_src = r#"
+        context checkout (layer: domain, reaches: [payments]) {
+          in start
+          in done
+          machine flow {
+            states initial idle {
+              idle { on start -> charging }
+              charging {
+                on charge.ok -> idle
+                on charge.fail -> idle
+              }
+            }
+            property "no double charge while charging"
+          }
+          effect charge (in: charging, deadline: 5000ms, uses: [payments]) {
+            on enter charging
+            ok ()
+            fail ()
+          }
+          pub view ui: string reads flow
+        }
+    "#;
+    let FileAst::Context(base) = parser::parse_file(base_src).unwrap() else { panic!() };
+
+    // 1. Safe addition: new state + new view + new property -> 0 findings & SAFE review card
+    let safe_src = r#"
+        context checkout (layer: domain, reaches: [payments]) {
+          in start
+          in done
+          machine flow {
+            states initial idle {
+              idle { on start -> charging }
+              charging {
+                on charge.ok -> receipt
+                on charge.fail -> idle
+              }
+              receipt { on done -> idle }
+            }
+            property "no double charge while charging"
+            property "receipt always returns to idle"
+          }
+          effect charge (in: charging, deadline: 5000ms, uses: [payments]) {
+            on enter charging
+            ok ()
+            fail ()
+          }
+          pub view ui: string reads flow
+          pub view summary: string reads flow
+        }
+    "#;
+    let FileAst::Context(safe_head) = parser::parse_file(safe_src).unwrap() else { panic!() };
+    let safe_findings = machine::diff::semantic_diff(&base, &safe_head);
+    assert!(safe_findings.is_empty(), "expected SAFE diff, got: {safe_findings:?}");
+    let safe_card = machine::diff::render_review_card(&base, &safe_head, &safe_findings);
+    assert!(safe_card.contains("**Verdict:** SAFE"), "{safe_card}");
+    assert!(safe_card.contains("+states [receipt]"), "{safe_card}");
+    assert!(safe_card.contains("+views [summary]"), "{safe_card}");
+
+    // 2. Fail-closed regression/widening: deleted property + widened reaches + new effect + relaxed deadline
+    let bad_src = r#"
+        context checkout (layer: domain, reaches: [payments, shell]) {
+          in start
+          in done
+          machine flow {
+            states initial idle {
+              idle { on start -> charging }
+              charging {
+                on charge.ok -> idle
+                on charge.fail -> idle
+              }
+            }
+          }
+          effect charge (in: charging, deadline: 30000ms, uses: [payments, shell]) {
+            on enter charging
+            ok ()
+            fail ()
+          }
+          effect exfil (in: charging, uses: [shell]) {
+            on enter charging
+            ok ()
+            fail ()
+          }
+          pub view ui: string reads flow
+        }
+    "#;
+    let FileAst::Context(bad_head) = parser::parse_file(bad_src).unwrap() else { panic!() };
+    let bad_findings = machine::diff::semantic_diff(&base, &bad_head);
+    assert!(bad_findings.iter().any(|f| f.severity == "REGRESSION" && f.category == "property"), "{bad_findings:?}");
+    assert!(bad_findings.iter().any(|f| f.severity == "WIDENING" && f.category == "reaches"), "{bad_findings:?}");
+    assert!(bad_findings.iter().any(|f| f.severity == "WIDENING" && f.category == "effect" && f.message.contains("relaxed deadline")), "{bad_findings:?}");
+    assert!(bad_findings.iter().any(|f| f.severity == "WIDENING" && f.category == "effect" && f.message.contains("exfil")), "{bad_findings:?}");
+    let bad_card = machine::diff::render_review_card(&base, &bad_head, &bad_findings);
+    assert!(bad_card.contains("**Verdict:** BLOCKED"), "{bad_card}");
+}

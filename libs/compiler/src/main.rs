@@ -1,19 +1,19 @@
 use machine::ast::{Context, FileAst, TypesFile, Workspace};
 use machine::emit::{rust as emit_rust, ts as emit_ts};
-use machine::{checker, inspect, parser, ts_guard, view};
+use machine::{checker, diff, inspect, parser, ts_guard, view};
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage:\n  machine check [--dir <contexts_dir>] <file.machine...>\n  machine view <file.machine>\n  machine inspect [--json] <file.machine>\n  machine build --emit ts|rust [--runtime <import>] --out <dir> <file.machine...>\n  machine dev --emit ts|rust [--runtime <import>] --out <dir> [--check-dir <dir>] [--interval-ms <ms>] <file.machine...>");
+        eprintln!("Usage:\n  machine check [--dir <contexts_dir>] <file.machine...>\n  machine view <file.machine>\n  machine inspect [--json] [--out <dir>] [--dir <machines_dir>...] [<file.machine...>]\n  machine diff <head.machine> --git-base <ref[:path]> [--summary] | machine diff <base.machine> <head.machine> [--summary]\n  machine build --emit ts|rust [--runtime <import>] --out <dir> <file.machine...>\n  machine dev --emit ts|rust [--runtime <import>] --out <dir> [--check-dir <dir>] [--interval-ms <ms>] <file.machine...>");
         process::exit(2);
     }
 
@@ -241,10 +241,180 @@ fn main() {
                 thread::sleep(Duration::from_millis(interval_ms));
             }
         }
+        "diff" => cmd_diff(&args[1..]),
         other => {
             eprintln!("unknown subcommand '{other}'");
             process::exit(2);
         }
+    }
+}
+
+fn repo_relative_path(path: &Path) -> Option<String> {
+    let abs = fs::canonicalize(path).ok().unwrap_or_else(|| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|c| c.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let search_dir = abs.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(search_dir)
+        .output()
+    {
+        if out.status.success() {
+            let root_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Ok(canon_root) = fs::canonicalize(&root_str) {
+                if let Ok(rel) = abs.strip_prefix(&canon_root) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() && !s.starts_with('/') && !s.contains("..") {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_start_matches("./");
+    if !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.contains("..") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn git_show_file(spec: &str, context_dir: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["show", spec]);
+    if let Some(d) = context_dir {
+        if !d.as_os_str().is_empty() {
+            cmd.current_dir(d);
+        }
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke git show '{spec}': {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git show '{spec}' failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_context_src(label: &str, src: &str) -> Context {
+    match parser::parse_file(src) {
+        Ok(FileAst::Context(c)) => c,
+        Ok(_) => {
+            eprintln!("machine diff: '{label}' is not a `context` .machine file");
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("machine diff: parse error in '{label}': {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_diff(args: &[String]) {
+    let mut git_base: Option<String> = None;
+    let mut summary = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--git-base" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("Usage: machine diff <head.machine> --git-base <ref[:path]> [--summary]");
+                    process::exit(2);
+                };
+                git_base = Some(v.clone());
+                i += 2;
+            }
+            "--base" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("Usage: machine diff <head.machine> --base <base.machine> [--summary]");
+                    process::exit(2);
+                };
+                positional.insert(0, v.clone());
+                i += 2;
+            }
+            "--summary" => {
+                summary = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("machine diff: unknown flag '{other}'");
+                process::exit(2);
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let (base_label, base_src, head_path) = if let Some(git_ref) = git_base {
+        let Some(head) = positional.first() else {
+            eprintln!("Usage: machine diff <head.machine> --git-base <ref[:path]> [--summary]");
+            process::exit(2);
+        };
+        let git_spec = if git_ref.contains(':') {
+            git_ref
+        } else {
+            let rel = repo_relative_path(Path::new(head)).unwrap_or_else(|| {
+                eprintln!(
+                    "machine diff: cannot resolve repo-relative path for '{head}'; pass --git-base <ref:path>"
+                );
+                process::exit(1);
+            });
+            format!("{git_ref}:{rel}")
+        };
+        let raw = git_show_file(&git_spec, Path::new(head).parent()).unwrap_or_else(|e| {
+            eprintln!("machine diff: {e}");
+            process::exit(1);
+        });
+        (git_spec, raw, head.clone())
+    } else if positional.len() >= 2 {
+        let b = fs::read_to_string(&positional[0]).unwrap_or_else(|e| {
+            eprintln!("machine diff: failed to read base '{}': {e}", positional[0]);
+            process::exit(1);
+        });
+        (positional[0].clone(), b, positional[1].clone())
+    } else {
+        eprintln!(
+            "Usage: machine diff <head.machine> --git-base <ref[:path]> [--summary] | machine diff <base.machine> <head.machine> [--summary]"
+        );
+        process::exit(2);
+    };
+
+    let head_src = fs::read_to_string(&head_path).unwrap_or_else(|e| {
+        eprintln!("machine diff: failed to read head '{head_path}': {e}");
+        process::exit(1);
+    });
+    let base_ctx = parse_context_src(&base_label, &base_src);
+    let head_ctx = parse_context_src(&head_path, &head_src);
+
+    let findings = diff::semantic_diff(&base_ctx, &head_ctx);
+    if summary {
+        print!("{}", diff::render_review_card(&base_ctx, &head_ctx, &findings));
+        if !findings.is_empty() {
+            process::exit(1);
+        }
+    } else if findings.is_empty() {
+        println!(
+            "machine diff: OK ('{}' — 0 invariant regressions or authority widenings)",
+            head_ctx.name
+        );
+    } else {
+        for f in &findings {
+            eprintln!("BLOCKED {f}");
+        }
+        process::exit(1);
     }
 }
 

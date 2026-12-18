@@ -4,6 +4,7 @@
 
 pub mod ast;
 pub mod checker;
+pub mod diff;
 pub mod emit;
 pub mod inspect;
 pub mod lexer;
