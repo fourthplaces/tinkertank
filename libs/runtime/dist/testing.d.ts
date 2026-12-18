@@ -8,6 +8,7 @@ export interface VerifyContextOptions {
     readonly io?: object;
     readonly ports?: Readonly<Record<string, unknown>>;
     readonly kernels?: Readonly<Record<string, unknown>>;
+    readonly valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
     readonly step: (rng: () => number, rt: RuntimeInstance, bus: ContextBus, clock: ClockPort & {
         advance(ms: number): void;
     }) => void;

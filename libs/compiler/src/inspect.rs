@@ -341,7 +341,7 @@ fn render_fields(fields: &[Field]) -> String {
 fn type_ref_display(ty: &TypeRef) -> String {
     match ty {
         TypeRef::Primitive(p) => p.clone(),
-        TypeRef::StringLit(s) => format!("\"{s}\""),
+        TypeRef::StringLit(s) => json_str(s),
         TypeRef::Named { qualifier: Some(q), name } => format!("{q}.{name}"),
         TypeRef::Named { qualifier: None, name } => name.clone(),
         TypeRef::Optional(inner) => format!("{}?", type_ref_display(inner)),

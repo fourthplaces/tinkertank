@@ -2038,10 +2038,64 @@ pub fn emit_rust_context(
     Ok(out)
 }
 
-fn rust_bfs_domain(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: usize) -> Vec<String> {
-    if depth > 4 {
-        return vec!["Default::default()".into()];
+fn can_construct_rust_value<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    visiting: &mut BTreeSet<&'a str>,
+    allow_value_import: bool,
+) -> bool {
+    match ty {
+        TypeRef::Primitive(_)
+        | TypeRef::StringLit(_)
+        | TypeRef::Union(_)
+        | TypeRef::Optional(_)
+        | TypeRef::List(_)
+        | TypeRef::Map(_, _) => true,
+        TypeRef::Named { name, .. } => match type_decls.get_key_value(name.as_str()) {
+            Some((&key_name, TypeDecl::Struct { fields, .. })) => {
+                if !visiting.insert(key_name) {
+                    return false;
+                }
+                let ok = fields
+                    .iter()
+                    .all(|f| can_construct_rust_value(&f.ty, type_decls, visiting, allow_value_import));
+                visiting.remove(key_name);
+                ok
+            }
+            Some((&key_name, TypeDecl::Enum { variants, .. })) => {
+                if !visiting.insert(key_name) {
+                    return false;
+                }
+                let ok = variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| can_construct_rust_value(&f.ty, type_decls, visiting, allow_value_import))
+                });
+                visiting.remove(key_name);
+                ok
+            }
+            Some((_, TypeDecl::ValueImport { .. })) => allow_value_import,
+            None => false,
+        },
     }
+}
+
+fn rust_bfs_domain<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    depth: usize,
+) -> Vec<String> {
+    let mut visiting = BTreeSet::new();
+    rust_bfs_domain_inner(ty, type_decls, depth, &mut visiting, true)
+}
+
+fn rust_bfs_domain_inner<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    depth: usize,
+    visiting: &mut BTreeSet<&'a str>,
+    allow_value_import: bool,
+) -> Vec<String> {
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
             "bool" => vec!["false".into(), "true".into()],
@@ -2052,54 +2106,113 @@ fn rust_bfs_domain(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: 
             "bytes" => vec!["Vec::new()".into(), "vec![1]".into()],
             _ => vec!["Default::default()".into()],
         },
+        TypeRef::StringLit(s) => vec![format!("String::from({s:?})")],
+        TypeRef::Union(parts) => {
+            let lits: Vec<String> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    TypeRef::StringLit(s) => Some(format!("String::from({s:?})")),
+                    _ => None,
+                })
+                .collect();
+            if lits.is_empty() {
+                vec!["String::from(\"s0\")".into()]
+            } else {
+                lits
+            }
+        }
         TypeRef::Optional(inner) => {
             let mut out = vec!["None".into()];
-            if let Some(first) = rust_bfs_domain(inner, type_decls, depth + 1).into_iter().last() {
-                out.push(format!("Some({first})"));
+            if depth < 3 && can_construct_rust_value(inner, type_decls, visiting, false) {
+                if let Some(first) = rust_bfs_domain_inner(inner, type_decls, depth + 1, visiting, false)
+                    .into_iter()
+                    .last()
+                {
+                    out.push(format!("Some({first})"));
+                }
             }
             out
         }
         TypeRef::List(_) => vec!["Vec::new()".into()],
-        TypeRef::Map(_, _) => vec!["BTreeMap::new()".into()],
-        TypeRef::Named { name, .. } => match type_decls.get(name.as_str()) {
-            Some(TypeDecl::Enum { variants, .. }) if !variants.is_empty() => variants
-                .iter()
-                .map(|v| {
+        TypeRef::Map(k, v) => {
+            let mut out = vec!["BTreeMap::new()".into()];
+            if depth < 3
+                && can_construct_rust_value(k, type_decls, visiting, false)
+                && can_construct_rust_value(v, type_decls, visiting, false)
+            {
+                let ks = rust_bfs_domain_inner(k, type_decls, depth + 1, visiting, false);
+                let v0 = rust_bfs_domain_inner(v, type_decls, depth + 1, visiting, false)
+                    .into_iter()
+                    .last()
+                    .unwrap_or_else(|| "Default::default()".into());
+                let sample_keys: Vec<String> = match k.as_ref() {
+                    TypeRef::StringLit(_) | TypeRef::Union(_) => ks.into_iter().take(4).collect(),
+                    _ => ks.into_iter().last().into_iter().collect(),
+                };
+                for k0 in sample_keys {
+                    out.push(format!("BTreeMap::from([({k0}, {v0})])"));
+                }
+            }
+            out
+        }
+        TypeRef::Named { name, .. } => match type_decls.get_key_value(name.as_str()) {
+            Some((&key_name, TypeDecl::Enum { variants, .. })) if !variants.is_empty() => {
+                if !visiting.insert(key_name) {
+                    return vec!["Default::default()".into()];
+                }
+                let mut res = Vec::new();
+                for v in variants {
+                    if !v
+                        .fields
+                        .iter()
+                        .all(|f| can_construct_rust_value(&f.ty, type_decls, visiting, allow_value_import))
+                    {
+                        continue;
+                    }
                     let vp = to_pascal(&v.name);
                     if v.fields.is_empty() {
-                        format!("{name}::{vp}")
+                        res.push(format!("{name}::{vp}"));
                     } else {
                         let fs: Vec<String> = v
                             .fields
                             .iter()
                             .map(|f| {
-                                let v0 = rust_bfs_domain(&f.ty, type_decls, depth + 1)
+                                let v0 = rust_bfs_domain_inner(&f.ty, type_decls, depth + 1, visiting, allow_value_import)
                                     .into_iter()
                                     .next()
                                     .unwrap_or_else(|| "Default::default()".into());
                                 format!("{}: {v0}", to_snake(&f.name))
                             })
                             .collect();
-                        format!("{name}::{vp} {{ {} }}", fs.join(", "))
+                        res.push(format!("{name}::{vp} {{ {} }}", fs.join(", ")));
                     }
-                })
-                .collect(),
-            Some(TypeDecl::Struct { fields, .. }) => {
+                }
+                visiting.remove(key_name);
+                if res.is_empty() {
+                    vec!["Default::default()".into()]
+                } else {
+                    res
+                }
+            }
+            Some((&key_name, TypeDecl::Struct { fields, .. })) => {
+                if !visiting.insert(key_name) {
+                    return vec!["Default::default()".into()];
+                }
                 let fs: Vec<String> = fields
                     .iter()
                     .map(|f| {
-                        let v0 = rust_bfs_domain(&f.ty, type_decls, depth + 1)
+                        let v0 = rust_bfs_domain_inner(&f.ty, type_decls, depth + 1, visiting, allow_value_import)
                             .into_iter()
                             .next()
                             .unwrap_or_else(|| "Default::default()".into());
                         format!("{}: {v0}", to_snake(&f.name))
                     })
                     .collect();
+                visiting.remove(key_name);
                 vec![format!("{name} {{ {} }}", fs.join(", "))]
             }
             _ => vec!["Default::default()".into()],
         },
-        _ => vec!["String::from(\"s0\")".into()],
     }
 }
 
@@ -2293,10 +2406,22 @@ fn rust_auto_bind_expr(ty: &TypeRef, ident: &str, unit_enums: &BTreeSet<&str>) -
     }
 }
 
-fn rust_fuzz_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: usize) -> String {
-    if depth > 4 {
-        return "Default::default()".into();
-    }
+fn rust_fuzz_value<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    depth: usize,
+) -> String {
+    let mut visiting = BTreeSet::new();
+    rust_fuzz_value_inner(ty, type_decls, depth, &mut visiting, true)
+}
+
+fn rust_fuzz_value_inner<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    depth: usize,
+    visiting: &mut BTreeSet<&'a str>,
+    allow_value_import: bool,
+) -> String {
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
             "string" => "format!(\"s{}\", next_u64() % 4)".into(),
@@ -2307,17 +2432,81 @@ fn rust_fuzz_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: 
             "bytes" => "vec![(next_u64() % 255) as u8]".into(),
             _ => "Default::default()".into(),
         },
-        TypeRef::Optional(inner) => format!(
-            "if next_u64() % 2 == 0 {{ None }} else {{ Some({}) }}",
-            rust_fuzz_value(inner, type_decls, depth + 1)
-        ),
-        TypeRef::List(inner) => format!("vec![{}]", rust_fuzz_value(inner, type_decls, depth + 1)),
-        TypeRef::Map(_, _) => "BTreeMap::new()".into(),
-        TypeRef::Named { name, .. } => match type_decls.get(name.as_str()) {
-            Some(TypeDecl::Enum { variants, .. }) if !variants.is_empty() => {
-                let n = variants.len();
-                let mut arms = Vec::with_capacity(n + 1);
-                for (i, v) in variants.iter().enumerate() {
+        TypeRef::StringLit(s) => format!("String::from({s:?})"),
+        TypeRef::Union(parts) => {
+            let lits: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    TypeRef::StringLit(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if lits.is_empty() {
+                "String::from(\"s0\")".into()
+            } else if lits.len() == 1 {
+                format!("String::from({:?})", lits[0])
+            } else {
+                let n = lits.len();
+                let mut arms: Vec<String> = lits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{i} => String::from({s:?})"))
+                    .collect();
+                arms.push(format!("_ => String::from({:?})", lits[0]));
+                format!("match (next_u64() as usize) % {n} {{ {} }}", arms.join(", "))
+            }
+        }
+        TypeRef::Optional(inner) => {
+            if depth < 3 && can_construct_rust_value(inner, type_decls, visiting, false) {
+                format!(
+                    "if next_u64() % 2 == 0 {{ None }} else {{ Some({}) }}",
+                    rust_fuzz_value_inner(inner, type_decls, depth + 1, visiting, false)
+                )
+            } else {
+                "None".into()
+            }
+        }
+        TypeRef::List(inner) => {
+            if depth < 3 && can_construct_rust_value(inner, type_decls, visiting, false) {
+                format!("vec![{}]", rust_fuzz_value_inner(inner, type_decls, depth + 1, visiting, false))
+            } else {
+                "Vec::new()".into()
+            }
+        }
+        TypeRef::Map(k, v) => {
+            if depth < 3
+                && can_construct_rust_value(k, type_decls, visiting, false)
+                && can_construct_rust_value(v, type_decls, visiting, false)
+            {
+                format!(
+                    "if next_u64() % 2 == 0 {{ BTreeMap::new() }} else {{ BTreeMap::from([({}, {})]) }}",
+                    rust_fuzz_value_inner(k, type_decls, depth + 1, visiting, false),
+                    rust_fuzz_value_inner(v, type_decls, depth + 1, visiting, false)
+                )
+            } else {
+                "BTreeMap::new()".into()
+            }
+        }
+        TypeRef::Named { name, .. } => match type_decls.get_key_value(name.as_str()) {
+            Some((&key_name, TypeDecl::Enum { variants, .. })) if !variants.is_empty() => {
+                if !visiting.insert(key_name) {
+                    return "Default::default()".into();
+                }
+                let usable: Vec<&EnumVariant> = variants
+                    .iter()
+                    .filter(|v| {
+                        v.fields
+                            .iter()
+                            .all(|f| can_construct_rust_value(&f.ty, type_decls, visiting, allow_value_import))
+                    })
+                    .collect();
+                if usable.is_empty() {
+                    visiting.remove(key_name);
+                    return "Default::default()".into();
+                }
+                let n = usable.len();
+                let mut arms = Vec::with_capacity(n);
+                for (i, v) in usable.iter().enumerate() {
                     let vp = to_pascal(&v.name);
                     let ctor = if v.fields.is_empty() {
                         format!("{name}::{vp}")
@@ -2325,43 +2514,67 @@ fn rust_fuzz_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: 
                         let fs: Vec<String> = v
                             .fields
                             .iter()
-                            .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, type_decls, depth + 1)))
+                            .map(|f| {
+                                format!(
+                                    "{}: {}",
+                                    to_snake(&f.name),
+                                    rust_fuzz_value_inner(&f.ty, type_decls, depth + 1, visiting, allow_value_import)
+                                )
+                            })
                             .collect();
                         format!("{name}::{vp} {{ {} }}", fs.join(", "))
                     };
-                    arms.push(format!("{i} => {ctor}"));
+                    if i + 1 == n {
+                        arms.push(format!("_ => {ctor}"));
+                    } else {
+                        arms.push(format!("{i} => {ctor}"));
+                    }
                 }
-                let first_vp = to_pascal(&variants[0].name);
-                let fallback = if variants[0].fields.is_empty() {
-                    format!("{name}::{first_vp}")
+                visiting.remove(key_name);
+                if n == 1 {
+                    arms.remove(0).trim_start_matches("_ => ").to_string()
                 } else {
-                    let fs: Vec<String> = variants[0]
-                        .fields
-                        .iter()
-                        .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, type_decls, depth + 1)))
-                        .collect();
-                    format!("{name}::{first_vp} {{ {} }}", fs.join(", "))
-                };
-                arms.push(format!("_ => {fallback}"));
-                format!("match (next_u64() as usize) % {n} {{ {} }}", arms.join(", "))
+                    format!("match (next_u64() as usize) % {n} {{ {} }}", arms.join(", "))
+                }
             }
-            Some(TypeDecl::Struct { fields, .. }) => {
+            Some((&key_name, TypeDecl::Struct { fields, .. })) => {
+                if !visiting.insert(key_name) {
+                    return "Default::default()".into();
+                }
                 let fs: Vec<String> = fields
                     .iter()
-                    .map(|f| format!("{}: {}", to_snake(&f.name), rust_fuzz_value(&f.ty, type_decls, depth + 1)))
+                    .map(|f| {
+                        format!(
+                            "{}: {}",
+                            to_snake(&f.name),
+                            rust_fuzz_value_inner(&f.ty, type_decls, depth + 1, visiting, allow_value_import)
+                        )
+                    })
                     .collect();
+                visiting.remove(key_name);
                 format!("{name} {{ {} }}", fs.join(", "))
             }
             _ => "Default::default()".into(),
         },
-        _ => "String::from(\"s0\")".into(),
     }
 }
 
-fn rust_mutated_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, depth: usize) -> String {
-    if depth > 4 {
-        return "Default::default()".into();
-    }
+fn rust_mutated_value<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    depth: usize,
+) -> String {
+    let mut visiting = BTreeSet::new();
+    rust_mutated_value_inner(ty, type_decls, depth, &mut visiting, true)
+}
+
+fn rust_mutated_value_inner<'a>(
+    ty: &TypeRef,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
+    depth: usize,
+    visiting: &mut BTreeSet<&'a str>,
+    allow_value_import: bool,
+) -> String {
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
             "string" => "String::from(\"__mutated__\")".into(),
@@ -2372,34 +2585,87 @@ fn rust_mutated_value(ty: &TypeRef, type_decls: &BTreeMap<&str, &TypeDecl>, dept
             "bytes" => "vec![0xff]".into(),
             _ => "Default::default()".into(),
         },
+        TypeRef::StringLit(s) => format!("String::from({s:?})"),
+        TypeRef::Union(parts) => {
+            if let Some(last_lit) = parts.iter().rev().find_map(|p| match p {
+                TypeRef::StringLit(s) => Some(s.as_str()),
+                _ => None,
+            }) {
+                format!("String::from({last_lit:?})")
+            } else {
+                "String::from(\"__mutated__\")".into()
+            }
+        }
         TypeRef::Optional(_) => "None".into(),
         TypeRef::List(_) => "Vec::new()".into(),
-        TypeRef::Map(_, _) => "BTreeMap::new()".into(),
-        TypeRef::Named { name, .. } => match type_decls.get(name.as_str()) {
-            Some(TypeDecl::Enum { variants, .. }) if !variants.is_empty() => {
-                let v = variants.last().unwrap();
-                let vp = to_pascal(&v.name);
-                if v.fields.is_empty() {
-                    format!("{name}::{vp}")
-                } else {
-                    let fs: Vec<String> = v
-                        .fields
-                        .iter()
-                        .map(|f| format!("{}: {}", to_snake(&f.name), rust_mutated_value(&f.ty, type_decls, depth + 1)))
-                        .collect();
-                    format!("{name}::{vp} {{ {} }}", fs.join(", "))
-                }
+        TypeRef::Map(k, v) => {
+            if depth < 3
+                && can_construct_rust_value(k, type_decls, visiting, false)
+                && can_construct_rust_value(v, type_decls, visiting, false)
+            {
+                format!(
+                    "BTreeMap::from([({}, {})])",
+                    rust_mutated_value_inner(k, type_decls, depth + 1, visiting, false),
+                    rust_mutated_value_inner(v, type_decls, depth + 1, visiting, false)
+                )
+            } else {
+                "BTreeMap::new()".into()
             }
-            Some(TypeDecl::Struct { fields, .. }) => {
+        }
+        TypeRef::Named { name, .. } => match type_decls.get_key_value(name.as_str()) {
+            Some((&key_name, TypeDecl::Enum { variants, .. })) if !variants.is_empty() => {
+                if !visiting.insert(key_name) {
+                    return "Default::default()".into();
+                }
+                let picked = variants.iter().rev().find(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| can_construct_rust_value(&f.ty, type_decls, visiting, allow_value_import))
+                });
+                let res = match picked {
+                    Some(v) => {
+                        let vp = to_pascal(&v.name);
+                        if v.fields.is_empty() {
+                            format!("{name}::{vp}")
+                        } else {
+                            let fs: Vec<String> = v
+                                .fields
+                                .iter()
+                                .map(|f| {
+                                    format!(
+                                        "{}: {}",
+                                        to_snake(&f.name),
+                                        rust_mutated_value_inner(&f.ty, type_decls, depth + 1, visiting, allow_value_import)
+                                    )
+                                })
+                                .collect();
+                            format!("{name}::{vp} {{ {} }}", fs.join(", "))
+                        }
+                    }
+                    None => "Default::default()".into(),
+                };
+                visiting.remove(key_name);
+                res
+            }
+            Some((&key_name, TypeDecl::Struct { fields, .. })) => {
+                if !visiting.insert(key_name) {
+                    return "Default::default()".into();
+                }
                 let fs: Vec<String> = fields
                     .iter()
-                    .map(|f| format!("{}: {}", to_snake(&f.name), rust_mutated_value(&f.ty, type_decls, depth + 1)))
+                    .map(|f| {
+                        format!(
+                            "{}: {}",
+                            to_snake(&f.name),
+                            rust_mutated_value_inner(&f.ty, type_decls, depth + 1, visiting, allow_value_import)
+                        )
+                    })
                     .collect();
+                visiting.remove(key_name);
                 format!("{name} {{ {} }}", fs.join(", "))
             }
             _ => "Default::default()".into(),
         },
-        _ => "String::from(\"__mutated__\")".into(),
     }
 }
 

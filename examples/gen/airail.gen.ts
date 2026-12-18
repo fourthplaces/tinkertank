@@ -196,6 +196,15 @@ export const AirailSpec: RuntimeSpec = {
     resources: {
       'holdsStream': { emits: { 'updated': { holds: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } } } } },
     },
+    data: {
+      'guard': {  },
+    },
+    states: {
+      'guard': {
+        'detached': {  },
+        'attached': { enabled: { kind: 'bool' }, holds: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } }, sessionDeniedDomains: { kind: 'list', inner: { kind: 'string' } }, busyHoldIds: { kind: 'list', inner: { kind: 'string' } }, unblockingHosts: { kind: 'list', inner: { kind: 'string' } }, error: { kind: 'optional', inner: { kind: 'string' } } },
+      },
+    },
   },
 };
 

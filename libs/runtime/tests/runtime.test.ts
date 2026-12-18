@@ -1678,3 +1678,732 @@ test('settled effect transitioning out of scope state does not spuriously abort 
   rt.dispose();
 });
 
+test('typed Record<K, V> data fields compile, pass schema-typed autoVerifyContext anti-vacuity, and reject vacuous properties', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-record-e2e-'));
+
+  try {
+    const machineSrc = `
+context wallets (layer: domain) {
+  struct CapDraft { limit: u64, label: string }
+
+  in draftEdited(folderId: string, limit: u64, label: string)
+  in draftRemoved(folderId: string)
+  in tierLimitSet(tier: "free" | "pro", limit: u64)
+  in draftSelected(folderId: string?)
+
+  machine editor {
+    data {
+      capDrafts: Record<string, CapDraft> = {}
+      tierLimits: Record<"free" | "pro", u64> = {}
+      selectedDraft: CapDraft? = null
+    }
+
+    states initial ready {
+      ready {
+        on draftEdited
+        on draftRemoved
+        on tierLimitSet
+        on draftSelected
+      }
+    }
+
+    property "every cap draft has non-negative limit and non-empty trimmed label"
+    property "tierLimits values are non-negative"
+    property "selectedDraft when present has non-negative limit"
+  }
+
+  pub view draftCount: u64 reads editor
+}
+`;
+    const machineFile = join(tmp, 'wallets.machine');
+    writeFileSync(machineFile, machineSrc, 'utf8');
+    execFileSync(
+      bin,
+      ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, machineFile],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const genMod = await import(pathToFileURL(join(tmp, 'wallets.gen.ts')).href);
+    const walletsSpec = genMod.WalletsSpec;
+    const createWalletsContext = genMod.createWalletsContext;
+
+    const pure = {
+      editor: {
+        ready: {
+          draftEdited(
+            _s: unknown,
+            ev: { folderId: string; limit: number; label: string },
+            data: { capDrafts: Record<string, { limit: number; label: string }>; selectedDraft: { limit: number; label: string } | null },
+          ) {
+            const nextDraft = {
+              limit: Math.max(0, ev.limit),
+              label: ev.label.trim() || 'untitled',
+            };
+            data.capDrafts = { ...data.capDrafts, [ev.folderId]: nextDraft };
+          },
+          draftRemoved(
+            _s: unknown,
+            ev: { folderId: string },
+            data: { capDrafts: Record<string, { limit: number; label: string }> },
+          ) {
+            const { [ev.folderId]: _removed, ...rest } = data.capDrafts;
+            data.capDrafts = rest;
+          },
+          tierLimitSet(
+            _s: unknown,
+            ev: { tier: 'free' | 'pro'; limit: number },
+            data: { tierLimits: Partial<Record<'free' | 'pro', number>> },
+          ) {
+            data.tierLimits = { ...data.tierLimits, [ev.tier]: Math.max(0, ev.limit) };
+          },
+          draftSelected(
+            _s: unknown,
+            ev: { folderId: string | null },
+            data: { capDrafts: Record<string, { limit: number; label: string }>; selectedDraft: { limit: number; label: string } | null },
+          ) {
+            data.selectedDraft = ev.folderId ? (data.capDrafts[ev.folderId] ?? null) : null;
+          },
+        },
+        properties: {
+          'every cap draft has non-negative limit and non-empty trimmed label'(
+            _b: unknown,
+            after: { editorData: { capDrafts: Record<string, { limit: number; label: string }> } },
+          ) {
+            return Object.values(after.editorData.capDrafts).every(
+              (d) => d.limit >= 0 && d.label.trim().length > 0,
+            );
+          },
+          'tierLimits values are non-negative'(
+            _b: unknown,
+            after: { editorData: { tierLimits: Partial<Record<'free' | 'pro', number>> } },
+          ) {
+            return Object.values(after.editorData.tierLimits).every((v) => v === undefined || v >= 0);
+          },
+          'selectedDraft when present has non-negative limit'(
+            _b: unknown,
+            after: { editorData: { selectedDraft: { limit: number; label: string } | null } },
+          ) {
+            return after.editorData.selectedDraft === null || after.editorData.selectedDraft.limit >= 0;
+          },
+        },
+      },
+      views: {
+        draftCount(_s: unknown, data: { capDrafts: Record<string, { limit: number; label: string }> }) {
+          return Object.keys(data.capDrafts).length;
+        },
+      },
+    };
+
+    // 1. Direct runtime usage: immutable add / update / delete + fresh defaults per instance
+    const ctx1 = createWalletsContext({ pure });
+    const ctx2 = createWalletsContext({ pure });
+    ctx1.in.draftEdited({ folderId: 'f1', limit: 25, label: '  Docs  ' });
+    assert.deepEqual(ctx1.getSnapshot().editorData.capDrafts, { f1: { limit: 25, label: 'Docs' } });
+    assert.deepEqual(ctx2.getSnapshot().editorData.capDrafts, {});
+    assert.equal(ctx1.views.draftCount(), 1);
+    ctx1.in.draftRemoved({ folderId: 'f1' });
+    assert.equal(ctx1.views.draftCount(), 0);
+    ctx1.dispose();
+    ctx2.dispose();
+
+    // 2. autoVerifyContext with checkVacuity: true must pass with ZERO TypeError crashes AND catch mutations for every property
+    const report = await autoVerifyContext(walletsSpec, pure, {
+      steps: 250,
+      seed: 42,
+      checkVacuity: true,
+    });
+    for (const [prop, catches] of Object.entries(report.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 mutation catch for "${prop}", got ${catches}`);
+    }
+
+    // 3. A vacuous property over the same Record schema must still be rejected
+    const vacuousPure = {
+      ...pure,
+      editor: {
+        ...pure.editor,
+        properties: {
+          ...pure.editor.properties,
+          'tierLimits values are non-negative': () => true,
+        },
+      },
+    };
+    await assert.rejects(
+      () => autoVerifyContext(walletsSpec, vacuousPure, { steps: 80, seed: 42, checkVacuity: true }),
+      /Vacuous property detected/,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('autoVerifyContext handles enum-valued records, bytes records, data.state fields, and __proto__ keys without crashes', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-record-edge-'));
+
+  try {
+    const machineSrc = `
+context edgecases (layer: domain) {
+  enum EntryStatus {
+    draft(label: string),
+    approved(by: string),
+  }
+
+  in setStatus(id: string, status: EntryStatus)
+  in setBlob(id: string, data: bytes)
+  in setLabel(key: string, val: string)
+  in setProto(key: "__proto__" | "ok", val: u64)
+
+  machine store {
+    data {
+      statuses: Record<string, EntryStatus> = {}
+      blobs: Record<string, bytes> = {}
+      labels: Record<string, string> = {}
+      state: string = "ok"
+      protoSafe: Record<"__proto__" | "ok", u64> = {}
+    }
+
+    states initial ready {
+      ready {
+        on setStatus
+        on setBlob
+        on setLabel
+        on setProto
+      }
+    }
+
+    property "every status entry has valid lowercase kind and non-empty payload"
+    property "every blob is a Uint8Array with at most 4 bytes"
+    property "labels record and data.state remain well-typed strings"
+    property "protoSafe entries are non-negative numbers"
+  }
+}
+`;
+    const machineFile = join(tmp, 'edgecases.machine');
+    writeFileSync(machineFile, machineSrc, 'utf8');
+    execFileSync(
+      bin,
+      ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, machineFile],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const genMod = await import(pathToFileURL(join(tmp, 'edgecases.gen.ts')).href);
+    const spec = genMod.EdgecasesSpec;
+
+    const pure = {
+      store: {
+        ready: {
+          setStatus(
+            _s: unknown,
+            ev: { id: string; status: { kind: 'draft'; label: string } | { kind: 'approved'; by: string } },
+            data: { statuses: Record<string, { kind: 'draft'; label: string } | { kind: 'approved'; by: string }> },
+          ) {
+            const normalized =
+              ev.status.kind === 'draft'
+                ? { kind: 'draft' as const, label: ev.status.label.trim() || 'draft' }
+                : { kind: 'approved' as const, by: ev.status.by.trim() || 'system' };
+            data.statuses = { ...data.statuses, [ev.id]: normalized };
+          },
+          setBlob(
+            _s: unknown,
+            ev: { id: string; data: Uint8Array },
+            data: { blobs: Record<string, Uint8Array> },
+          ) {
+            const first = ev.data.length > 0 ? ev.data[0] & 0x7f : 1;
+            data.blobs = { ...data.blobs, [ev.id]: new Uint8Array([first]).subarray(0, 4) };
+          },
+          setLabel(
+            _s: unknown,
+            ev: { key: string; val: string },
+            data: { labels: Record<string, string>; state: string },
+          ) {
+            // Deliberately seed a `state` key inside `labels` to prove data slot is never misclassified as keyed machine!
+            data.labels = { ...data.labels, state: 'active', [ev.key]: ev.val || 'v' };
+            data.state = 'ok';
+          },
+          setProto(
+            _s: unknown,
+            ev: { key: '__proto__' | 'ok'; val: number },
+            data: { protoSafe: Partial<Record<'__proto__' | 'ok', number>> },
+          ) {
+            const next: Record<string, number> = {};
+            for (const [k, v] of Object.entries(data.protoSafe)) {
+              if (v !== undefined) Object.defineProperty(next, k, { value: v, enumerable: true, writable: true, configurable: true });
+            }
+            Object.defineProperty(next, ev.key, { value: Math.max(0, ev.val), enumerable: true, writable: true, configurable: true });
+            data.protoSafe = next;
+          },
+        },
+        properties: {
+          'every status entry has valid lowercase kind and non-empty payload'(
+            _b: unknown,
+            after: { storeData: { statuses: Record<string, { kind: 'draft'; label: string } | { kind: 'approved'; by: string }> } },
+          ) {
+            return Object.values(after.storeData.statuses).every((v) => {
+              const k = v.kind.toLowerCase();
+              if (k === 'draft') return (v as { label: string }).label.trim().length > 0;
+              if (k === 'approved') return (v as { by: string }).by.trim().length > 0;
+              return false;
+            });
+          },
+          'every blob is a Uint8Array with at most 4 bytes'(
+            _b: unknown,
+            after: { storeData: { blobs: Record<string, Uint8Array> } },
+          ) {
+            return Object.values(after.storeData.blobs).every(
+              (b) => b instanceof Uint8Array && b.subarray(0, 5).length <= 4 && b.length <= 4 && (b.length === 0 || b[0] !== 0xff),
+            );
+          },
+          'labels record and data.state remain well-typed strings'(
+            _b: unknown,
+            after: { storeData: { labels: Record<string, string>; state: string } },
+          ) {
+            return (
+              Object.keys(after.storeData.labels).every((k) => typeof after.storeData.labels[k] === 'string') &&
+              after.storeData.state === 'ok'
+            );
+          },
+          'protoSafe entries are non-negative numbers'(
+            _b: unknown,
+            after: { storeData: { protoSafe: Partial<Record<'__proto__' | 'ok', number>> } },
+          ) {
+            assert.equal(Object.getPrototypeOf(after.storeData.protoSafe), Object.prototype);
+            return Object.values(after.storeData.protoSafe).every((v) => typeof v === 'number' && v >= 0);
+          },
+        },
+      },
+    };
+
+    const report = await autoVerifyContext(spec, pure, {
+      steps: 250,
+      seed: 77,
+      checkVacuity: true,
+    });
+    for (const [prop, catches] of Object.entries(report.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch for "${prop}", got ${catches}`);
+    }
+
+    // P1.1: Runtime cloneSnapshot must preserve own `__proto__` keys in `before` across consecutive events!
+    let sawBeforeProto = false;
+    const rt = genMod.createEdgecasesContext({
+      pure: {
+        store: {
+          ...pure.store,
+          properties: {
+            ...pure.store.properties,
+            'protoSafe entries are non-negative numbers'(
+              before: { storeData: { protoSafe: Partial<Record<'__proto__' | 'ok', number>> } },
+              after: { storeData: { protoSafe: Partial<Record<'__proto__' | 'ok', number>> } },
+              ev: { type: string },
+            ) {
+              if (ev.type === 'setLabel') {
+                const beforeEntries = Object.entries(before.storeData.protoSafe);
+                const afterEntries = Object.entries(after.storeData.protoSafe);
+                assert.deepEqual(beforeEntries, afterEntries);
+                if (beforeEntries.some(([k, v]) => k === '__proto__' && v === 42)) {
+                  sawBeforeProto = true;
+                }
+              }
+              return Object.values(after.storeData.protoSafe).every((v) => typeof v === 'number' && v >= 0);
+            },
+          },
+        },
+      },
+      enforceProperties: true,
+    });
+    rt.in.setProto({ key: '__proto__', val: 42 });
+    rt.in.setLabel({ key: 'k', val: 'v' });
+    assert.equal(sawBeforeProto, true, 'before snapshot must preserve own __proto__ key across events');
+    rt.dispose();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('autoVerifyContext preserves recursive records, opaque valueSamples, mixed-union arrays, and late numeric fields', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-record-r2-'));
+
+  try {
+    writeFileSync(
+      join(tmp, 'draft.ts'),
+      'export interface OpaqueDraft { readonly label: string; readonly amount: number }\n',
+      'utf8',
+    );
+    const machineSrc = `
+context complexrec (layer: domain) {
+  value type OpaqueDraft from "./draft.ts"
+  struct Node { name: string, children: Record<string, Node> }
+  struct Item { id: string, label: string, limit: u64 }
+
+  in putNode(id: string, node: Node)
+  in putDraft(id: string, draft: OpaqueDraft)
+  in putMixed(id: string, v: u64[] | string)
+  in putItem(id: string, item: Item)
+
+  machine store {
+    data {
+      nodes: Record<string, Node> = {}
+      drafts: Record<string, OpaqueDraft> = {}
+      mixed: Record<string, u64[] | string> = {}
+      items: Record<string, Item> = {}
+    }
+
+    states initial ready {
+      ready {
+        on putNode
+        on putDraft
+        on putMixed
+        on putItem
+      }
+    }
+
+    property "every node and child has non-empty trimmed name"
+    property "every opaque draft has non-empty label"
+    property "every mixed array element formats with toFixed"
+    property "every item has non-negative limit"
+  }
+}
+`;
+    const machineFile = join(tmp, 'complexrec.machine');
+    writeFileSync(machineFile, machineSrc, 'utf8');
+    execFileSync(
+      bin,
+      ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, machineFile],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const genMod = await import(pathToFileURL(join(tmp, 'complexrec.gen.ts')).href);
+    const spec = genMod.ComplexrecSpec;
+
+    type Node = { name: string; children: Record<string, Node> };
+    const normalizeNode = (n: Node): Node => ({
+      name: n.name.trim() || 'node',
+      children: Object.fromEntries(
+        Object.entries(n.children).map(([k, ch]) => [k, normalizeNode(ch)]),
+      ),
+    });
+    const checkNode = (n: Node): boolean =>
+      n.name.trim().length > 0 && Object.values(n.children).every(checkNode);
+
+    const pure = {
+      store: {
+        ready: {
+          putNode(_s: unknown, ev: { id: string; node: Node }, data: { nodes: Record<string, Node> }) {
+            data.nodes = { ...data.nodes, [ev.id]: normalizeNode(ev.node) };
+          },
+          putDraft(
+            _s: unknown,
+            ev: { id: string; draft: { label: string; amount: number } },
+            data: { drafts: Record<string, { label: string; amount: number }> },
+          ) {
+            data.drafts = {
+              ...data.drafts,
+              [ev.id]: { label: ev.draft.label.trim() || 'ok', amount: Math.max(0, ev.draft.amount) },
+            };
+          },
+          putMixed(
+            _s: unknown,
+            ev: { id: string; v: number[] | string },
+            data: { mixed: Record<string, number[] | string> },
+          ) {
+            data.mixed = {
+              ...data.mixed,
+              [ev.id]: Array.isArray(ev.v) ? ev.v.map((n) => Math.max(0, n)) : ev.v.trim() || 'txt',
+            };
+          },
+          putItem(
+            _s: unknown,
+            ev: { id: string; item: { id: string; label: string; limit: number } },
+            data: { items: Record<string, { id: string; label: string; limit: number }> },
+          ) {
+            data.items = {
+              ...data.items,
+              [ev.id]: { ...ev.item, limit: Math.max(0, ev.item.limit) },
+            };
+          },
+        },
+        properties: {
+          'every node and child has non-empty trimmed name'(
+            _b: unknown,
+            after: { storeData: { nodes: Record<string, Node> } },
+          ) {
+            return Object.values(after.storeData.nodes).every(checkNode);
+          },
+          'every opaque draft has non-empty label'(
+            _b: unknown,
+            after: { storeData: { drafts: Record<string, { label: string; amount: number }> } },
+          ) {
+            return Object.values(after.storeData.drafts).every((d) => d.label.trim().length > 0 && d.amount >= 0);
+          },
+          'every mixed array element formats with toFixed'(
+            _b: unknown,
+            after: { storeData: { mixed: Record<string, number[] | string> } },
+          ) {
+            return Object.values(after.storeData.mixed).every((v) =>
+              Array.isArray(v) ? v.every((n) => n.toFixed(0).length > 0 && n >= 0) : v.trim().length > 0,
+            );
+          },
+          'every item has non-negative limit'(
+            _b: unknown,
+            after: { storeData: { items: Record<string, { id: string; label: string; limit: number }> } },
+          ) {
+            return Object.values(after.storeData.items).every((it) => it.limit >= 0);
+          },
+        },
+      },
+    };
+
+    const report = await autoVerifyContext(spec, pure, {
+      steps: 200,
+      seed: 101,
+      checkVacuity: true,
+      valueSamples: {
+        OpaqueDraft: [
+          { label: 'valid', amount: 10 },
+          { label: '', amount: -5 },
+        ],
+      },
+    });
+    for (const [prop, catches] of Object.entries(report.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch for "${prop}", got ${catches}`);
+    }
+
+    // P1.1 (unsampled opaque), P1.2 (all 3 union shapes), and P2.1 (7th struct field not starved)
+    const r3Src = `
+context unionedge (layer: domain) {
+  value type UnsampledDraft from "./draft.ts"
+  struct WideItem { a: string, b: string, c: string, d: string, e: string, f: string, limit: u64 }
+
+  in putWide(id: string, item: WideItem)
+  in putDualArr(id: string, v: u64[] | string[])
+  in putOptArr(id: string, v: u64[]? | u64)
+  in putOptBool(id: string, v: u64? | bool)
+  in seedDraft(id: string)
+
+  machine store {
+    data {
+      drafts: Record<string, UnsampledDraft> = {}
+      wide: Record<string, WideItem> = {}
+      dualArr: Record<string, u64[] | string[]> = {}
+      optArr: Record<string, u64[]? | u64> = {}
+      optBool: Record<string, u64? | bool> = {}
+    }
+    states initial ready {
+      ready {
+        on putWide
+        on putDualArr
+        on putOptArr
+        on putOptBool
+        on seedDraft
+      }
+    }
+    property "unsampled opaque drafts keep valid label without synthetic empty objects"
+    property "7th wide field limit is non-negative"
+    property "dual array union preserves homogeneous element types"
+    property "optional array union preserves numeric arrays and numbers"
+    property "optional number or bool union never receives strings"
+  }
+}
+`;
+    const r3File = join(tmp, 'unionedge.machine');
+    writeFileSync(r3File, r3Src, 'utf8');
+    execFileSync(
+      bin,
+      ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, r3File],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+    const r3Mod = await import(pathToFileURL(join(tmp, 'unionedge.gen.ts')).href);
+    const r3Pure = {
+      store: {
+        ready: {
+          putWide(
+            _s: unknown,
+            ev: { id: string; item: { a: string; b: string; c: string; d: string; e: string; f: string; limit: number } },
+            data: { wide: Record<string, { a: string; b: string; c: string; d: string; e: string; f: string; limit: number }> },
+          ) {
+            data.wide = { ...data.wide, [ev.id]: { ...ev.item, limit: Math.max(0, ev.item.limit) } };
+          },
+          putDualArr(
+            _s: unknown,
+            ev: { id: string; v: readonly number[] | readonly string[] },
+            data: { dualArr: Record<string, readonly number[] | readonly string[]> },
+          ) {
+            if (ev.v.length === 0) {
+              data.dualArr = { ...data.dualArr, [ev.id]: ['ok'] };
+            } else if (typeof ev.v[0] === 'number') {
+              data.dualArr = { ...data.dualArr, [ev.id]: (ev.v as number[]).map((n) => Math.max(0, n)) };
+            } else {
+              data.dualArr = { ...data.dualArr, [ev.id]: (ev.v as string[]).map((s) => s.trim() || 'ok') };
+            }
+          },
+          putOptArr(
+            _s: unknown,
+            ev: { id: string; v: readonly number[] | null | number },
+            data: { optArr: Record<string, readonly number[] | null | number> },
+          ) {
+            const norm = Array.isArray(ev.v)
+              ? ev.v.map((n) => Math.max(0, n))
+              : typeof ev.v === 'number'
+                ? Math.max(0, ev.v)
+                : null;
+            data.optArr = { ...data.optArr, [ev.id]: norm };
+          },
+          putOptBool(
+            _s: unknown,
+            ev: { id: string; v: number | null | boolean },
+            data: { optBool: Record<string, number | null | boolean> },
+          ) {
+            data.optBool = {
+              ...data.optBool,
+              [ev.id]: typeof ev.v === 'number' ? Math.max(0, ev.v) : ev.v,
+            };
+          },
+          seedDraft(
+            _s: unknown,
+            ev: { id: string },
+            data: { drafts: Record<string, { label: string; amount: number }> },
+          ) {
+            data.drafts = { ...data.drafts, [ev.id]: { label: 'seeded', amount: 1 } };
+          },
+        },
+        properties: {
+          'unsampled opaque drafts keep valid label without synthetic empty objects'(
+            _b: unknown,
+            after: { storeData: { drafts: Record<string, { label: string; amount: number }> } },
+            ev: { type: string; id?: string },
+          ) {
+            const allValid = Object.values(after.storeData.drafts).every((d) => d.label.trim().length > 0);
+            if (!allValid) return false;
+            if (ev.type === 'seedDraft' && ev.id) return ev.id in after.storeData.drafts;
+            return true;
+          },
+          '7th wide field limit is non-negative'(
+            _b: unknown,
+            after: { storeData: { wide: Record<string, { limit: number }> } },
+          ) {
+            return Object.values(after.storeData.wide).every((w) => w.limit >= 0);
+          },
+          'dual array union preserves homogeneous element types'(
+            _b: unknown,
+            after: { storeData: { dualArr: Record<string, readonly number[] | readonly string[]> } },
+          ) {
+            return Object.values(after.storeData.dualArr).every((arr) => {
+              if (arr.length === 0) return false;
+              if (typeof arr[0] === 'number') {
+                return (arr as number[]).every((n) => n.toFixed(0).length > 0 && n >= 0);
+              }
+              return (arr as string[]).every((s) => s.trim().length > 0);
+            });
+          },
+          'optional array union preserves numeric arrays and numbers'(
+            _b: unknown,
+            after: { storeData: { optArr: Record<string, readonly number[] | null | number> } },
+          ) {
+            return Object.values(after.storeData.optArr).every((v) => {
+              if (v === null) return true;
+              if (typeof v === 'number') return v >= 0;
+              return v.every((n) => n.toFixed(0).length > 0 && n >= 0);
+            });
+          },
+          'optional number or bool union never receives strings'(
+            _b: unknown,
+            after: { storeData: { optBool: Record<string, number | null | boolean> } },
+          ) {
+            return Object.values(after.storeData.optBool).every(
+              (v) => v === null || typeof v === 'boolean' || (typeof v === 'number' && v >= 0),
+            );
+          },
+        },
+      },
+    };
+    // Deliberately pass NO valueSamples for UnsampledDraft!
+    const r3Report = await autoVerifyContext(r3Mod.UnionedgeSpec, r3Pure, {
+      steps: 250,
+      seed: 123,
+      checkVacuity: true,
+    });
+    for (const [prop, catches] of Object.entries(r3Report.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch for "${prop}", got ${catches}`);
+    }
+
+    // R4 P1.1: Opaque sample generator that draws multiple distinct RNG values must terminate cleanly during mutation!
+    const retryGenReport = await autoVerifyContext(spec, pure, {
+      steps: 100,
+      seed: 101,
+      checkVacuity: true,
+      valueSamples: {
+        OpaqueDraft: (rng) => {
+          const a = Math.floor(rng() * 10);
+          let b = Math.floor(rng() * 10);
+          let guard = 0;
+          while (b === a && guard < 100) {
+            b = Math.floor(rng() * 10);
+            guard += 1;
+          }
+          assert.notEqual(a, b, 'mutation RNG must advance instead of returning a constant');
+          return b % 2 === 0 ? { label: `gen-${a}-${b}`, amount: a } : { label: '', amount: -1 };
+        },
+      },
+    });
+    for (const [prop, catches] of Object.entries(retryGenReport.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch with advancing RNG for "${prop}", got ${catches}`);
+    }
+
+    // R4 P1.2 + R5 P1: Required opaque-bearing enum (including with a recursive sibling variant!) without valueSamples must fail fast with actionable diagnostic (never synthesize null)!
+    const reqOpaqueSrc = `
+context reqopaque (layer: domain) {
+  value type OpaqueDraft from "./draft.ts"
+  enum Wrapper { wrapped(value: OpaqueDraft), nested(child: Wrapper) }
+  in take(w: Wrapper)
+  machine m {
+    states initial ready { ready { on take } }
+  }
+}
+`;
+    const reqOpaqueFile = join(tmp, 'reqopaque.machine');
+    writeFileSync(reqOpaqueFile, reqOpaqueSrc, 'utf8');
+    execFileSync(
+      bin,
+      ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, reqOpaqueFile],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+    const reqOpaqueMod = await import(pathToFileURL(join(tmp, 'reqopaque.gen.ts')).href);
+    await assert.rejects(
+      () =>
+        autoVerifyContext(
+          reqOpaqueMod.ReqopaqueSpec,
+          { m: { ready: { take() {} }, properties: {} } },
+          { steps: 20, seed: 1 },
+        ),
+      /Cannot synthesize required opaque type 'OpaqueDraft'.*valueSamples/,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

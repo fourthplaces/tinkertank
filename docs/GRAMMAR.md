@@ -95,7 +95,7 @@ FieldList     := Field ("," Field)* ","? ;
 Field         := Ident ":" TypeRef ("=" Literal)? ;
 TypeRef       := TypeAtom ("|" TypeAtom)* ;
 TypeAtom      := ("string" | "bool" | "i64" | "u64" | "f64" | "bytes" | StringLit
-               |  "Map" "<" TypeRef "," TypeRef ">" | Ident) ("[" "]")* "?"? ;
+               |  ("Map" | "Record") "<" TypeRef "," TypeRef ">" | Ident) ("[" "]")* "?"? ;
 Literal       := StringLit | IntLit | FloatLit | "true" | "false" | "null" | "[]" | "{}"
                | Ident "." Ident                                        /* unit enum variant */
                | Ident "(" (Ident ":" Literal ("," Ident ":" Literal)* ","?)? ")" ; /* struct init */

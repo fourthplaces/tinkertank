@@ -833,7 +833,7 @@ impl Parser {
             TokenKind::Ident(name) => {
                 match name.as_str() {
                     "string" | "bool" | "i64" | "u64" | "f64" | "bytes" => Ok(TypeRef::Primitive(name)),
-                    "Map" => {
+                    "Map" | "Record" => {
                         self.expect_kind(TokenKind::LAngle)?;
                         let k = self.parse_type_ref()?;
                         self.expect_kind(TokenKind::Comma)?;

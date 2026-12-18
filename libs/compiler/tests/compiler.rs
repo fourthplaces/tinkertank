@@ -1438,3 +1438,376 @@ fn machine_diff_ratchets_properties_reaches_effects_and_renders_review_card() {
     let bad_card = machine::diff::render_review_card(&base, &bad_head, &bad_findings);
     assert!(bad_card.contains("**Verdict:** BLOCKED"), "{bad_card}");
 }
+
+#[test]
+fn typed_map_and_record_parse_check_emit_ts_rust_inspect_and_ts_guard() {
+    let src = r#"
+        context wallets (layer: domain) {
+          struct CapDraft { limit: u64, label: string }
+
+          in draftEdited(folderId: string, limit: u64, label: string)
+          in draftRemoved(folderId: string)
+          in bulkReplaced(drafts: Record<string, CapDraft>)
+          in clearDrafts
+
+          machine editor {
+            data {
+              capDrafts: Record<string, CapDraft> = {}
+              tierLimits: Record<"free" | "pro", u64> = {}
+              bySlot: Map<u64, string> = {}
+              nested: Record<string, Record<string, string>> = {}
+            }
+
+            states initial ready {
+              ready(snapshotDrafts: Record<string, CapDraft> = {}) {
+                on draftEdited
+                on draftRemoved
+                on bulkReplaced set { capDrafts: ev.drafts }
+                on clearDrafts set { capDrafts: {} }
+              }
+            }
+
+            property "every cap draft has a non-empty label"
+          }
+
+          pub view draftCount: u64 reads editor
+        }
+    "#;
+
+    let FileAst::Context(ctx) = parser::parse_file(src).unwrap() else { panic!() };
+    let diags = checker::check_all(None, &[], std::slice::from_ref(&ctx));
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    // 1. TypeScript emission: Record<string, CapDraft>, Partial<Record<'free' | 'pro', number>>, Record<number, string>, schemas.data & schemas.states
+    let ts = machine::emit::ts::emit_ts_context(&ctx, std::slice::from_ref(&ctx), &[], "@fourthplaces/machine-runtime");
+    assert!(ts.contains("capDrafts: Readonly<Record<string, CapDraft>>;"), "missing capDrafts TS type:\n{ts}");
+    assert!(ts.contains("tierLimits: Readonly<Partial<Record<'free' | 'pro', number>>>;"), "missing finite-key Partial Record:\n{ts}");
+    assert!(ts.contains("bySlot: Readonly<Record<number, string>>;"), "missing numeric-key Record:\n{ts}");
+    assert!(ts.contains("nested: Readonly<Record<string, Readonly<Record<string, string>>>>;"), "missing nested Record:\n{ts}");
+    assert!(ts.contains("data: {\n      'editor': { capDrafts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'struct', fields: { limit: { kind: 'number' }, label: { kind: 'string' } } } }"), "missing data schema:\n{ts}");
+    assert!(ts.contains("states: {\n      'editor': {\n        'ready': { snapshotDrafts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'struct'"), "missing state schema:\n{ts}");
+    assert!(!ts.contains(": any"), "emitted TS must contain zero any:\n{ts}");
+
+    // 2. Inspect manifest canonicalizes Record<K, V> and Map<K, V> identically as map<K, V>
+    let manifest = machine::inspect::render_manifest_json(&ctx);
+    assert!(manifest.contains("\"drafts\": \"map<string, CapDraft>\""), "missing canonical map type in manifest:\n{manifest}");
+
+    // 3. Rust emission: BTreeMap + populated BFS domain + non-empty fuzz/mutated values
+    let rs = machine::emit::rust::emit_rust_context(&ctx, std::slice::from_ref(&ctx), &[]).unwrap();
+    assert!(rs.contains("pub cap_drafts: BTreeMap<String, CapDraft>"), "missing Rust BTreeMap data:\n{rs}");
+    assert!(rs.contains("pub tier_limits: BTreeMap<String, u64>"), "missing Rust tier_limits:\n{rs}");
+    assert!(rs.contains("pub by_slot: BTreeMap<u64, String>"), "missing Rust by_slot:\n{rs}");
+    assert!(rs.contains("BTreeMap::from([(String::from(\"s0\"), CapDraft { limit: 0, label: String::new() })])"), "missing populated BFS map domain:\n{rs}");
+    assert!(rs.contains("BTreeMap::from([(String::from(\"__mutated__\"), CapDraft { limit: 999_999, label: String::from(\"__mutated__\") })])"), "missing non-empty Rust map mutation:\n{rs}");
+
+    // 4. Verify generated Rust module compiles cleanly under rustc --edition 2021
+    let tmp_dir = std::env::temp_dir().join(format!("machine-map-rust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let rs_path = tmp_dir.join("wallets_gen.rs");
+    let lib_path = tmp_dir.join("libwallets_gen.rlib");
+    std::fs::write(&rs_path, &rs).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--crate-type", "lib", "-o"])
+        .arg(&lib_path)
+        .arg(&rs_path)
+        .status()
+        .expect("invoke rustc");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(status.success(), "generated Rust module with Map/Record must compile with rustc");
+
+    // 5. Verify ts_guard allows idiomatic immutable Record<string, CapDraft> updates in .pure.ts
+    let pure_src = r#"
+        import { defineWalletsPure } from './wallets.gen.ts';
+        export const walletsPure = defineWalletsPure({
+          editor: {
+            ready: {
+              draftEdited(_s, ev, data) {
+                data.capDrafts = {
+                  ...data.capDrafts,
+                  [ev.folderId]: { limit: ev.limit, label: ev.label.trim() || 'default' },
+                };
+              },
+              draftRemoved(_s, ev, data) {
+                const { [ev.folderId]: _removed, ...rest } = data.capDrafts;
+                data.capDrafts = rest;
+              },
+            },
+            properties: {
+              'every cap draft has a non-empty label'(_b, after) {
+                return Object.values(after.editorData.capDrafts).every((d) => d.label.length > 0);
+              },
+            },
+          },
+          views: {
+            draftCount(_s, data) {
+              return Object.keys(data.capDrafts).length;
+            },
+          },
+        });
+    "#;
+    let guard_violations = machine::ts_guard::check_ts_source(
+        "wallets.pure.ts",
+        "wallets",
+        machine::ts_guard::FileRole::Pure,
+        pure_src,
+    );
+    assert!(guard_violations.is_empty(), "immutable Record updates must pass ts_guard, got: {guard_violations:?}");
+}
+
+#[test]
+fn rejects_invalid_map_record_keys_and_reserved_type_names() {
+    let bad_cases = [
+        ("struct key", "struct K { id: string } in p machine m { data { x: Record<K, string> = {} } states initial a { a { on p } } }"),
+        ("bool key", "in p machine m { data { x: Map<bool, string> = {} } states initial a { a { on p } } }"),
+        ("f64 key", "in p machine m { data { x: Record<f64, string> = {} } states initial a { a { on p } } }"),
+        ("optional key", "in p machine m { data { x: Record<string?, string> = {} } states initial a { a { on p } } }"),
+        ("list key", "in p machine m { data { x: Map<string[], string> = {} } states initial a { a { on p } } }"),
+        ("mixed union key", "in p machine m { data { x: Record<\"a\" | u64, string> = {} } states initial a { a { on p } } }"),
+    ];
+    for (label, body) in bad_cases {
+        let src = format!("context bad (layer: domain) {{ {body} }}");
+        let FileAst::Context(ctx) = parser::parse_file(&src).unwrap() else { panic!() };
+        let diags = checker::check_all(None, &[], &[ctx]);
+        assert!(
+            diags.iter().any(|d| d.message.contains("invalid Map/Record key type")),
+            "case '{label}' should reject invalid map key, got: {diags:?}"
+        );
+    }
+
+    for reserved in ["Record", "Map", "Partial", "Readonly"] {
+        let src = format!(
+            "context bad (layer: domain) {{ struct {reserved} {{ x: string }} in p machine m {{ states initial a {{ a {{ on p }} }} }} }}"
+        );
+        let FileAst::Context(ctx) = parser::parse_file(&src).unwrap() else { panic!() };
+        let diags = checker::check_all(None, &[], &[ctx]);
+        assert!(
+            diags.iter().any(|d| d.message.contains("reserved built-in type name")),
+            "declaring struct '{reserved}' must be rejected, got: {diags:?}"
+        );
+    }
+
+    // P1.1: View parameter types must also be checked for invalid Map/Record keys
+    let bad_view_src = r#"
+        context badview (layer: domain) {
+          in ping
+          machine m { states initial a { a { on ping } } }
+          pub view lookup(items: Record<bool, string>): u64 reads m
+        }
+    "#;
+    let FileAst::Context(bad_view_ctx) = parser::parse_file(bad_view_src).unwrap() else { panic!() };
+    let bad_view_diags = checker::check_all(None, &[], &[bad_view_ctx]);
+    assert!(
+        bad_view_diags.iter().any(|d| d.message.contains("invalid Map/Record key type")),
+        "view parameter invalid map key must be rejected, got: {bad_view_diags:?}"
+    );
+}
+
+#[test]
+fn rust_record_deep_nesting_finite_keys_bfs_and_auto_verify_execute_cleanly() {
+    // Tests P1.3 (finite-key Rust mutation stays in-domain), P1.5 (6-deep nested structs construct without Default),
+    // P2.1 (BFS explores both finite keys), P2.7 (omitted map default -> {}), and real execution of bfs_verify + auto_verify.
+    let src = r#"
+        context deepmap (layer: domain) {
+          struct L6 { tag: string, n: u64 }
+          struct L5 { inner: L6 }
+          struct L4 { inner: L5 }
+          struct L3 { inner: L4 }
+          struct L2 { inner: L3 }
+          struct L1 { inner: L2 }
+
+          in putLimits(limits: Record<"free" | "pro", u64>)
+          in putDeep(deep: Record<string, L1>)
+          in putBlob(blob: bytes)
+
+          machine m {
+            data {
+              omittedDefaultMap: Record<string, string>
+            }
+            states initial ready {
+              ready(limits: Record<"free" | "pro", u64> = {}, blob: bytes? = null) {
+                on putLimits
+                on putDeep
+                on putBlob
+              }
+            }
+            property "limits are bounded under 1000"
+          }
+        }
+    "#;
+    let FileAst::Context(ctx) = parser::parse_file(src).unwrap() else { panic!() };
+    let diags = checker::check_all(None, &[], std::slice::from_ref(&ctx));
+    assert!(diags.is_empty(), "expected 0 diags, got: {diags:?}");
+
+    // TS checks: bytes schema + omitted map data default -> {}
+    let ts = machine::emit::ts::emit_ts_context(&ctx, std::slice::from_ref(&ctx), &[], "@fourthplaces/machine-runtime");
+    assert!(ts.contains("blob: { kind: 'bytes' }"), "expected bytes schema:\n{ts}");
+    assert!(ts.contains("omittedDefaultMap: {},"), "expected map default {{}} when omitted:\n{ts}");
+
+    // Rust checks: both "free" and "pro" in BFS alphabet, and finite-key mutation uses declared literal (not "__mutated__")
+    let rs = machine::emit::rust::emit_rust_context(&ctx, std::slice::from_ref(&ctx), &[]).unwrap();
+    assert!(rs.contains("BTreeMap::from([(String::from(\"free\"), 1)])"), "BFS should explore 'free' key:\n{rs}");
+    assert!(rs.contains("BTreeMap::from([(String::from(\"pro\"), 1)])"), "BFS should explore 'pro' key:\n{rs}");
+    assert!(
+        rs.contains("limits: BTreeMap::from([(String::from(\"pro\"), 999_999)])"),
+        "finite-key mutation must stay in declared key domain:\n{rs}"
+    );
+    assert!(
+        !rs.contains("Default::default()"),
+        "6-deep acyclic struct chain must construct without Default::default():\n{rs}"
+    );
+
+    // Compile AND execute a real Rust test binary running both bfs_verify and auto_verify!
+    let tmp_dir = std::env::temp_dir().join(format!("machine-rust-exec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("deepmap_gen.rs"), &rs).unwrap();
+    let harness = r#"
+mod deepmap_gen;
+use deepmap_gen::*;
+use std::collections::BTreeMap;
+
+struct Impl;
+impl DeepmapPure for Impl {
+    fn on_ready_put_limits(&self, state: &mut DeepmapState, _data: &mut DeepmapData, incoming: &BTreeMap<String, u64>) {
+        if let DeepmapState::Ready { limits, .. } = state {
+            limits.clear();
+            for (k, v) in incoming {
+                if k == "free" || k == "pro" {
+                    limits.insert(k.clone(), (*v).min(500));
+                }
+            }
+        }
+    }
+    fn on_ready_put_deep(&self, _state: &mut DeepmapState, _data: &mut DeepmapData, _deep: &BTreeMap<String, L1>) {}
+    fn on_ready_put_blob(&self, state: &mut DeepmapState, _data: &mut DeepmapData, incoming: &Vec<u8>) {
+        if let DeepmapState::Ready { blob, .. } = state {
+            *blob = Some(incoming.clone());
+        }
+    }
+    fn property_0(&self, _before: &DeepmapState, after: &DeepmapState, _ev: &DeepmapEvent) -> bool {
+        match after {
+            DeepmapState::Ready { limits, .. } => limits.values().all(|&v| v < 1000),
+        }
+    }
+}
+
+fn main() {
+    let report = bfs_verify(&Impl, 2, 100).expect("bfs_verify must succeed");
+    assert!(report.explored_states >= 3, "expected >=3 explored states, got {}", report.explored_states);
+    let catches = auto_verify(&Impl, 42, 80).expect("auto_verify must succeed");
+    assert!(catches.values().all(|&c| c >= 1), "expected >=1 catch, got {catches:?}");
+}
+"#;
+    let main_path = tmp_dir.join("main.rs");
+    let bin_path = tmp_dir.join("run_verify");
+    std::fs::write(&main_path, harness).unwrap();
+    let compile = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "-o"])
+        .arg(&bin_path)
+        .arg(&main_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = std::process::Command::new(&bin_path)
+        .output()
+        .expect("execute rust verifier binary");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        run.status.success(),
+        "rust bfs_verify/auto_verify binary failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // P1.2 + P1.4: Recursive struct emits `{ kind: 'recursive' }` in TS, and enum wrapping `value type` constructs variant (not `Default::default()` on enum)
+    let rec_opaque_src = r#"
+        context recopaque (layer: domain) {
+          value type Token from "./token"
+          struct Node { name: string, children: Record<string, Node> }
+          enum Wrapper { wrapped(value: Token) }
+          in take(w: Wrapper, root: Node)
+          machine m {
+            data { nodes: Record<string, Node> = {} }
+            states initial ready { ready { on take } }
+          }
+        }
+    "#;
+    let FileAst::Context(ro_ctx) = parser::parse_file(rec_opaque_src).unwrap() else { panic!() };
+    let ro_diags = checker::check_all(None, &[], std::slice::from_ref(&ro_ctx));
+    assert!(ro_diags.is_empty(), "expected 0 diags, got: {ro_diags:?}");
+    let ro_ts = machine::emit::ts::emit_ts_context(&ro_ctx, std::slice::from_ref(&ro_ctx), &[], "@fourthplaces/machine-runtime");
+    assert!(ro_ts.contains("value: { kind: 'recursive' }"), "recursive struct field must emit recursive schema:\n{ro_ts}");
+    let ro_rs = machine::emit::rust::emit_rust_context(&ro_ctx, std::slice::from_ref(&ro_ctx), &[]).unwrap();
+    assert!(
+        ro_rs.contains("Wrapper::Wrapped { value: Default::default() }"),
+        "enum wrapping value type must construct its variant instead of enum Default::default():\n{ro_rs}"
+    );
+    let tmp_ro = std::env::temp_dir().join(format!("machine-ro-rust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_ro);
+    std::fs::create_dir_all(&tmp_ro).unwrap();
+    std::fs::write(tmp_ro.join("recopaque_gen.rs"), &ro_rs).unwrap();
+    std::fs::write(
+        tmp_ro.join("lib.rs"),
+        "#[derive(Debug, Clone, PartialEq, Default)]\npub struct Token;\nmod recopaque_gen;\n",
+    )
+    .unwrap();
+    let ro_compile = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--crate-type", "lib", "-o"])
+        .arg(tmp_ro.join("librecopaque.rlib"))
+        .arg(tmp_ro.join("lib.rs"))
+        .output()
+        .expect("invoke rustc for recopaque");
+    let _ = std::fs::remove_dir_all(&tmp_ro);
+    assert!(
+        ro_compile.status.success(),
+        "recopaque Rust module failed to compile:\n{}",
+        String::from_utf8_lossy(&ro_compile.stderr)
+    );
+
+    // P1.3: Mixed-variant enum inside Record<string, MixedWrapper> where `NoDefaultToken` does NOT derive Default
+    let mixed_opaque_src = r#"
+        context mixedopaque (layer: domain) {
+          value type NoDefaultToken from "./token"
+          enum MixedWrapper { empty, wrapped(value: NoDefaultToken) }
+          in put(items: Record<string, MixedWrapper>)
+          machine m {
+            states initial ready {
+              ready(items: Record<string, MixedWrapper> = {}) { on put }
+            }
+          }
+        }
+    "#;
+    let FileAst::Context(mo_ctx) = parser::parse_file(mixed_opaque_src).unwrap() else { panic!() };
+    let mo_diags = checker::check_all(None, &[], std::slice::from_ref(&mo_ctx));
+    assert!(mo_diags.is_empty(), "expected 0 diags, got: {mo_diags:?}");
+    let mo_rs = machine::emit::rust::emit_rust_context(&mo_ctx, std::slice::from_ref(&mo_ctx), &[]).unwrap();
+    assert!(
+        !mo_rs.contains("Default::default()"),
+        "Record<string, MixedWrapper> must pick MixedWrapper::Empty and never emit Default::default() for NoDefaultToken:\n{mo_rs}"
+    );
+    let tmp_mo = std::env::temp_dir().join(format!("machine-mo-rust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_mo);
+    std::fs::create_dir_all(&tmp_mo).unwrap();
+    std::fs::write(tmp_mo.join("mixedopaque_gen.rs"), &mo_rs).unwrap();
+    std::fs::write(
+        tmp_mo.join("lib.rs"),
+        "#[derive(Debug, Clone, PartialEq)]\npub struct NoDefaultToken(pub u64);\nmod mixedopaque_gen;\n",
+    )
+    .unwrap();
+    let mo_compile = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--crate-type", "lib", "-o"])
+        .arg(tmp_mo.join("libmixedopaque.rlib"))
+        .arg(tmp_mo.join("lib.rs"))
+        .output()
+        .expect("invoke rustc for mixedopaque");
+    let _ = std::fs::remove_dir_all(&tmp_mo);
+    assert!(
+        mo_compile.status.success(),
+        "mixedopaque Rust module must compile without Default on NoDefaultToken:\n{}",
+        String::from_utf8_lossy(&mo_compile.stderr)
+    );
+}

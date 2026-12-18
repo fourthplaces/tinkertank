@@ -215,73 +215,89 @@ fn compute_auto_bind(
     }
 }
 
-fn ts_schema_for_type(
+fn ts_schema_for_type<'a>(
     ty: &TypeRef,
-    type_decls: &BTreeMap<&str, &TypeDecl>,
+    type_decls: &BTreeMap<&'a str, &'a TypeDecl>,
     depth: usize,
+    visiting: &mut BTreeSet<&'a str>,
 ) -> String {
-    if depth > 4 {
-        return "{ kind: 'string' }".into();
+    if depth > 12 {
+        return "{ kind: 'recursive' }".into();
     }
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
             "bool" => "{ kind: 'bool' }".into(),
             "i64" | "u64" | "f64" => "{ kind: 'number' }".into(),
+            "bytes" => "{ kind: 'bytes' }".into(),
             _ => "{ kind: 'string' }".into(),
         },
         TypeRef::StringLit(s) => format!("{{ kind: 'literal', value: {s:?} }}"),
         TypeRef::Optional(inner) => format!(
             "{{ kind: 'optional', inner: {} }}",
-            ts_schema_for_type(inner, type_decls, depth + 1)
+            ts_schema_for_type(inner, type_decls, depth + 1, visiting)
         ),
         TypeRef::List(inner) => format!(
             "{{ kind: 'list', inner: {} }}",
-            ts_schema_for_type(inner, type_decls, depth + 1)
+            ts_schema_for_type(inner, type_decls, depth + 1, visiting)
         ),
-        TypeRef::Map(_, v) => format!(
-            "{{ kind: 'map', value: {} }}",
-            ts_schema_for_type(v, type_decls, depth + 1)
+        TypeRef::Map(k, v) => format!(
+            "{{ kind: 'map', key: {}, value: {} }}",
+            ts_schema_for_type(k, type_decls, depth + 1, visiting),
+            ts_schema_for_type(v, type_decls, depth + 1, visiting)
         ),
         TypeRef::Union(parts) => {
             let ps: Vec<String> = parts
                 .iter()
-                .map(|p| ts_schema_for_type(p, type_decls, depth + 1))
+                .map(|p| ts_schema_for_type(p, type_decls, depth + 1, visiting))
                 .collect();
             format!("{{ kind: 'union', parts: [{}] }}", ps.join(", "))
         }
-        TypeRef::Named { name, .. } => match type_decls.get(name.as_str()) {
-            Some(TypeDecl::Struct { fields, .. }) => {
+        TypeRef::Named { name, .. } => match type_decls.get_key_value(name.as_str()) {
+            Some((&key_name, TypeDecl::Struct { fields, .. })) => {
+                if !visiting.insert(key_name) {
+                    return "{ kind: 'recursive' }".into();
+                }
                 let fs: Vec<String> = fields
                     .iter()
-                    .map(|f| format!("{}: {}", f.name, ts_schema_for_type(&f.ty, type_decls, depth + 1)))
+                    .map(|f| format!("{}: {}", f.name, ts_schema_for_type(&f.ty, type_decls, depth + 1, visiting)))
                     .collect();
+                visiting.remove(key_name);
                 format!("{{ kind: 'struct', fields: {{ {} }} }}", fs.join(", "))
             }
-            Some(TypeDecl::Enum { variants, .. }) => {
+            Some((&key_name, TypeDecl::Enum { variants, .. })) => {
+                if !visiting.insert(key_name) {
+                    return "{ kind: 'recursive' }".into();
+                }
                 let vs: Vec<String> = variants
                     .iter()
                     .map(|v| {
                         let mut fs = vec![format!("kind: {{ kind: 'literal', value: {:?} }}", v.name)];
                         for f in &v.fields {
-                            fs.push(format!("{}: {}", f.name, ts_schema_for_type(&f.ty, type_decls, depth + 1)));
+                            fs.push(format!(
+                                "{}: {}",
+                                f.name,
+                                ts_schema_for_type(&f.ty, type_decls, depth + 1, visiting)
+                            ));
                         }
                         format!("{{ kind: 'struct', fields: {{ {} }} }}", fs.join(", "))
                     })
                     .collect();
+                visiting.remove(key_name);
                 format!("{{ kind: 'union', parts: [{}] }}", vs.join(", "))
             }
-            Some(TypeDecl::ValueImport { name, .. }) => {
+            Some((_, TypeDecl::ValueImport { name, .. })) => {
                 format!("{{ kind: 'opaque', name: {:?} }}", name)
             }
-            None => "{ kind: 'string' }".into(),
+            None => "{ kind: 'opaque' }".into(),
         },
     }
 }
 
 fn ts_fields_schema(fields: &[Field], type_decls: &BTreeMap<&str, &TypeDecl>) -> String {
+    let mut visiting = BTreeSet::new();
     let fs: Vec<String> = fields
         .iter()
-        .map(|f| format!("{}: {}", f.name, ts_schema_for_type(&f.ty, type_decls, 0)))
+        .map(|f| format!("{}: {}", f.name, ts_schema_for_type(&f.ty, type_decls, 0, &mut visiting)))
         .collect();
     format!("{{ {} }}", fs.join(", "))
 }
@@ -717,7 +733,7 @@ pub fn emit_ts_context(
         }
         out.push_str("      dataDefaults: () => ({\n");
         for f in &m.data {
-            out.push_str(&format!("        {}: {},\n", f.name, ts_default(&f.default)));
+            out.push_str(&format!("        {}: {},\n", f.name, ts_default_for_field(&f.ty, &f.default)));
         }
         out.push_str("      }),\n");
         out.push_str("      rootTransitions: [\n");
@@ -1007,6 +1023,32 @@ pub fn emit_ts_context(
             .map(|em| format!("'{}': {}", em.name, ts_fields_schema(&em.fields, &type_decls)))
             .collect();
         out.push_str(&format!("      '{}': {{ emits: {{ {} }} }},\n", res.name, emits.join(", ")));
+    }
+    out.push_str("    },\n");
+    out.push_str("    data: {\n");
+    for m in &ctx.machines {
+        out.push_str(&format!(
+            "      '{}': {},\n",
+            m.name,
+            ts_fields_schema(&m.data, &type_decls)
+        ));
+    }
+    out.push_str("    },\n");
+    out.push_str("    states: {\n");
+    for m in &ctx.machines {
+        let (flat, _, _) = &machine_flats[m.name.as_str()];
+        out.push_str(&format!("      '{}': {{\n", m.name));
+        for fs in flat {
+            if fs.decl.children.is_empty() {
+                let fields: Vec<Field> = fs.all_fields.iter().map(|f| (*f).clone()).collect();
+                out.push_str(&format!(
+                    "        '{}': {},\n",
+                    fs.full_path,
+                    ts_fields_schema(&fields, &type_decls)
+                ));
+            }
+        }
+        out.push_str("      },\n");
     }
     out.push_str("    },\n");
     out.push_str("  },\n");
@@ -2076,6 +2118,16 @@ fn fmt_ts_target_name(
     }
 }
 
+fn is_finite_string_key(ty: &TypeRef) -> bool {
+    match ty {
+        TypeRef::StringLit(_) => true,
+        TypeRef::Union(parts) => {
+            !parts.is_empty() && parts.iter().all(|p| matches!(p, TypeRef::StringLit(_)))
+        }
+        _ => false,
+    }
+}
+
 fn ts_type(ty: &TypeRef) -> String {
     match ty {
         TypeRef::Primitive(p) => match p.as_str() {
@@ -2093,7 +2145,13 @@ fn ts_type(ty: &TypeRef) -> String {
         } => format!("{q}_{name}"),
         TypeRef::Optional(inner) => format!("({} | null)", ts_type(inner)),
         TypeRef::List(inner) => format!("ReadonlyArray<{}>", ts_type(inner)),
-        TypeRef::Map(k, v) => format!("Readonly<Record<{}, {}>>", ts_type(k), ts_type(v)),
+        TypeRef::Map(k, v) => {
+            if is_finite_string_key(k) {
+                format!("Readonly<Partial<Record<{}, {}>>>", ts_type(k), ts_type(v))
+            } else {
+                format!("Readonly<Record<{}, {}>>", ts_type(k), ts_type(v))
+            }
+        }
         TypeRef::Union(parts) => parts.iter().map(ts_type).collect::<Vec<_>>().join(" | "),
     }
 }
@@ -2129,10 +2187,13 @@ fn ts_single_quoted(s: &str) -> String {
     out
 }
 
-fn ts_default(def: &Option<Literal>) -> String {
+fn ts_default_for_field(ty: &TypeRef, def: &Option<Literal>) -> String {
     match def {
         Some(l) => ts_literal(l),
-        None => "undefined".into(),
+        None => match ty {
+            TypeRef::Map(_, _) => "{}".into(),
+            _ => "undefined".into(),
+        },
     }
 }
 

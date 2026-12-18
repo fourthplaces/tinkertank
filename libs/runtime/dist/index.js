@@ -80,7 +80,18 @@ function cloneSnapshot(v, depth = 0) {
         return v;
     const out = {};
     for (const [k, val] of Object.entries(v)) {
-        out[k] = cloneSnapshot(val, depth + 1);
+        const cloned = cloneSnapshot(val, depth + 1);
+        if (k === '__proto__') {
+            Object.defineProperty(out, k, {
+                value: cloned,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+            });
+        }
+        else {
+            out[k] = cloned;
+        }
     }
     return out;
 }

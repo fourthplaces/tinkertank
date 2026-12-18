@@ -191,6 +191,16 @@ export const DropdownSpec: RuntimeSpec = {
     },
     resources: {
     },
+    data: {
+      'menu': {  },
+    },
+    states: {
+      'menu': {
+        'closed': {  },
+        'open.browsing': { itemCount: { kind: 'number' }, highlighted: { kind: 'number' } },
+        'open.typing': { itemCount: { kind: 'number' }, highlighted: { kind: 'number' }, query: { kind: 'string' } },
+      },
+    },
   },
 };
 

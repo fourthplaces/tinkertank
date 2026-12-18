@@ -181,11 +181,13 @@ export type SpecTypeSchema =
   | { readonly kind: 'string' }
   | { readonly kind: 'bool' }
   | { readonly kind: 'number' }
+  | { readonly kind: 'bytes' }
+  | { readonly kind: 'recursive' }
   | { readonly kind: 'opaque'; readonly name?: string }
   | { readonly kind: 'literal'; readonly value: string }
   | { readonly kind: 'optional'; readonly inner: SpecTypeSchema }
   | { readonly kind: 'list'; readonly inner: SpecTypeSchema }
-  | { readonly kind: 'map'; readonly value: SpecTypeSchema }
+  | { readonly kind: 'map'; readonly key?: SpecTypeSchema; readonly value: SpecTypeSchema }
   | { readonly kind: 'union'; readonly parts: readonly SpecTypeSchema[] }
   | { readonly kind: 'struct'; readonly fields: Readonly<Record<string, SpecTypeSchema>> };
 
@@ -212,6 +214,8 @@ export interface SpecSchemas {
       }
     >
   >;
+  readonly data?: Readonly<Record<string, SpecFieldSchemas>>;
+  readonly states?: Readonly<Record<string, Readonly<Record<string, SpecFieldSchemas>>>>;
 }
 
 export interface RuntimeSpec {
@@ -320,7 +324,17 @@ function cloneSnapshot<T>(v: T, depth = 0): T {
   if (!isPlainObject(v)) return v;
   const out: Record<string, unknown> = {};
   for (const [k, val] of Object.entries(v)) {
-    out[k] = cloneSnapshot(val, depth + 1);
+    const cloned = cloneSnapshot(val, depth + 1);
+    if (k === '__proto__') {
+      Object.defineProperty(out, k, {
+        value: cloned,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = cloned;
+    }
   }
   return out as T;
 }

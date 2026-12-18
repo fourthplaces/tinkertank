@@ -175,6 +175,16 @@ export const CanvasToolSpec: RuntimeSpec = {
     },
     resources: {
     },
+    data: {
+      'tool': {  },
+    },
+    states: {
+      'tool': {
+        'idle': {  },
+        'dragging': { id: { kind: 'string' }, startBox: { kind: 'struct', fields: { x: { kind: 'number' }, y: { kind: 'number' }, w: { kind: 'number' }, h: { kind: 'number' } } }, dx: { kind: 'number' }, dy: { kind: 'number' } },
+        'panning': { start: { kind: 'struct', fields: { x: { kind: 'number' }, y: { kind: 'number' } } } },
+      },
+    },
   },
 };
 

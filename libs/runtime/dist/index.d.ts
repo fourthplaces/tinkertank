@@ -141,6 +141,10 @@ export type SpecTypeSchema = {
 } | {
     readonly kind: 'number';
 } | {
+    readonly kind: 'bytes';
+} | {
+    readonly kind: 'recursive';
+} | {
     readonly kind: 'opaque';
     readonly name?: string;
 } | {
@@ -154,6 +158,7 @@ export type SpecTypeSchema = {
     readonly inner: SpecTypeSchema;
 } | {
     readonly kind: 'map';
+    readonly key?: SpecTypeSchema;
     readonly value: SpecTypeSchema;
 } | {
     readonly kind: 'union';
@@ -174,6 +179,8 @@ export interface SpecSchemas {
     readonly resources: Readonly<Record<string, {
         readonly emits: Readonly<Record<string, SpecFieldSchemas>>;
     }>>;
+    readonly data?: Readonly<Record<string, SpecFieldSchemas>>;
+    readonly states?: Readonly<Record<string, Readonly<Record<string, SpecFieldSchemas>>>>;
 }
 export interface RuntimeSpec {
     readonly name: string;

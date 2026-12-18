@@ -283,6 +283,17 @@ export const HubClientSpec: RuntimeSpec = {
       'transcriptStream': { emits: { 'snapshot': { messages: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, role: { kind: 'string' }, text: { kind: 'string' }, streaming: { kind: 'bool' } } } } }, 'patch': { op: { kind: 'union', parts: [{ kind: 'struct', fields: { kind: { kind: 'literal', value: "append" }, id: { kind: 'string' }, at: { kind: 'number' }, text: { kind: 'string' }, streaming: { kind: 'bool' } } }, { kind: 'struct', fields: { kind: { kind: 'literal', value: "upsert" }, msg: { kind: 'struct', fields: { id: { kind: 'string' }, role: { kind: 'string' }, text: { kind: 'string' }, streaming: { kind: 'bool' } } } } }, { kind: 'struct', fields: { kind: { kind: 'literal', value: "remove" }, id: { kind: 'string' } } }] } }, 'transport': { state: { kind: 'union', parts: [{ kind: 'literal', value: "live" }, { kind: 'literal', value: "reconnecting" }] } }, 'authRevoked': { reason: { kind: 'string' } } } },
       'surfaceRelay': { emits: { 'ready': { url: { kind: 'string' } }, 'closed': {  } } },
     },
+    data: {
+      'session': { savedHubs: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, url: { kind: 'string' }, name: { kind: 'string' } } } } },
+    },
+    states: {
+      'session': {
+        'disconnected': { url: { kind: 'string' }, reason: { kind: 'optional', inner: { kind: 'string' } } },
+        'connecting': { url: { kind: 'string' }, token: { kind: 'string' }, attempt: { kind: 'number' } },
+        'retrying': { url: { kind: 'string' }, token: { kind: 'string' }, attempt: { kind: 'number' } },
+        'active': { url: { kind: 'string' }, token: { kind: 'string' }, graph: { kind: 'struct', fields: { rev: { kind: 'number' }, surfaces: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, url: { kind: 'string' }, path: { kind: 'string' }, needsRelay: { kind: 'bool' } } } } } }, transport: { kind: 'union', parts: [{ kind: 'literal', value: "live" }, { kind: 'literal', value: "reconnecting" }] }, activeThreadId: { kind: 'optional', inner: { kind: 'string' } }, transcripts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, role: { kind: 'string' }, text: { kind: 'string' }, streaming: { kind: 'bool' } } } } }, pending: { kind: 'map', key: { kind: 'string' }, value: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, role: { kind: 'string' }, text: { kind: 'string' }, streaming: { kind: 'bool' } } } } }, relayUrls: { kind: 'map', key: { kind: 'string' }, value: { kind: 'string' } } },
+      },
+    },
   },
 };
 

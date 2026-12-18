@@ -27,6 +27,13 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
         for td in &tf.types {
             match td {
                 TypeDecl::Struct { name, fields, span } => {
+                    if is_reserved_builtin_type(name) {
+                        diags.push(Diagnostic {
+                            context: format!("types:{}", tf.name),
+                            span: *span,
+                            message: format!("cannot declare type '{name}': reserved built-in type name"),
+                        });
+                    }
                     if !shared_type_names.insert(name.as_str()) {
                         diags.push(Diagnostic {
                             context: format!("types:{}", tf.name),
@@ -37,6 +44,13 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                     shared_structs.insert(name.as_str(), fields);
                 }
                 TypeDecl::Enum { name, variants, span } => {
+                    if is_reserved_builtin_type(name) {
+                        diags.push(Diagnostic {
+                            context: format!("types:{}", tf.name),
+                            span: *span,
+                            message: format!("cannot declare type '{name}': reserved built-in type name"),
+                        });
+                    }
                     if !shared_type_names.insert(name.as_str()) {
                         diags.push(Diagnostic {
                             context: format!("types:{}", tf.name),
@@ -47,6 +61,13 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
                     shared_enums.insert(name.as_str(), variants);
                 }
                 TypeDecl::ValueImport { name, from, span } => {
+                    if is_reserved_builtin_type(name) {
+                        diags.push(Diagnostic {
+                            context: format!("types:{}", tf.name),
+                            span: *span,
+                            message: format!("cannot declare type '{name}': reserved built-in type name"),
+                        });
+                    }
                     if !shared_type_names.insert(name.as_str()) {
                         diags.push(Diagnostic {
                             context: format!("types:{}", tf.name),
@@ -313,18 +334,27 @@ fn check_context(
     for td in &c.types {
         match td {
             TypeDecl::Struct { name, fields, span } => {
+                if is_reserved_builtin_type(name) {
+                    diags.push(err(c, *span, format!("cannot declare type '{name}': reserved built-in type name")));
+                }
                 if !declared_types.insert(name.as_str()) {
                     diags.push(err(c, *span, format!("duplicate type '{name}'")));
                 }
                 structs.insert(name.as_str(), fields);
             }
             TypeDecl::Enum { name, variants, span } => {
+                if is_reserved_builtin_type(name) {
+                    diags.push(err(c, *span, format!("cannot declare type '{name}': reserved built-in type name")));
+                }
                 if !declared_types.insert(name.as_str()) {
                     diags.push(err(c, *span, format!("duplicate type '{name}'")));
                 }
                 enums.insert(name.as_str(), variants);
             }
             TypeDecl::ValueImport { name, from, span } => {
+                if is_reserved_builtin_type(name) {
+                    diags.push(err(c, *span, format!("cannot declare type '{name}': reserved built-in type name")));
+                }
                 if !declared_types.insert(name.as_str()) {
                     diags.push(err(c, *span, format!("duplicate type '{name}'")));
                 }
@@ -473,6 +503,12 @@ fn check_context(
     for v in &c.views {
         if view_map.insert(v.name.as_str(), v).is_some() {
             diags.push(err(c, v.span, format!("duplicate view '{}'", v.name)));
+        }
+        for p in &v.params {
+            check_type_ref(c, &p.ty, p.span, &declared_types, diags);
+            if let Some(def) = &p.default {
+                check_field_default(c, &p.name, &p.ty, def, p.span, &structs, &enums, diags);
+            }
         }
         check_type_ref(c, &v.ret_ty, v.span, &declared_types, diags);
         for rp in &v.reads {
@@ -1106,6 +1142,35 @@ fn check_event_ref(
     }
 }
 
+fn is_reserved_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Map"
+            | "Record"
+            | "Partial"
+            | "Readonly"
+            | "ReadonlyArray"
+            | "Uint8Array"
+            | "string"
+            | "bool"
+            | "i64"
+            | "u64"
+            | "f64"
+            | "bytes"
+    )
+}
+
+fn is_valid_map_key(ty: &TypeRef) -> bool {
+    match ty {
+        TypeRef::Primitive(p) => matches!(p.as_str(), "string" | "u64" | "i64"),
+        TypeRef::StringLit(_) => true,
+        TypeRef::Union(parts) => {
+            !parts.is_empty() && parts.iter().all(|p| matches!(p, TypeRef::StringLit(_)))
+        }
+        _ => false,
+    }
+}
+
 fn check_type_ref(
     c: &Context,
     ty: &TypeRef,
@@ -1117,6 +1182,13 @@ fn check_type_ref(
         TypeRef::Primitive(_) | TypeRef::StringLit(_) => {}
         TypeRef::Optional(inner) | TypeRef::List(inner) => check_type_ref(c, inner, span, declared_types, diags),
         TypeRef::Map(k, v) => {
+            if !is_valid_map_key(k) {
+                diags.push(err(
+                    c,
+                    span,
+                    "invalid Map/Record key type: keys must be `string`, `u64`, `i64`, or a string-literal union".into(),
+                ));
+            }
             check_type_ref(c, k, span, declared_types, diags);
             check_type_ref(c, v, span, declared_types, diags);
         }
@@ -1643,7 +1715,7 @@ fn check_field_default(
                     c,
                     span,
                     format!(
-                        "field '{field_name}' cannot default to `{{}}` (only Map<K, V> accepts `{{}}`; use `Struct(...)` or `Enum.Variant` for records/enums)"
+                        "field '{field_name}' cannot default to `{{}}` (only Map<K, V> accepts `{{}}`, including Record<K, V>; use `Struct(...)` or `Enum.Variant` for structs/enums)"
                     ),
                 ));
             }

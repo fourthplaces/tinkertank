@@ -302,6 +302,22 @@ export const AgentRunsSpec: RuntimeSpec = {
     },
     resources: {
     },
+    data: {
+      'worker': { hookLog: { kind: 'list', inner: { kind: 'string' } } },
+      'threadRun': {  },
+    },
+    states: {
+      'worker': {
+        'ready': {  },
+        'backoff': { attempt: { kind: 'number' }, lastReason: { kind: 'string' } },
+      },
+      'threadRun': {
+        'idle': {  },
+        'running.streaming': { runId: { kind: 'string' }, tokens: { kind: 'string' } },
+        'running.waitingApproval': { runId: { kind: 'string' }, tokens: { kind: 'string' }, ticketId: { kind: 'string' } },
+        'failed': { reason: { kind: 'string' } },
+      },
+    },
   },
 };
 
