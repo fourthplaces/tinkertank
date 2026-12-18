@@ -90,6 +90,14 @@ fn main() {
                         out_dir = args.get(i + 1).map(PathBuf::from);
                         i += 2;
                     }
+                    "--dir" => {
+                        let Some(d) = args.get(i + 1) else {
+                            eprintln!("machine inspect: --dir requires a directory path");
+                            process::exit(2);
+                        };
+                        collect_machine_files(Path::new(d), &mut files);
+                        i += 2;
+                    }
                     other if other.starts_with("--") => i += 1,
                     other => {
                         files.push(other.to_string());
@@ -97,8 +105,10 @@ fn main() {
                     }
                 }
             }
+            files.sort();
+            files.dedup();
             if files.is_empty() {
-                eprintln!("Usage: machine inspect [--json] [--out <dir>] <files.machine...>");
+                eprintln!("Usage: machine inspect [--json] [--out <dir>] [--dir <machines_dir>...] [<files.machine...>]");
                 process::exit(2);
             }
             let (ws, shared_types, ctxs) = match try_load_files(&files) {
@@ -341,6 +351,25 @@ fn snapshot_watch_mtimes(files: &[String], check_dir: Option<&Path>) -> BTreeMap
         }
     }
     out
+}
+
+fn collect_machine_files(dir: &Path, out: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("machine inspect: failed to read directory {}: {e}", dir.display());
+            process::exit(1);
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_machine_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("machine") {
+            out.push(p.to_string_lossy().into_owned());
+        }
+    }
 }
 
 fn try_load_files(

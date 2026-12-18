@@ -83,8 +83,8 @@ context designer (layer: domain, reaches: [host]) {
 # Render a deterministic Samek Linear Statechart (zero 2D layout coords to maintain)
 machine view examples/airail.machine
 
-# Export machine.manifest.v1 JSON resolving shared types.machine (works with or without workspace.machine)
-machine inspect --json --out ./manifests types.machine chat.machine composer.machine
+# Export machine.manifest.v1 JSON resolving shared types.machine (auto-discovers all *.machine via --dir!)
+machine inspect --json --out ./manifests --dir ./machines
 
 # Closed-world static + TS purity verification (bans any, as, fetch, Date.now, timers, globals in *.pure.ts)
 machine check --dir examples/gen \
