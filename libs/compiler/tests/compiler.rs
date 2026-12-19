@@ -2075,3 +2075,332 @@ fn stateless_context_rejects_effects_resources_reaches_pub_facts_and_empty() {
     let cmd_only_viols = ts_guard::check_ts_source("quickActions.gen.ts", "quickActions", ts_guard::FileRole::Gen, &cmd_only_ts);
     assert!(cmd_only_viols.is_empty(), "command-only TS failed ts_guard:\n{cmd_only_viols:?}");
 }
+
+#[test]
+fn rust_emitter_behavioral_conformance_pubs_outcomes_rollback_and_dispose() {
+    use std::process::Command;
+
+    let src = r#"
+context navProof (layer: ui, reaches: [fs]) {
+  in selectFile(id: string)
+  in startRename(id: string)
+  in updateDraft(draft: string)
+  in submitRename
+  in vetoedUpdate(count: u64)
+
+  pub fact fileSelected(emitPath: string)
+  pub fact renameRequested(emitPath: string, emitTarget: string)
+
+  effect checkRename (in: checking, concurrency: latest, uses: [fs]) {
+    on enter checking
+    ok(ok: bool)
+    fail(reason: string)
+  }
+
+  machine flow {
+    data {
+      emitPath: string = ""
+      emitTarget: string = ""
+      count: u64 = 0
+    }
+
+    states initial browsing {
+      browsing {
+        on selectFile -> stay emit pub fileSelected(emitPath)
+        on startRename -> renaming
+        on vetoedUpdate
+      }
+
+      renaming(path: string = "", draft: string = "") {
+        after 5s -> browsing
+        on updateDraft -> stay
+        on submitRename -> checking emit pub renameRequested(emitPath, emitTarget) | browsing
+      }
+
+      checking(path: string = "", target: string = "") {
+        on checkRename.ok -> browsing
+        on checkRename.fail -> browsing
+      }
+    }
+
+    property "count never exceeds 10"
+  }
+
+  pub view ui: string reads flow
+}
+"#;
+
+    let FileAst::Context(ctx) = parser::parse_file(src).expect("parse") else { panic!() };
+    let diags = checker::check_all(None, &[], std::slice::from_ref(&ctx));
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+    let rust_code = emit_rust::emit_rust_context(&ctx, std::slice::from_ref(&ctx), &[])
+        .expect("emit rust");
+
+    let dir = std::env::temp_dir().join(format!(
+        "tinkertank_phase1a_rust_conf_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nav_proof_gen.rs"), &rust_code).unwrap();
+
+    let driver = r#"
+mod nav_proof_gen;
+use nav_proof_gen::*;
+
+struct Impl;
+impl NavProofPure for Impl {
+    fn on_browsing_select_file(&self, _st: &mut NavProofState, data: &mut NavProofData, id: &str) {
+        data.emit_path = id.to_string();
+    }
+    fn on_browsing_start_rename(&self, _st: &mut NavProofState, _data: &mut NavProofData, id: &str) -> NavProofRenamingFields {
+        NavProofRenamingFields { path: id.to_string(), draft: id.to_string() }
+    }
+    fn on_browsing_vetoed_update(&self, _st: &mut NavProofState, data: &mut NavProofData, count: u64) {
+        data.count = count;
+    }
+    fn on_renaming_update_draft(&self, st: &mut NavProofState, _data: &mut NavProofData, new_draft: &str) {
+        if let NavProofState::Renaming { draft, .. } = st {
+            *draft = new_draft.to_string();
+        }
+    }
+    fn on_renaming_submit_rename(&self, st: &mut NavProofState, data: &mut NavProofData) -> NavProofRenamingSubmitRenameNext {
+        if let NavProofState::Renaming { path, draft } = st {
+            if draft.is_empty() {
+                return NavProofRenamingSubmitRenameNext::Browsing;
+            }
+            data.emit_path = path.clone();
+            data.emit_target = draft.clone();
+            NavProofRenamingSubmitRenameNext::Checking { path: path.clone(), target: draft.clone() }
+        } else {
+            NavProofRenamingSubmitRenameNext::Browsing
+        }
+    }
+    fn property_0(&self, _before: &NavProofState, _after: &NavProofState, ev: &NavProofEvent) -> bool {
+        match ev {
+            NavProofEvent::VetoedUpdate { count } => *count <= 10,
+            _ => true,
+        }
+    }
+    fn view_ui(&self, st: &NavProofState, data: &NavProofData) -> String {
+        format!("{}:{}:{}", st.path(), data.emit_path, data.count)
+    }
+}
+
+fn main() {
+    let pure = Impl;
+    let (mut m, init_cmds) = NavProofMachine::new_with_pure(&pure);
+    assert!(init_cmds.is_empty());
+    assert_eq!(m.commit_revision(), 1);
+    assert_eq!(m.state_epoch(), 1);
+    let _ = m.take_dirty_views();
+
+    // 1. Illegal event in browsing: RejectedIllegal, dirty_views == 0, revision unchanged, zero cmds!
+    let r_ill = m.step_detailed(NavProofEvent::SubmitRename, &pure).unwrap();
+    assert_eq!(r_ill.outcome, NavProofStepOutcome::RejectedIllegal);
+    assert_eq!(r_ill.dirty_views, 0);
+    assert_eq!(m.dirty_views(), 0);
+    assert_eq!(m.commit_revision(), 1);
+    assert!(r_ill.cmds.is_empty());
+
+    // 2. Stay edge with `emit pub fileSelected(emitPath)`: AcceptedStay, commit_revision bumps (not state_epoch!), pub emitted!
+    let r_sel = m.step_detailed(NavProofEvent::SelectFile { id: "a.pc".into() }, &pure).unwrap();
+    assert_eq!(r_sel.outcome, NavProofStepOutcome::AcceptedStay);
+    assert_eq!(r_sel.commit_revision, 2);
+    assert_eq!(r_sel.state_epoch, 1);
+    assert_ne!(r_sel.dirty_views, 0);
+    assert_eq!(
+        r_sel.cmds,
+        vec![NavProofEffectCmd::PublishFileSelected { emit_path: "a.pc".into() }]
+    );
+    let _ = m.take_dirty_views();
+
+    // 3. Pre-commit property rollback: vetoedUpdate(99) fails property_0 and rolls back data.count, revision, dirty_views!
+    let r_veto = m.step_detailed(NavProofEvent::VetoedUpdate { count: 99 }, &pure);
+    assert_eq!(r_veto, Err("count never exceeds 10"));
+    assert_eq!(m.data.count, 0, "data mutation must be rolled back atomically");
+    assert_eq!(m.commit_revision(), 2, "commit_revision must not advance on property failure");
+    assert_eq!(m.dirty_views(), 0, "dirty_views must not leak on property failure");
+
+    // 4. Transition into renaming -> schedules 5s timer; stay draft edit bumps commit_revision without bumping state_epoch
+    let r_ren = m.step_detailed(NavProofEvent::StartRename { id: "a.pc".into() }, &pure).unwrap();
+    assert_eq!(r_ren.outcome, NavProofStepOutcome::AcceptedTransition);
+    assert_eq!(r_ren.state_epoch, 2);
+    assert_eq!(r_ren.commit_revision, 3);
+    let timer_aid = match r_ren.cmds.as_slice() {
+        [NavProofEffectCmd::ScheduleTimer { activation_id, key: "after:5s", delay_ms: 5000 }] => *activation_id,
+        other => panic!("expected 5s timer, got {other:?}"),
+    };
+    let r_draft = m.step_detailed(NavProofEvent::UpdateDraft { draft: "b.pc".into() }, &pure).unwrap();
+    assert_eq!(r_draft.outcome, NavProofStepOutcome::AcceptedStay);
+    assert_eq!(r_draft.state_epoch, 2);
+    assert_eq!(r_draft.commit_revision, 4);
+
+    // 5. Submit rename -> checking: cancels 5s timer, launches checkRename, AND emits PublishRenameRequested!
+    let r_sub = m.step_detailed(NavProofEvent::SubmitRename, &pure).unwrap();
+    assert_eq!(r_sub.outcome, NavProofStepOutcome::AcceptedTransition);
+    assert!(r_sub.cmds.contains(&NavProofEffectCmd::CancelTimer { activation_id: timer_aid }));
+    assert!(r_sub.cmds.contains(&NavProofEffectCmd::PublishRenameRequested {
+        emit_path: "a.pc".into(),
+        emit_target: "b.pc".into(),
+    }));
+    let launch_id = r_sub.cmds.iter().find_map(|c| match c {
+        NavProofEffectCmd::LaunchCheckRename { launch_id, .. } => Some(*launch_id),
+        _ => None,
+    }).expect("expected LaunchCheckRename");
+    let _ = m.take_dirty_views();
+
+    // 6. Stale timer & stale launch fences return IgnoredStale with zero dirty views
+    let r_stale_tm = m.step_timer_detailed(timer_aid, NavProofEvent::After5s, &pure).unwrap();
+    assert_eq!(r_stale_tm.outcome, NavProofStepOutcome::IgnoredStale);
+    assert_eq!(r_stale_tm.dirty_views, 0);
+    assert_eq!(m.dirty_views(), 0);
+    let r_stale_fx = m.step_fenced_detailed(launch_id + 999, NavProofEvent::CheckRenameOk { ok: true }, &pure).unwrap();
+    assert_eq!(r_stale_fx.outcome, NavProofStepOutcome::IgnoredStale);
+    assert_eq!(r_stale_fx.dirty_views, 0);
+
+    // 7. Dispose cancels active launch cleanly, is idempotent, disables can_accept, and drops future events
+    assert!(m.can_accept("checkRename.ok"));
+    let d1 = m.dispose();
+    assert_eq!(d1, vec![NavProofEffectCmd::CancelEffect { launch_id }]);
+    assert!(m.is_disposed());
+    assert!(!m.can_accept("checkRename.ok"));
+    assert!(m.dispose().is_empty(), "dispose must be idempotent");
+    let r_after = m.step_fenced_detailed(launch_id, NavProofEvent::CheckRenameOk { ok: true }, &pure).unwrap();
+    assert_eq!(r_after.outcome, NavProofStepOutcome::IgnoredStale);
+}
+"#;
+    std::fs::write(dir.join("main.rs"), driver).unwrap();
+
+    let bin_path = dir.join("runner");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2021", "-O"])
+        .arg(dir.join("main.rs"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_path).output().expect("run compiled binary");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        run.status.success(),
+        "conformance binary failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn transition_when_guards_parse_check_emit_diff_view_and_rust_fail_fast() {
+    let valid_src = r#"
+context zenDiff (layer: ui) {
+  struct DiffUi {
+    canRequest: bool,
+    canConfirm: bool,
+    label: string,
+  }
+
+  in requestCommit
+  in confirmCommit
+  in cancelCommit
+  in setMessage(value: string)
+  in reset
+
+  machine flow {
+    data {
+      message: string = ""
+    }
+
+    on reset when canReset -> browsing
+
+    states initial browsing {
+      browsing {
+        on requestCommit when ui.canRequest -> confirming
+        on setMessage when ui.canRequest set { message: ev.value }
+      }
+      confirming {
+        on confirmCommit when ui.canConfirm -> browsing
+        on cancelCommit -> browsing
+      }
+    }
+  }
+
+  view canReset: bool reads flow
+  pub view ui: DiffUi reads flow
+}
+"#;
+    let parse_ctx = |src: &str| -> machine::ast::Context {
+        match parser::parse_file(src).expect("parse context") {
+            FileAst::Context(c) => c,
+            other => panic!("expected Context, got {other:?}"),
+        }
+    };
+    let ctx = parse_ctx(valid_src);
+    let diags = checker::check_all(None, &[], &[ctx.clone()]);
+    assert!(diags.is_empty(), "expected zero diagnostics, got: {diags:?}");
+
+    // 1. TS emitter emits guard specs + StepMeta/getLastStep on ContextHandle
+    let ts = emit_ts::emit_ts_context(&ctx, &[ctx.clone()], &[], "../runtime");
+    assert!(ts.contains("guard: { view: 'ui', field: 'canRequest' }"), "missing struct-field transition guard:\n{ts}");
+    assert!(ts.contains("guard: { view: 'ui', field: 'canConfirm' }"), "missing confirm transition guard:\n{ts}");
+    assert!(ts.contains("guard: { view: 'canReset' }"), "missing root bool-view transition guard:\n{ts}");
+    assert!(ts.contains("type StepMeta"), "missing StepMeta import:\n{ts}");
+    assert!(ts.contains("readonly getLastStep: () => StepMeta | null;"), "missing getLastStep on handle:\n{ts}");
+    assert!(ts.contains("meta: StepMeta) => void"), "missing StepMeta on onEvent:\n{ts}");
+
+    // 2. Visualizer renders transition `when` guards
+    let rendered = view::render_linear_statechart(&ctx);
+    assert!(rendered.contains("when ui.canRequest"), "view output missing guard:\n{rendered}");
+    assert!(rendered.contains("when canReset"), "view output missing root guard:\n{rendered}");
+
+    // 3. Semantic diff ratchets removed transition `when` guards as WIDENING
+    let widened_src = valid_src.replace("on confirmCommit when ui.canConfirm -> browsing", "on confirmCommit -> browsing");
+    let widened_ctx = parse_ctx(&widened_src);
+    let findings = machine::diff::semantic_diff(&ctx, &widened_ctx);
+    assert!(
+        findings.iter().any(|f| f.severity == "WIDENING" && f.category == "transition_guard" && f.message.contains("confirmCommit")),
+        "expected WIDENING transition_guard finding, got: {findings:?}"
+    );
+
+    // 4. Rust emitter fails fast honestly on transition `when` guards
+    let rust_err = emit_rust::emit_rust_context(&ctx, &[ctx.clone()], &[]).expect_err("rust emitter must fail fast on transition when guard");
+    assert!(
+        rust_err.contains("transition `when` guards"),
+        "unexpected rust error: {rust_err}"
+    );
+
+    // 5. Checker rejects unknown view, parameterized view, non-bool view, unknown field, non-bool field
+    let bad_unknown = valid_src.replace("when ui.canRequest -> confirming", "when missingView.flag -> confirming");
+    let d1 = checker::check_all(None, &[], &[parse_ctx(&bad_unknown)]);
+    assert!(d1.iter().any(|d| d.message.contains("unknown view 'missingView'")), "got: {d1:?}");
+
+    let bad_field = valid_src.replace("when ui.canRequest -> confirming", "when ui.label -> confirming");
+    let d2 = checker::check_all(None, &[], &[parse_ctx(&bad_field)]);
+    assert!(d2.iter().any(|d| d.message.contains("must") || d.message.contains("to have type `bool`")), "got: {d2:?}");
+
+    let bad_missing_field = valid_src.replace("when ui.canRequest -> confirming", "when ui.nope -> confirming");
+    let d3 = checker::check_all(None, &[], &[parse_ctx(&bad_missing_field)]);
+    assert!(d3.iter().any(|d| d.message.contains("unknown field 'nope'")), "got: {d3:?}");
+
+    let bad_param_src = r#"
+context badParam (layer: ui) {
+  in go
+  machine flow {
+    states initial idle {
+      idle { on go when check -> done }
+      done {}
+    }
+  }
+  view check(id: string): bool reads flow
+}
+"#;
+    let d4 = checker::check_all(None, &[], &[parse_ctx(bad_param_src)]);
+    assert!(d4.iter().any(|d| d.message.contains("parameterized view 'check'")), "got: {d4:?}");
+}

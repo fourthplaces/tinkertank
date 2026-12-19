@@ -56,7 +56,7 @@ StateItem     := "initial" Ident
                | StateDecl ;
 
 TimerDecl     := "after" (DurationLit | Ident) "->" TargetUnion ;
-Transition    := "on" EventRef ("|" EventRef)* ("->" TargetUnion | SetClause?) ;
+Transition    := "on" EventRef ("|" EventRef)* ("when" Ident ("." Ident)?)? ("->" TargetUnion | SetClause?) ;
 RootTrans     := Transition ;
 
 TargetUnion   := TargetBranch ("|" TargetBranch)* ;
@@ -117,7 +117,7 @@ Every context emits the **exact same shape** regardless of whether it declares 1
 - **Pure contexts (zero `effect`s and zero `resource`s):** Emit zero `IoContract`, zero `defineXIo`, zero `Ports`, and zero `io`/`ports` options on `createXContext`.
 - **Keyed `each` contexts:** Expose `pruneIdle(): number` on `ContextHandle`; `ephemeral machine (each ...)` also auto-prunes idle instances after every step.
 - **One snapshot reader:** `ctx.getSnapshot()` (memoized, React 19 `useSyncExternalStore`-safe).
-- **One coordinator:** `createMachineGroup({ clock })` owns the shared FIFO bus, clock, atomic `batch()`, cross-context `reads`, `inspect()`, 200-event flight recorder (`exportTrace()` / `replayTrace()`), and reverse-order `dispose()`. Passing both `group` and `clock` throws fast.
+- **One coordinator & lexical scopes:** `createMachineGroup({ clock })` owns the shared FIFO bus, clock, atomic `batch()`, cross-context `reads`, `inspect()`, 200-event flight recorder (`exportTrace()` / `replayTrace()`), and reverse-order `dispose()`. Passing both `group` and `clock` throws fast. Call `group.createScope({ id? })` for per-window / per-pane isolation: child scopes share the root clock, `batch()`, and bus cycle guard while resolving `reads` lexically (child shadows parent), isolating child `pub fact`s to their own subtree (parent facts still flow down), qualifying `instanceKey` as `<scopeId>/<context>` for multi-window traces/replay, and cascading `dispose()` cleanly.
 
 ---
 

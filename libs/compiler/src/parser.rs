@@ -329,18 +329,21 @@ impl Parser {
         } else {
             Vec::new()
         };
-        let when = if self.eat_kw("when") {
-            let (view, vspan) = self.expect_ident()?;
-            let field = if self.eat_kind(TokenKind::Dot) {
-                Some(self.expect_ident()?.0)
-            } else {
-                None
-            };
-            Some(CommandGuard { view, field, span: vspan })
+        let when = self.parse_optional_when_guard()?;
+        Ok(CommandDecl { name, fields, privileged, when, span })
+    }
+
+    fn parse_optional_when_guard(&mut self) -> Result<Option<CommandGuard>, String> {
+        if !self.eat_kw("when") {
+            return Ok(None);
+        }
+        let (view, vspan) = self.expect_ident()?;
+        let field = if self.eat_kind(TokenKind::Dot) {
+            Some(self.expect_ident()?.0)
         } else {
             None
         };
-        Ok(CommandDecl { name, fields, privileged, when, span })
+        Ok(Some(CommandGuard { view, field, span: vspan }))
     }
 
     fn parse_machine(&mut self) -> Result<Machine, String> {
@@ -495,12 +498,13 @@ impl Parser {
         while self.eat_kind(TokenKind::Pipe) {
             events.push(self.parse_event_ref()?);
         }
+        let when = self.parse_optional_when_guard()?;
         let (targets, set) = if self.eat_kind(TokenKind::Arrow) {
             (self.parse_target_union()?, Vec::new())
         } else {
             (Vec::new(), self.parse_set_clause()?)
         };
-        Ok(Transition { events, targets, set, span })
+        Ok(Transition { events, when, targets, set, span })
     }
 
     fn parse_set_clause(&mut self) -> Result<Vec<SetAssign>, String> {

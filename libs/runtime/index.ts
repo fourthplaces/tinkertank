@@ -24,25 +24,45 @@ export const realClock: ClockPort = {
   },
 };
 
-export interface ContextBus {
-  publish(fact: string, payload: Record<string, unknown>): void;
-  subscribe(listener: (fact: string, payload: Record<string, unknown>) => void): () => void;
+export interface BusPublicationMeta {
+  readonly sourceContext: string;
+  readonly sourceInstance: string;
+  readonly mountGeneration: number;
+  readonly seq: number;
 }
 
+export interface ContextBus {
+  publish(fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta): void;
+  subscribe(
+    listener: (fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta) => void,
+  ): () => void;
+}
+
+const MAX_BUS_DRAIN_STEPS = 10_000;
+
 function createContextBus(): ContextBus {
-  const listeners = new Set<(fact: string, payload: Record<string, unknown>) => void>();
-  const queue: Array<{ fact: string; payload: Record<string, unknown> }> = [];
+  const listeners = new Set<
+    (fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta) => void
+  >();
+  const queue: Array<{ fact: string; payload: Record<string, unknown>; meta?: BusPublicationMeta }> = [];
   let draining = false;
   return {
-    publish(fact, payload) {
-      queue.push({ fact, payload });
+    publish(fact, payload, meta) {
+      queue.push({ fact, payload, meta });
       if (draining) return;
       draining = true;
+      let steps = 0;
       try {
         while (queue.length > 0) {
+          if (++steps > MAX_BUS_DRAIN_STEPS) {
+            queue.length = 0;
+            throw new Error(
+              `[ContextBus] Cycle limit exceeded (${MAX_BUS_DRAIN_STEPS} publications drained without quiescence; last fact: '${fact}')`,
+            );
+          }
           const next = queue.shift()!;
           for (const fn of Array.from(listeners)) {
-            fn(next.fact, next.payload);
+            fn(next.fact, next.payload, next.meta);
           }
         }
       } finally {
@@ -95,6 +115,7 @@ export interface SpecTransition {
   readonly emitPubs: readonly SpecTransitionEmitPub[];
   readonly autoBind?: SpecAutoBind;
   readonly set?: readonly SpecSetAssign[];
+  readonly guard?: SpecCommandGuard;
 }
 
 export type SpecTimerDelay =
@@ -407,6 +428,8 @@ export interface InspectionEventEntry {
 
 export interface ContextInspection {
   readonly context: string;
+  readonly instanceKey: string;
+  readonly mountGeneration: number;
   readonly disposed: boolean;
   readonly snapshot: Record<string, unknown>;
   readonly activeTimers: ReadonlyArray<{
@@ -434,22 +457,57 @@ export interface FlightTraceEntry {
   readonly seq: number;
   readonly at: number;
   readonly context: string;
+  readonly sourceContext?: string;
+  readonly scope?: string;
+  readonly mountGeneration?: number;
   readonly type: string;
   readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export type StepOutcome =
+  | 'accepted_transition'
+  | 'accepted_stay'
+  | 'accepted_effect_only'
+  | 'rejected_illegal'
+  | 'ignored_stale';
+
+export interface StepMeta {
+  readonly outcome: StepOutcome;
+  readonly commitRevision: number;
+  readonly stateEpoch: number;
+  readonly dirtyViews: readonly string[];
 }
 
 export interface MachineGroup {
   readonly clock: ClockPort;
   readonly bus: ContextBus;
+  /** Stable scope path (`""` on root group; e.g. `"win-1"` or `"win-1/tab-2"` on child scopes). */
+  readonly scopeId: string;
+  /** Parent `MachineGroup` if this is a child scope created via `createScope()`, else `null`. */
+  readonly parent: MachineGroup | null;
+  /** Create a lexical child scope sharing this group's clock, atomic `batch()`, and root FIFO bus cycle guard. */
+  readonly createScope: (opts?: { readonly id?: string }) => MachineGroup;
   /** Internal registration hook called by `createContextRuntime` when `group` is passed. */
-  readonly register: (name: string, rt: RuntimeInstance) => () => void;
+  readonly register: (
+    name: string,
+    rt: RuntimeInstance,
+    opts?: { readonly instanceKey?: string },
+  ) => () => void;
   /** Internal flight-recorder hook called on every committed event across contexts in this group. */
-  readonly recordEvent: (context: string, at: number, type: string, payload: Record<string, unknown>) => void;
-  /** Look up a registered context runtime by its declared name (for acyclic cross-context `reads`). */
+  readonly recordEvent: (
+    context: string,
+    at: number,
+    type: string,
+    payload: Record<string, unknown>,
+    meta?: { readonly sourceContext?: string; readonly mountGeneration?: number; readonly scope?: string },
+  ) => void;
+  /** Look up a registered context runtime by its declared name (lexical child-shadows-parent resolution for acyclic cross-context `reads`). */
   readonly getContext: (name: string) => RuntimeInstance | undefined;
-  /** Subscribe to future context registrations in this group (supports order-independent cross-context `reads`). */
+  /** Subscribe to future context registrations visible in this scope (supports order-independent cross-context `reads`). */
   readonly onRegister: (listener: (name: string, rt: RuntimeInstance) => void) => () => void;
-  /** Memoized snapshot inspection across every live machine registered in this group (React 19 `useSyncExternalStore`-safe). */
+  /** Subscribe to context unregistrations visible in this scope (detaches disposed cross-context `reads` cleanly). */
+  readonly onUnregister: (listener: (name: string, rt: RuntimeInstance) => void) => () => void;
+  /** Memoized snapshot inspection across every live machine registered in this group/scope (React 19 `useSyncExternalStore`-safe). */
   readonly inspect: () => Record<string, ContextInspection>;
   /** Export the bounded causal flight-recorder ring buffer (default 200 events) for 1-click deterministic repro. */
   readonly exportTrace: () => readonly FlightTraceEntry[];
@@ -468,10 +526,442 @@ export interface MachineGroup {
   readonly batch: <T>(fn: () => T) => T;
   /** Internal subscriber deferral hook used by context runtimes participating in a batch. */
   readonly deferNotify: (fn: () => void) => void;
-  /** Subscribe to any committed transition across any machine in this group (DevTools / Inspector). */
+  /** Subscribe to any committed transition across any machine in this group/scope (DevTools / Inspector). */
   readonly subscribe: (listener: () => void) => () => void;
-  /** Dispose every registered machine cleanly in reverse registration order. */
+  /** Dispose every child scope and registered machine cleanly in reverse registration order. */
   readonly dispose: () => void;
+}
+
+const runtimeIdentityBinders = new WeakMap<
+  RuntimeInstance,
+  (instanceKey: string, mountGeneration: number) => void
+>();
+
+interface ScopeMemberEntry {
+  readonly logicalName: string;
+  readonly localKey: string;
+  readonly qualifiedKey: string;
+  readonly rt: RuntimeInstance;
+  readonly unsub: () => void;
+}
+
+interface ScopedBusItem {
+  readonly targetScope: ScopeNode | null;
+  readonly fact: string;
+  readonly payload: Record<string, unknown>;
+  readonly meta?: BusPublicationMeta;
+}
+
+interface RootGroupCore {
+  readonly clock: ClockPort;
+  readonly maxTrace: number;
+  readonly flightTrace: FlightTraceEntry[];
+  traceSeq: number;
+  nextMountGeneration: number;
+  nextAutoScopeId: number;
+  readonly qualifiedMembers: Map<string, { readonly entry: ScopeMemberEntry; readonly scope: ScopeNode }>;
+  rootScope: ScopeNode | null;
+  readonly runBatch: <T>(fn: () => T) => T;
+  readonly deferNotify: (fn: () => void) => void;
+  readonly publishOnScope: (
+    targetScope: ScopeNode | null,
+    fact: string,
+    payload: Record<string, unknown>,
+    meta?: BusPublicationMeta,
+  ) => void;
+  readonly recordEvent: (
+    context: string,
+    at: number,
+    type: string,
+    payload: Record<string, unknown>,
+    meta?: { readonly sourceContext?: string; readonly mountGeneration?: number; readonly scope?: string },
+  ) => void;
+}
+
+class ScopeNode {
+  readonly core: RootGroupCore;
+  readonly parent: ScopeNode | null;
+  readonly segment: string;
+  readonly scopePath: string;
+  disposed = false;
+  readonly members = new Map<string, ScopeMemberEntry>();
+  readonly children = new Map<string, ScopeNode>();
+  readonly listeners = new Set<() => void>();
+  readonly regListeners = new Set<(name: string, rt: RuntimeInstance) => void>();
+  readonly unregListeners = new Set<(name: string, rt: RuntimeInstance) => void>();
+  readonly busListeners = new Set<
+    (fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta) => void
+  >();
+  cachedInspection: Record<string, ContextInspection> | null = null;
+  readonly notifyListeners: () => void;
+  readonly onMemberChange: () => void;
+  readonly api: MachineGroup;
+
+  constructor(core: RootGroupCore, parent: ScopeNode | null, segment: string, scopePath: string) {
+    this.core = core;
+    this.parent = parent;
+    this.segment = segment;
+    this.scopePath = scopePath;
+    this.notifyListeners = () => {
+      for (const fn of this.listeners) fn();
+    };
+    this.onMemberChange = () => {
+      this.invalidateUp();
+    };
+
+    const bus: ContextBus = {
+      publish: (fact, payload, meta) => {
+        if (this.disposed) return;
+        this.core.publishOnScope(this.parent === null ? null : this, fact, payload, meta);
+      },
+      subscribe: (fn) => {
+        this.busListeners.add(fn);
+        return () => {
+          this.busListeners.delete(fn);
+        };
+      },
+    };
+
+    this.api = {
+      clock: core.clock,
+      bus,
+      scopeId: scopePath,
+      parent: parent ? parent.api : null,
+      batch: core.runBatch,
+      deferNotify: core.deferNotify,
+      createScope: (scopeOpts) => this.createChildScope(scopeOpts),
+      register: (name, rt, regOpts) => this.registerMember(name, rt, regOpts),
+      recordEvent: (context, at, type, payload, meta) => {
+        this.core.recordEvent(context, at, type, payload, {
+          ...meta,
+          ...(this.scopePath && !meta?.scope ? { scope: this.scopePath } : {}),
+        });
+      },
+      getContext: (name) => this.resolveContext(name),
+      onRegister: (listener) => {
+        this.regListeners.add(listener);
+        return () => {
+          this.regListeners.delete(listener);
+        };
+      },
+      onUnregister: (listener) => {
+        this.unregListeners.add(listener);
+        return () => {
+          this.unregListeners.delete(listener);
+        };
+      },
+      inspect: () => this.inspectSubtree(),
+      exportTrace: () => {
+        if (this.parent === null) {
+          return Object.freeze(this.core.flightTrace.slice());
+        }
+        const prefix = `${this.scopePath}/`;
+        return Object.freeze(
+          this.core.flightTrace.filter(
+            (e) =>
+              !e.scope ||
+              e.scope === this.scopePath ||
+              e.scope.startsWith(prefix) ||
+              this.scopePath.startsWith(`${e.scope}/`),
+          ),
+        );
+      },
+      clearTrace: () => {
+        if (this.parent === null) {
+          this.core.flightTrace.length = 0;
+          return;
+        }
+        const prefix = `${this.scopePath}/`;
+        let write = 0;
+        for (let i = 0; i < this.core.flightTrace.length; i += 1) {
+          const e = this.core.flightTrace[i]!;
+          if (e.scope === this.scopePath || (e.scope && e.scope.startsWith(prefix))) {
+            continue;
+          }
+          this.core.flightTrace[write++] = e;
+        }
+        this.core.flightTrace.length = write;
+      },
+      replayTrace: (trace, replayClock) => this.replayTraceInScope(trace, replayClock),
+      names: () => Array.from(this.collectEntries('').keys()),
+      size: () => this.countEntries(),
+      subscribe: (listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      },
+      dispose: () => this.disposeScope(),
+    };
+  }
+
+  private invalidateUp() {
+    let cur: ScopeNode | null = this;
+    while (cur) {
+      cur.cachedInspection = null;
+      if (!cur.disposed) {
+        this.core.deferNotify(cur.notifyListeners);
+      }
+      cur = cur.parent;
+    }
+  }
+
+  private getLocalLogicalEntry(name: string): ScopeMemberEntry | undefined {
+    const exact = this.members.get(name);
+    if (exact) return exact;
+    for (const entry of this.members.values()) {
+      if (entry.logicalName === name) return entry;
+    }
+    return undefined;
+  }
+
+  private resolveContext(name: string): RuntimeInstance | undefined {
+    const local = this.getLocalLogicalEntry(name);
+    if (local) return local.rt;
+    return this.parent ? this.parent.resolveContext(name) : undefined;
+  }
+
+  private propagateRegister(logicalName: string, rt: RuntimeInstance, isOrigin: boolean) {
+    if (this.disposed) return;
+    if (!isOrigin && this.getLocalLogicalEntry(logicalName)) {
+      // Child scope shadows this context name locally; suppress parent notification.
+      return;
+    }
+    for (const rl of Array.from(this.regListeners)) rl(logicalName, rt);
+    for (const ch of Array.from(this.children.values())) {
+      ch.propagateRegister(logicalName, rt, false);
+    }
+  }
+
+  private propagateUnregister(logicalName: string, rt: RuntimeInstance, isOrigin: boolean) {
+    if (this.disposed) return;
+    if (!isOrigin && this.getLocalLogicalEntry(logicalName)) {
+      return;
+    }
+    for (const ul of Array.from(this.unregListeners)) ul(logicalName, rt);
+    for (const ch of Array.from(this.children.values())) {
+      ch.propagateUnregister(logicalName, rt, false);
+    }
+  }
+
+  private registerMember(
+    name: string,
+    rt: RuntimeInstance,
+    regOpts?: { readonly instanceKey?: string },
+  ): () => void {
+    if (this.disposed) {
+      throw new Error(
+        `[MachineGroup] Cannot register '${name}' on disposed scope '${this.scopePath || 'root'}'`,
+      );
+    }
+    const prevLogical = this.getLocalLogicalEntry(name);
+    if (regOpts?.instanceKey !== undefined && (!regOpts.instanceKey || regOpts.instanceKey.includes('/'))) {
+      throw new Error(
+        `[MachineGroup] Invalid instanceKey '${regOpts.instanceKey}' (must be non-empty and must not contain '/')`,
+      );
+    }
+    const requestedLocal = regOpts?.instanceKey ?? name;
+    let localKey = requestedLocal;
+    let idx = 2;
+    while (this.members.has(localKey)) {
+      localKey = `${requestedLocal}#${idx++}`;
+    }
+    let qualifiedKey = this.scopePath ? `${this.scopePath}/${localKey}` : localKey;
+    let qIdx = 2;
+    while (this.core.qualifiedMembers.has(qualifiedKey)) {
+      qualifiedKey = this.scopePath
+        ? `${this.scopePath}/${requestedLocal}#${qIdx++}`
+        : `${requestedLocal}#${qIdx++}`;
+    }
+    const mountGen = ++this.core.nextMountGeneration;
+    runtimeIdentityBinders.get(rt)?.(qualifiedKey, mountGen);
+    const unsub = rt.subscribe(this.onMemberChange);
+    const entry: ScopeMemberEntry = {
+      logicalName: name,
+      localKey,
+      qualifiedKey,
+      rt,
+      unsub,
+    };
+    this.members.set(localKey, entry);
+    this.core.qualifiedMembers.set(qualifiedKey, { entry, scope: this });
+
+    const isPrimaryLogical = !prevLogical || localKey === name;
+    if (isPrimaryLogical) {
+      this.propagateRegister(name, rt, true);
+    } else if (localKey !== name) {
+      for (const rl of Array.from(this.regListeners)) rl(localKey, rt);
+    }
+    this.invalidateUp();
+
+    return () => {
+      const existing = this.members.get(localKey);
+      if (!existing || existing.rt !== rt) return;
+      const wasActiveLogical = this.getLocalLogicalEntry(name)?.rt === rt;
+      existing.unsub();
+      this.members.delete(localKey);
+      const qRec = this.core.qualifiedMembers.get(qualifiedKey);
+      if (qRec && qRec.entry.rt === rt) {
+        this.core.qualifiedMembers.delete(qualifiedKey);
+      }
+      if (!this.disposed && wasActiveLogical) {
+        const replacement = this.resolveContext(name);
+        if (replacement) {
+          this.propagateRegister(name, replacement, true);
+        } else {
+          this.propagateUnregister(name, rt, true);
+        }
+      }
+      this.invalidateUp();
+    };
+  }
+
+  private createChildScope(scopeOpts?: { readonly id?: string }): MachineGroup {
+    if (this.disposed) {
+      throw new Error(
+        `[MachineGroup] Cannot createScope() on disposed scope '${this.scopePath || 'root'}'`,
+      );
+    }
+    let segment: string;
+    if (scopeOpts?.id !== undefined) {
+      segment = scopeOpts.id;
+      if (!segment || segment.includes('/')) {
+        throw new Error(
+          `[MachineGroup] Invalid scope id '${segment}' (must be non-empty and must not contain '/')`,
+        );
+      }
+      if (this.children.has(segment)) {
+        throw new Error(
+          `[MachineGroup] Active child scope '${segment}' already exists in '${this.scopePath || 'root'}'`,
+        );
+      }
+    } else {
+      do {
+        segment = `scope#${++this.core.nextAutoScopeId}`;
+      } while (this.children.has(segment));
+    }
+    const childPath = this.scopePath ? `${this.scopePath}/${segment}` : segment;
+    const child = new ScopeNode(this.core, this, segment, childPath);
+    this.children.set(segment, child);
+    return child.api;
+  }
+
+  private collectEntries(prefix: string, out = new Map<string, RuntimeInstance>()): Map<string, RuntimeInstance> {
+    for (const [localKey, entry] of this.members.entries()) {
+      const k = prefix ? `${prefix}/${localKey}` : localKey;
+      out.set(k, entry.rt);
+    }
+    for (const [seg, child] of this.children.entries()) {
+      const nextPrefix = prefix ? `${prefix}/${seg}` : seg;
+      child.collectEntries(nextPrefix, out);
+    }
+    return out;
+  }
+
+  private countEntries(): number {
+    let total = this.members.size;
+    for (const child of this.children.values()) {
+      total += child.countEntries();
+    }
+    return total;
+  }
+
+  private inspectSubtree(): Record<string, ContextInspection> {
+    if (this.cachedInspection !== null) return this.cachedInspection;
+    const out: Record<string, ContextInspection> = {};
+    for (const [k, rt] of this.collectEntries('').entries()) {
+      out[k] = rt.inspect();
+    }
+    this.cachedInspection = Object.freeze(out);
+    return this.cachedInspection;
+  }
+
+  private isInSubtree(candidate: ScopeNode): boolean {
+    let cur: ScopeNode | null = candidate;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  private replayTraceInScope(
+    trace: readonly FlightTraceEntry[],
+    replayClock?: ClockPort & { advance(ms: number): void },
+  ): number {
+    let replayed = 0;
+    let prevAt: number | null = null;
+    for (const entry of trace) {
+      if (replayClock && prevAt !== null && entry.at > prevAt) {
+        replayClock.advance(entry.at - prevAt);
+      }
+      prevAt = entry.at;
+      // Skip internal effect/timer/cross-context events during external input replay
+      if (entry.type.includes('.') || entry.type.includes('/') || entry.type.startsWith('after:')) {
+        continue;
+      }
+      const qualified = this.core.qualifiedMembers.get(entry.context);
+      let targetRt: RuntimeInstance | undefined;
+      if (qualified && (this.parent === null || this.isInSubtree(qualified.scope))) {
+        targetRt = qualified.entry.rt;
+      } else if (this.parent !== null) {
+        targetRt = this.members.get(entry.context)?.rt;
+      }
+      if (targetRt) {
+        targetRt.dispatch(entry.type, { ...entry.payload });
+        replayed += 1;
+      }
+    }
+    return replayed;
+  }
+
+  deliverBusSubtree(fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta) {
+    if (this.disposed) return;
+    for (const fn of Array.from(this.busListeners)) {
+      fn(fact, payload, meta);
+    }
+    for (const child of Array.from(this.children.values())) {
+      child.deliverBusSubtree(fact, payload, meta);
+    }
+  }
+
+  private disposeScope() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.core.runBatch(() => {
+      // Tear down child scopes first so dependent windows cleanly dispose before parent singletons.
+      const childList = Array.from(this.children.values()).reverse();
+      this.children.clear();
+      for (const child of childList) {
+        child.disposeScope();
+      }
+      const entries = Array.from(this.members.values()).reverse();
+      this.members.clear();
+      for (const entry of entries) {
+        const qRec = this.core.qualifiedMembers.get(entry.qualifiedKey);
+        if (qRec && qRec.entry.rt === entry.rt) {
+          this.core.qualifiedMembers.delete(entry.qualifiedKey);
+        }
+      }
+      this.cachedInspection = null;
+      for (const entry of entries) {
+        entry.unsub();
+        entry.rt.dispose();
+      }
+      if (this.parent) {
+        if (this.parent.children.get(this.segment) === this) {
+          this.parent.children.delete(this.segment);
+        }
+        this.parent.invalidateUp();
+      } else {
+        this.core.flightTrace.length = 0;
+      }
+      this.listeners.clear();
+      this.regListeners.clear();
+      this.unregListeners.clear();
+      this.busListeners.clear();
+    });
+  }
 }
 
 export function createMachineGroup(opts?: {
@@ -479,21 +969,19 @@ export function createMachineGroup(opts?: {
   readonly maxTraceEvents?: number;
 }): MachineGroup {
   const clock = opts?.clock ?? realClock;
-  const rawBus = createContextBus();
   const maxTrace = opts?.maxTraceEvents ?? 0;
-  const members = new Map<string, { rt: RuntimeInstance; unsub: () => void }>();
-  const listeners = new Set<() => void>();
-  const regListeners = new Set<(name: string, rt: RuntimeInstance) => void>();
-  const flightTrace: FlightTraceEntry[] = [];
-  let traceSeq = 0;
-  let cachedInspection: Record<string, ContextInspection> | null = null;
   let batchDepth = 0;
   const deferredNotifiers = new Set<() => void>();
   const flushDeferred = () => {
     while (deferredNotifiers.size > 0) {
       const toRun = Array.from(deferredNotifiers);
       deferredNotifiers.clear();
-      for (const fn of toRun) fn();
+      batchDepth += 1;
+      try {
+        for (const fn of toRun) fn();
+      } finally {
+        batchDepth -= 1;
+      }
     }
   };
   const runBatch = <T>(fn: () => T): T => {
@@ -507,14 +995,6 @@ export function createMachineGroup(opts?: {
       }
     }
   };
-  const bus: ContextBus = {
-    publish(fact, payload) {
-      runBatch(() => rawBus.publish(fact, payload));
-    },
-    subscribe(fn) {
-      return rawBus.subscribe(fn);
-    },
-  };
   const deferNotify = (fn: () => void) => {
     if (batchDepth > 0) {
       deferredNotifiers.add(fn);
@@ -522,120 +1002,64 @@ export function createMachineGroup(opts?: {
     }
     fn();
   };
-  const notifyGroupListeners = () => {
-    for (const fn of listeners) fn();
-  };
-  const notify = () => {
-    cachedInspection = null;
-    deferNotify(notifyGroupListeners);
-  };
 
-  return {
+  const busQueue: ScopedBusItem[] = [];
+  let busDraining = false;
+
+  const core: RootGroupCore = {
     clock,
-    bus,
-    batch: runBatch,
+    maxTrace,
+    flightTrace: [],
+    traceSeq: 0,
+    nextMountGeneration: 0,
+    nextAutoScopeId: 0,
+    qualifiedMembers: new Map(),
+    rootScope: null,
+    runBatch,
     deferNotify,
-    register(name, rt) {
-      let key = name;
-      let idx = 2;
-      while (members.has(key)) {
-        key = `${name}#${idx++}`;
-      }
-      const unsub = rt.subscribe(notify);
-      members.set(key, { rt, unsub });
-      for (const rl of regListeners) rl(key, rt);
-      notify();
-      return () => {
-        const entry = members.get(key);
-        if (entry && entry.rt === rt) {
-          entry.unsub();
-          members.delete(key);
-          notify();
+    publishOnScope(targetScope, fact, payload, meta) {
+      runBatch(() => {
+        busQueue.push({ targetScope, fact, payload, meta });
+        if (busDraining) return;
+        busDraining = true;
+        let steps = 0;
+        try {
+          while (busQueue.length > 0) {
+            if (++steps > MAX_BUS_DRAIN_STEPS) {
+              busQueue.length = 0;
+              throw new Error(
+                `[ContextBus] Cycle limit exceeded (${MAX_BUS_DRAIN_STEPS} publications drained without quiescence; last fact: '${fact}')`,
+              );
+            }
+            const next = busQueue.shift()!;
+            const startNode = next.targetScope ?? core.rootScope;
+            startNode?.deliverBusSubtree(next.fact, next.payload, next.meta);
+          }
+        } finally {
+          busDraining = false;
         }
-      };
+      });
     },
-    recordEvent(context, at, type, payload) {
+    recordEvent(context, at, type, payload, meta) {
       if (maxTrace <= 0) return;
-      flightTrace.push({
-        seq: ++traceSeq,
+      core.flightTrace.push({
+        seq: ++core.traceSeq,
         at,
         context,
+        ...(meta?.sourceContext ? { sourceContext: meta.sourceContext } : {}),
+        ...(meta?.scope ? { scope: meta.scope } : {}),
+        ...(meta?.mountGeneration !== undefined ? { mountGeneration: meta.mountGeneration } : {}),
         type,
         payload: cloneSnapshot(payload) as Record<string, unknown>,
       });
-      if (flightTrace.length > maxTrace) {
-        flightTrace.shift();
+      if (core.flightTrace.length > maxTrace) {
+        core.flightTrace.shift();
       }
-    },
-    getContext(name) {
-      return members.get(name)?.rt;
-    },
-    onRegister(listener) {
-      regListeners.add(listener);
-      return () => {
-        regListeners.delete(listener);
-      };
-    },
-    inspect() {
-      if (cachedInspection !== null) return cachedInspection;
-      const out: Record<string, ContextInspection> = {};
-      for (const [k, { rt }] of members.entries()) {
-        out[k] = rt.inspect();
-      }
-      cachedInspection = Object.freeze(out);
-      return cachedInspection;
-    },
-    exportTrace() {
-      return Object.freeze(flightTrace.slice());
-    },
-    clearTrace() {
-      flightTrace.length = 0;
-    },
-    replayTrace(trace, replayClock) {
-      let replayed = 0;
-      let prevAt: number | null = null;
-      for (const entry of trace) {
-        if (replayClock && prevAt !== null && entry.at > prevAt) {
-          replayClock.advance(entry.at - prevAt);
-        }
-        prevAt = entry.at;
-        // Skip internal effect/timer/cross-context events during external input replay
-        if (entry.type.includes('.') || entry.type.includes('/') || entry.type.startsWith('after:')) {
-          continue;
-        }
-        const member = members.get(entry.context);
-        if (member) {
-          member.rt.dispatch(entry.type, { ...entry.payload });
-          replayed += 1;
-        }
-      }
-      return replayed;
-    },
-    names() {
-      return Array.from(members.keys());
-    },
-    size() {
-      return members.size;
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    dispose() {
-      const entries = Array.from(members.values()).reverse();
-      members.clear();
-      flightTrace.length = 0;
-      cachedInspection = null;
-      for (const { rt, unsub } of entries) {
-        unsub();
-        rt.dispose();
-      }
-      listeners.clear();
-      regListeners.clear();
     },
   };
+
+  core.rootScope = new ScopeNode(core, null, '', '');
+  return core.rootScope.api;
 }
 
 export interface RuntimeOptions {
@@ -647,8 +1071,9 @@ export interface RuntimeOptions {
   readonly initialData?: Readonly<Record<string, unknown>>;
   readonly group?: MachineGroup;
   readonly clock?: ClockPort;
+  readonly instanceKey?: string;
   readonly enforceProperties?: boolean;
-  readonly onEvent?: (ev: Record<string, unknown>, state: Record<string, unknown>) => void;
+  readonly onEvent?: (ev: Record<string, unknown>, state: Record<string, unknown>, meta: StepMeta) => void;
 }
 
 export interface RuntimeInstance {
@@ -663,6 +1088,14 @@ export interface RuntimeInstance {
   canAccept(name: string, key?: string | number): boolean;
   /** Monotonic counter incremented ONLY when a machine's discrete state path changes or a keyed instance is added/removed (NOT on in-state data updates). */
   getStateEpoch(): number;
+  /** Monotonic commit revision incremented on every committed machine transition, accepted stay, command execution, effect launch, or auto-prune. */
+  getCommitRevision(): number;
+  /** Outcome metadata from the most recent processed event on this runtime (mirrors Rust `StepResult`). */
+  getLastStep(): StepMeta | null;
+  /** Stable registered instance key (distinct across multiple instances of the same context in one `MachineGroup`). */
+  readonly instanceKey: string;
+  /** Monotonic mount generation assigned on group registration (never reused across remounts). */
+  readonly mountGeneration: number;
   evalView(name: string, params?: unknown): unknown;
   inspect(): ContextInspection;
   propertyStats(): Record<string, number>;
@@ -714,10 +1147,34 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   let disposed = false;
   let seq = 0;
+  let pubSeq = 0;
   let stateEpoch = 0;
+  let commitRevision = 1;
+  let lastStep: StepMeta | null = null;
+  let boundInstanceKey = opts.instanceKey ?? spec.name;
+  let mountGeneration = 1;
   let nextActivationId = 1;
   let nextLaunchId = 1;
   let nextHandleId = 1;
+  let pendingPublications: Array<{
+    fact: string;
+    payload: Record<string, unknown>;
+    meta: BusPublicationMeta;
+  }> | null = null;
+
+  const emitBusFact = (fact: string, payload: Record<string, unknown>) => {
+    const meta: BusPublicationMeta = Object.freeze({
+      sourceContext: spec.name,
+      sourceInstance: boundInstanceKey,
+      mountGeneration,
+      seq: ++pubSeq,
+    });
+    if (pendingPublications !== null) {
+      pendingPublications.push({ fact, payload, meta });
+    } else {
+      bus.publish(fact, payload, meta);
+    }
+  };
 
   const machineMap = new Map<string, SpecMachine>();
   const machineHandledEvents = new Map<string, Set<string>>();
@@ -942,7 +1399,15 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       try {
         while (!disposed && queue.length > 0) {
           const item = queue.shift()!;
-          if (!isFenceValid(item.fence)) continue;
+          if (!isFenceValid(item.fence)) {
+            lastStep = Object.freeze({
+              outcome: 'ignored_stale',
+              commitRevision,
+              stateEpoch,
+              dirtyViews: Object.freeze([]),
+            });
+            continue;
+          }
           processEvent(item.type, item.payload, item.fence);
         }
       } finally {
@@ -1126,12 +1591,39 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   }
   const viewsAccessor = Object.freeze(viewsAccessorObj);
 
-  function isCommandAllowed(name: string): boolean {
-    const g = commandGuards.get(name);
+  function isGuardAllowed(g: SpecCommandGuard | undefined): boolean {
     if (!g) return true;
     const val = evalView(g.view);
     if (g.field === undefined) return Boolean(val);
     return isPlainObject(val) ? Boolean(val[g.field]) : false;
+  }
+
+  function isCommandAllowed(name: string): boolean {
+    return isGuardAllowed(commandGuards.get(name));
+  }
+
+  function isBlockedByInitialGuard(mspec: SpecMachine, type: string): boolean {
+    let sawMatch = false;
+    if (mspec.initialState) {
+      let cur: string | null | undefined = mspec.initialState;
+      while (cur) {
+        const sm: SpecState | undefined = mspec.states[cur];
+        if (sm) {
+          for (const t of sm.transitions) {
+            if (!t.events.includes(type)) continue;
+            sawMatch = true;
+            if (!t.guard || isGuardAllowed(t.guard)) return false;
+          }
+        }
+        cur = sm?.initialChild;
+      }
+    }
+    for (const t of mspec.rootTransitions) {
+      if (!t.events.includes(type)) continue;
+      sawMatch = true;
+      if (!t.guard || isGuardAllowed(t.guard)) return false;
+    }
+    return sawMatch;
   }
 
   function reconcileResources(changedMachine?: string) {
@@ -1312,15 +1804,18 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     triggerKey: string,
     evPayload: Record<string, unknown>,
     specificInst?: { machineName: string; inst: MachineInstance },
-  ) {
+  ): number {
     const matchingEffects = triggerToEffects.get(triggerKey);
-    if (!matchingEffects) return;
+    if (!matchingEffects) return 0;
+    let launched = 0;
     for (const emeta of matchingEffects) {
       if (specificInst) {
         if (emeta.inMachine && emeta.inMachine !== specificInst.machineName) continue;
         const actId = isStateActive(specificInst.inst, emeta.inState);
         if (actId === null) continue;
-        launchEffect(emeta, evPayload, specificInst.machineName, specificInst.inst, actId);
+        if (launchEffect(emeta, evPayload, specificInst.machineName, specificInst.inst, actId)) {
+          launched += 1;
+        }
         continue;
       }
       let mname = emeta.inMachine;
@@ -1342,12 +1837,16 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           const inst = mInsts.get(String(rawKey));
           if (inst) {
             const actId = isStateActive(inst, emeta.inState);
-            if (actId !== null) launchEffect(emeta, evPayload, mname, inst, actId);
+            if (actId !== null && launchEffect(emeta, evPayload, mname, inst, actId)) {
+              launched += 1;
+            }
           }
         } else {
           for (const inst of mInsts.values()) {
             const actId = isStateActive(inst, emeta.inState);
-            if (actId !== null) launchEffect(emeta, evPayload, mname, inst, actId);
+            if (actId !== null && launchEffect(emeta, evPayload, mname, inst, actId)) {
+              launched += 1;
+            }
           }
         }
       } else {
@@ -1355,9 +1854,12 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         if (!inst) continue;
         const actId = isStateActive(inst, emeta.inState);
         if (actId === null) continue;
-        launchEffect(emeta, evPayload, mname, inst, actId);
+        if (launchEffect(emeta, evPayload, mname, inst, actId)) {
+          launched += 1;
+        }
       }
     }
+    return launched;
   }
 
   function launchEffect(
@@ -1366,9 +1868,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     machineName: string,
     inst: MachineInstance,
     actId: number,
-  ) {
+  ): boolean {
     const impl = getHandler(io.effects, emeta.name);
-    if (!impl) return;
+    if (!impl) return false;
     const scopeState = emeta.inState;
     const instKey = inst.instanceKey;
     const conc = emeta.concurrency;
@@ -1404,7 +1906,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           fx.activationId === actId &&
           fx.concKey === concKey
         ) {
-          return;
+          return false;
         }
       }
     } else if (conc.kind === 'queue_by') {
@@ -1434,13 +1936,14 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           }
         });
         effectQueues.set(qKey, q);
-        return;
+        return true;
       }
       runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, qKey);
-      return;
+      return true;
     }
 
     runEffectNow(emeta, evPayload, machineName, inst, actId, scopeState, concKey, null);
+    return true;
   }
 
   function runEffectNow(
@@ -1621,7 +2124,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
             payload[mspec.eachKey] = inst.instanceKey;
           }
-          bus.publish(pub.fact, payload);
+          emitBusFact(pub.fact, payload);
         }
       }
       inst.stack.pop();
@@ -1679,7 +2182,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
           payload[mspec.eachKey] = inst.instanceKey;
         }
-        bus.publish(pub.fact, payload);
+        emitBusFact(pub.fact, payload);
       }
 
       for (const tm of smeta.timers) {
@@ -1879,7 +2382,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     payload: Record<string, unknown>,
     stamped: Record<string, unknown>,
     fence?: EventFence,
-  ): boolean {
+  ): 'transition' | 'stay' | 'rejected' {
     const mpure = pureForMachine(mspec.name);
     const data = machineData.get(mspec.name) ?? {};
     const prevProjected = projectState(inst);
@@ -1905,27 +2408,27 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         const res = parseDecision(raw, timer.targets);
         if (res && res.__target !== 'stay') {
           transitionInstance(mspec, inst, res.__target, res.fields ?? {});
-        } else {
-          if (handler) {
-            writeBackState(mspec, inst, projected);
-          } else if (res?.fields && Object.keys(res.fields).length > 0) {
-            writeBackState(mspec, inst, { ...projected, ...res.fields });
-          }
-          invalidateMachineViews(mspec.name);
-          reconcileResources(mspec.name);
+          return 'transition';
         }
-        return true;
+        if (handler) {
+          writeBackState(mspec, inst, projected);
+        } else if (res?.fields && Object.keys(res.fields).length > 0) {
+          writeBackState(mspec, inst, { ...projected, ...res.fields });
+        }
+        invalidateMachineViews(mspec.name);
+        reconcileResources(mspec.name);
+        return 'stay';
       }
-      return false;
+      return 'rejected';
     }
 
-    // 2. Bubble from leaf state up through ancestors to machine root (first match wins!)
+    // 2. Bubble from leaf state up through ancestors to machine root (first enabled match wins!)
     let matched: SpecTransition | undefined;
     let scopeKey = 'root';
     for (let i = inst.stack.length - 1; i >= 0; i--) {
       const p = inst.stack[i].path;
       const smeta = mspec.states[p];
-      const found = smeta?.transitions.find((t) => t.events.includes(type));
+      const found = smeta?.transitions.find((t) => t.events.includes(type) && isGuardAllowed(t.guard));
       if (found) {
         matched = found;
         scopeKey = p;
@@ -1933,7 +2436,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
     }
     if (!matched) {
-      matched = mspec.rootTransitions.find((t) => t.events.includes(type));
+      matched = mspec.rootTransitions.find((t) => t.events.includes(type) && isGuardAllowed(t.guard));
       scopeKey = 'root';
     }
 
@@ -1961,78 +2464,112 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         }
         invalidateMachineViews(mspec.name);
         reconcileResources(mspec.name);
-      } else {
-        const next = makeNextBuilders(matched.targets);
-        const projected = projectState(inst);
-        const raw = handler
-          ? callFn(handler, projected, stamped, next, data, kernels)
-          : applySetToDecision(
-              resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected),
-              matched.set,
-              payload,
-              prevProjected,
-              data,
-            );
-        const res = parseDecision(raw, matched.targets);
-        if (res && res.__target !== 'stay') {
-          const ep = matched.emitPubs.find((x) => x.target === res.__target);
-          transitionInstance(mspec, inst, res.__target, res.fields ?? {});
-          if (ep) {
-            const p: Record<string, unknown> = {};
-            for (const a of ep.args) {
-              p[a] = Object.prototype.hasOwnProperty.call(payload, a)
-                ? payload[a]
-                : Object.prototype.hasOwnProperty.call(prevProjected, a)
-                  ? prevProjected[a]
-                  : data[a];
-            }
-            if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
-              p[mspec.eachKey] = inst.instanceKey;
-            }
-            bus.publish(`${spec.name}/${ep.fact}`, p);
-          }
-        } else {
-          if (handler) {
-            writeBackState(mspec, inst, projected);
-          } else if (res?.fields && Object.keys(res.fields).length > 0) {
-            writeBackState(mspec, inst, { ...projected, ...res.fields });
-          }
-          invalidateMachineViews(mspec.name);
-          reconcileResources(mspec.name);
-          const ep = matched.emitPubs.find((x) => x.target === 'stay');
-          if (ep) {
-            const curProjected = projectState(inst);
-            const p: Record<string, unknown> = {};
-            for (const a of ep.args) {
-              p[a] = Object.prototype.hasOwnProperty.call(payload, a)
-                ? payload[a]
-                : Object.prototype.hasOwnProperty.call(curProjected, a)
-                  ? curProjected[a]
-                  : data[a];
-            }
-            if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
-              p[mspec.eachKey] = inst.instanceKey;
-            }
-            bus.publish(`${spec.name}/${ep.fact}`, p);
-          }
-        }
+        return 'stay';
       }
-      return true;
+      const next = makeNextBuilders(matched.targets);
+      const projected = projectState(inst);
+      const raw = handler
+        ? callFn(handler, projected, stamped, next, data, kernels)
+        : applySetToDecision(
+            resolveAutoBind(matched.autoBind, matched.targets[0], payload, prevProjected),
+            matched.set,
+            payload,
+            prevProjected,
+            data,
+          );
+      const res = parseDecision(raw, matched.targets);
+      if (res && res.__target !== 'stay') {
+        const ep = matched.emitPubs.find((x) => x.target === res.__target);
+        transitionInstance(mspec, inst, res.__target, res.fields ?? {});
+        if (ep) {
+          const p: Record<string, unknown> = {};
+          for (const a of ep.args) {
+            p[a] = Object.prototype.hasOwnProperty.call(payload, a)
+              ? payload[a]
+              : Object.prototype.hasOwnProperty.call(prevProjected, a)
+                ? prevProjected[a]
+                : data[a];
+          }
+          if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+            p[mspec.eachKey] = inst.instanceKey;
+          }
+          emitBusFact(`${spec.name}/${ep.fact}`, p);
+        }
+        return 'transition';
+      }
+      if (handler) {
+        writeBackState(mspec, inst, projected);
+      } else if (res?.fields && Object.keys(res.fields).length > 0) {
+        writeBackState(mspec, inst, { ...projected, ...res.fields });
+      }
+      invalidateMachineViews(mspec.name);
+      reconcileResources(mspec.name);
+      const ep = matched.emitPubs.find((x) => x.target === 'stay');
+      if (ep) {
+        const curProjected = projectState(inst);
+        const p: Record<string, unknown> = {};
+        for (const a of ep.args) {
+          p[a] = Object.prototype.hasOwnProperty.call(payload, a)
+            ? payload[a]
+            : Object.prototype.hasOwnProperty.call(curProjected, a)
+              ? curProjected[a]
+              : data[a];
+        }
+        if (mspec.eachKey && inst.instanceKey !== '__singleton__') {
+          p[mspec.eachKey] = inst.instanceKey;
+        }
+        emitBusFact(`${spec.name}/${ep.fact}`, p);
+      }
+      return 'stay';
     }
-    return false;
+    return 'rejected';
   }
 
   function processEvent(type: string, payload: Record<string, unknown>, fence?: EventFence) {
     const before = hasProperties ? propertySnapshot(type, fence) : null;
+    // When property enforcement is active, capture rollback state so an invariant failure
+    // leaves zero mutated state, data, revision, snapshot, or leaked publications.
+    const rollback = hasProperties
+      ? {
+          stateEpoch,
+          commitRevision,
+          cachedSnapshot,
+          machineData: new Map(
+            Array.from(machineData.entries()).map(([k, v]) => [k, cloneSnapshot(v) as Record<string, unknown>]),
+          ),
+          stacks: new Map(
+            Array.from(instances.entries()).map(([mName, mInsts]) => [
+              mName,
+              new Map(
+                Array.from(mInsts.entries()).map(([iKey, inst]) => [
+                  iKey,
+                  inst.stack.map((node) => ({
+                    path: node.path,
+                    activationId: node.activationId,
+                    fields: cloneSnapshot(node.fields) as Record<string, unknown>,
+                  })),
+                ]),
+              ),
+            ]),
+          ),
+        }
+      : null;
     const stamped: Record<string, unknown> = { ...payload, type, $id: `${spec.name}-${++seq}`, $at: clock.now() };
     recentEventsRing[recentEventsWrite] = { at: stamped.$at as number, type };
     recentEventsWrite = (recentEventsWrite + 1) % MAX_RECENT_EVENTS;
     if (recentEventsCount < MAX_RECENT_EVENTS) recentEventsCount += 1;
     if (opts.group) {
-      opts.group.recordEvent(spec.name, stamped.$at as number, type, payload);
+      opts.group.recordEvent(boundInstanceKey, stamped.$at as number, type, payload, {
+        sourceContext: spec.name,
+        mountGeneration,
+      });
     }
 
     const dirtyMachines = new Set<string>();
+    let commandRan = false;
+    let anyTransition = false;
+    let anyStay = false;
+    let effectsTriggered = 0;
     let dirtyKeyedKeys: Map<string, Set<string>> | null = null;
     const markKeyDirty = (mname: string, key: string) => {
       dirtyMachines.add(mname);
@@ -2046,118 +2583,205 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     };
     const getDirtyKeys = (mname: string): ReadonlySet<string> | undefined => dirtyKeyedKeys?.get(mname);
 
-    const isTimer = type.startsWith('after:');
-    if (!isTimer && commandSet.has(type)) {
-      if (isCommandAllowed(type)) {
-        const run = commandRunners.get(type);
-        if (!run) {
-          throw new Error(`[${spec.name}] Missing command handler '${type}'`);
-        }
-        callFn(run, stamped, viewsAccessor);
-      }
-      if (disposed) return;
-    }
-    const candidateMachines: readonly SpecMachine[] = isTimer
-      ? fence?.machineName
-        ? (() => {
-            const m = machineMap.get(fence.machineName);
-            return m ? [m] : [];
-          })()
-        : spec.machines
-      : (eventToMachines.get(type) ?? []);
+    const prevPendingPubs = pendingPublications;
+    const localPendingPubs: Array<{
+      fact: string;
+      payload: Record<string, unknown>;
+      meta: BusPublicationMeta;
+    }> = [];
+    pendingPublications = localPendingPubs;
 
-    for (const mspec of candidateMachines) {
-      if (fence?.machineName && fence.machineName !== mspec.name) continue;
-      const mInsts = instances.get(mspec.name)!;
-      if (mspec.eachKey) {
-        const rawKey = payload[mspec.eachKey];
-        if (typeof rawKey === 'string' || typeof rawKey === 'number') {
-          const k = String(rawKey);
-          const existing = mInsts.get(k);
-          if (!existing && !machineHandledEvents.get(mspec.name)?.has(type)) {
-            continue;
+    let after: Record<string, unknown> = cachedSnapshot;
+    const dirtyViews = new Set<string>();
+    let stepOutcome: StepOutcome = 'rejected_illegal';
+    try {
+      const isTimer = type.startsWith('after:');
+      if (!isTimer && commandSet.has(type)) {
+        if (isCommandAllowed(type)) {
+          const run = commandRunners.get(type);
+          if (!run) {
+            throw new Error(`[${spec.name}] Missing command handler '${type}'`);
           }
-          const inst = existing ?? bootstrapInstance(mspec, k);
-          if (!existing) markKeyDirty(mspec.name, k);
-          if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
-            markKeyDirty(mspec.name, k);
+          commandRan = true;
+          callFn(run, stamped, viewsAccessor);
+        }
+        if (disposed) return;
+      }
+      const candidateMachines: readonly SpecMachine[] = isTimer
+        ? fence?.machineName
+          ? (() => {
+              const m = machineMap.get(fence.machineName);
+              return m ? [m] : [];
+            })()
+          : spec.machines
+        : (eventToMachines.get(type) ?? []);
+
+      for (const mspec of candidateMachines) {
+        if (fence?.machineName && fence.machineName !== mspec.name) continue;
+        const mInsts = instances.get(mspec.name)!;
+        if (mspec.eachKey) {
+          const rawKey = payload[mspec.eachKey];
+          if (typeof rawKey === 'string' || typeof rawKey === 'number') {
+            const k = String(rawKey);
+            const existing = mInsts.get(k);
+            if (!existing && !machineHandledEvents.get(mspec.name)?.has(type)) {
+              continue;
+            }
+            if (!existing && !isTimer && isBlockedByInitialGuard(mspec, type)) {
+              continue;
+            }
+            const inst = existing ?? bootstrapInstance(mspec, k);
+            if (!existing) markKeyDirty(mspec.name, k);
+            const res = stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+            if (res !== 'rejected') {
+              markKeyDirty(mspec.name, k);
+              if (res === 'transition') anyTransition = true;
+              else anyStay = true;
+            }
+          } else {
+            // Unkeyed broadcast event (e.g. hubClient/left) routes to all active instances!
+            for (const inst of Array.from(mInsts.values())) {
+              const res = stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+              if (res !== 'rejected') {
+                markKeyDirty(mspec.name, inst.instanceKey);
+                if (res === 'transition') anyTransition = true;
+                else anyStay = true;
+              }
+            }
           }
         } else {
-          // Unkeyed broadcast event (e.g. hubClient/left) routes to all active instances!
-          for (const inst of Array.from(mInsts.values())) {
-            if (stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
-              markKeyDirty(mspec.name, inst.instanceKey);
+          const inst = mInsts.get('__singleton__');
+          if (inst) {
+            const res = stepMachineInstance(mspec, inst, type, payload, stamped, fence);
+            if (res !== 'rejected') {
+              dirtyMachines.add(mspec.name);
+              if (res === 'transition') anyTransition = true;
+              else anyStay = true;
             }
           }
         }
-      } else {
-        const inst = mInsts.get('__singleton__');
-        if (inst && stepMachineInstance(mspec, inst, type, payload, stamped, fence)) {
-          dirtyMachines.add(mspec.name);
-        }
       }
-    }
 
-    if (!isTimer) {
-      triggerEffects(type, payload);
-    }
+      if (!isTimer) {
+        effectsTriggered = triggerEffects(type, payload);
+      }
 
-    // Auto-prune ephemeral keyed machines once an instance rests in its initial leaf state
-    // with zero active timers/effects/resources.
-    if (autoPruneMachines.length > 0) {
-      for (const { mspec, initLeaf } of autoPruneMachines) {
-        const mInsts = instances.get(mspec.name)!;
-        if (mInsts.size === 0) continue;
-        for (const [k, inst] of mInsts) {
-          const curLeaf = inst.stack[inst.stack.length - 1]?.path;
-          if (curLeaf !== initLeaf || inst.timers.length > 0) continue;
-          let hasFx = false;
-          for (const fx of activeEffects.values()) {
-            if (fx.machineName === mspec.name && fx.instanceKey === k) {
-              hasFx = true;
-              break;
+      // Auto-prune ephemeral keyed machines once an instance rests in its initial leaf state
+      // with zero active timers/effects/resources.
+      if (autoPruneMachines.length > 0) {
+        for (const { mspec, initLeaf } of autoPruneMachines) {
+          const mInsts = instances.get(mspec.name)!;
+          if (mInsts.size === 0) continue;
+          for (const [k, inst] of mInsts) {
+            const curLeaf = inst.stack[inst.stack.length - 1]?.path;
+            if (curLeaf !== initLeaf || inst.timers.length > 0) continue;
+            let hasFx = false;
+            for (const fx of activeEffects.values()) {
+              if (fx.machineName === mspec.name && fx.instanceKey === k) {
+                hasFx = true;
+                break;
+              }
             }
-          }
-          if (hasFx) continue;
-          let hasRes = false;
-          for (const r of activeResources.values()) {
-            if (r.machineName === mspec.name && r.instanceKey === k) {
-              hasRes = true;
-              break;
+            if (hasFx) continue;
+            let hasRes = false;
+            for (const r of activeResources.values()) {
+              if (r.machineName === mspec.name && r.instanceKey === k) {
+                hasRes = true;
+                break;
+              }
             }
+            if (hasRes) continue;
+            mInsts.delete(k);
+            stateEpoch += 1;
+            markKeyDirty(mspec.name, k);
           }
-          if (hasRes) continue;
-          mInsts.delete(k);
-          stateEpoch += 1;
-          markKeyDirty(mspec.name, k);
         }
       }
-    }
 
-    for (const mname of dirtyMachines) {
-      const mspec = machineMap.get(mname);
-      if (mspec) refreshMachineSnap(mspec, getDirtyKeys(mname));
-    }
-    const after = dirtyMachines.size > 0 ? assembleSnapshot() : cachedSnapshot;
-    cachedSnapshot = after;
-    cachedInspection = null;
+      for (const mname of dirtyMachines) {
+        const mspec = machineMap.get(mname);
+        if (mspec) refreshMachineSnap(mspec, getDirtyKeys(mname));
+      }
+      after = dirtyMachines.size > 0 ? assembleSnapshot() : cachedSnapshot;
 
-    const dirtyViews = new Set<string>();
-    for (const mname of dirtyMachines) {
-      const vs = machineToViews.get(mname);
-      if (vs) {
-        for (const vname of vs) {
-          viewCache.delete(vname);
-          dirtyViews.add(vname);
+      if (hasProperties && before) {
+        try {
+          checkProperties(before, after, stamped);
+        } catch (err) {
+          if (rollback) {
+            stateEpoch = rollback.stateEpoch;
+            commitRevision = rollback.commitRevision;
+            cachedSnapshot = rollback.cachedSnapshot;
+            cachedInspection = null;
+            for (const [k, v] of rollback.machineData.entries()) {
+              machineData.set(k, v);
+            }
+            for (const [mName, savedInsts] of rollback.stacks.entries()) {
+              const mInsts = instances.get(mName);
+              if (!mInsts) continue;
+              for (const [iKey, inst] of Array.from(mInsts.entries())) {
+                const savedStack = savedInsts.get(iKey);
+                if (savedStack) {
+                  inst.stack = savedStack;
+                } else {
+                  mInsts.delete(iKey);
+                }
+              }
+              const mspec = machineMap.get(mName);
+              if (mspec) refreshMachineSnap(mspec);
+            }
+            cachedSnapshot = rollback.cachedSnapshot;
+            viewCache.clear();
+          }
+          throw err;
         }
       }
+
+      if (anyTransition) {
+        stepOutcome = 'accepted_transition';
+      } else if (anyStay || commandRan) {
+        stepOutcome = 'accepted_stay';
+      } else if (effectsTriggered > 0) {
+        stepOutcome = 'accepted_effect_only';
+      } else if (dirtyMachines.size > 0) {
+        stepOutcome = 'accepted_stay';
+      }
+
+      if (dirtyMachines.size > 0 || commandRan || effectsTriggered > 0) {
+        commitRevision += 1;
+      }
+      cachedSnapshot = after;
+      cachedInspection = null;
+
+      for (const mname of dirtyMachines) {
+        const vs = machineToViews.get(mname);
+        if (vs) {
+          for (const vname of vs) {
+            viewCache.delete(vname);
+            dirtyViews.add(vname);
+          }
+        }
+      }
+    } finally {
+      pendingPublications = prevPendingPubs;
     }
 
-    if (hasProperties && before) {
-      checkProperties(before, after, stamped);
+    const stepMeta: StepMeta = Object.freeze({
+      outcome: stepOutcome,
+      commitRevision,
+      stateEpoch,
+      dirtyViews: Object.freeze(Array.from(dirtyViews)),
+    });
+    lastStep = stepMeta;
+
+    // Release bus publications ONLY after commit & property validation succeeded!
+    for (const pub of localPendingPubs) {
+      if (disposed) break;
+      bus.publish(pub.fact, pub.payload, pub.meta);
     }
+
     if (opts.onEvent) {
-      opts.onEvent(stamped, after);
+      opts.onEvent(stamped, after, stepMeta);
     }
     for (const vname of dirtyViews) {
       const esubs = eagerViewSubscribers.get(vname);
@@ -2176,7 +2800,36 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
 
   const subscribers = new Set<() => void>();
   let groupRegUnsub: (() => void) | null = null;
+  let groupUnregUnsub: (() => void) | null = null;
   const attachedCrossContexts = new Map<string, { rt: RuntimeInstance; unsubs: Array<() => void> }>();
+
+  function detachCrossContext(targetCtxName: string, targetRt?: RuntimeInstance) {
+    const depViews = crossDepToViews.get(targetCtxName);
+    if (!depViews) return;
+    const prev = attachedCrossContexts.get(targetCtxName);
+    if (!prev) return;
+    if (targetRt && prev.rt !== targetRt) return;
+    for (const u of prev.unsubs) u();
+    attachedCrossContexts.delete(targetCtxName);
+    for (const localViews of depViews.values()) {
+      for (const lv of localViews) viewCache.delete(lv);
+    }
+    if (!disposed) {
+      for (const localViews of depViews.values()) {
+        for (const lv of localViews) {
+          const esubs = eagerViewSubscribers.get(lv);
+          if (esubs) {
+            for (const fn of esubs) fn();
+          }
+          const vsubs = viewSubscribers.get(lv);
+          if (vsubs) {
+            for (const fn of vsubs) scheduleNotify(fn);
+          }
+        }
+      }
+      for (const fn of subscribers) scheduleNotify(fn);
+    }
+  }
 
   function attachCrossContext(targetCtxName: string, targetRt: RuntimeInstance) {
     const depViews = crossDepToViews.get(targetCtxName);
@@ -2308,7 +2961,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
         return isCommandAllowed(name);
       }
       for (const mspec of spec.machines) {
-        if (mspec.rootTransitions.some((t) => t.events.includes(name))) {
+        if (mspec.rootTransitions.some((t) => t.events.includes(name) && isGuardAllowed(t.guard))) {
           return true;
         }
         const mInsts = instances.get(mspec.name);
@@ -2318,7 +2971,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
             const inst = mInsts.get(String(key));
             if (inst) {
               for (let i = inst.stack.length - 1; i >= 0; i--) {
-                if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                if (
+                  mspec.states[inst.stack[i].path]?.transitions.some(
+                    (t) => t.events.includes(name) && isGuardAllowed(t.guard),
+                  )
+                ) {
                   return true;
                 }
               }
@@ -2326,14 +2983,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
               let cur: string | null | undefined = mspec.initialState;
               while (cur) {
                 const sm: SpecState | undefined = mspec.states[cur];
-                if (sm?.transitions.some((t) => t.events.includes(name))) return true;
+                if (sm?.transitions.some((t) => t.events.includes(name) && isGuardAllowed(t.guard))) {
+                  return true;
+                }
                 cur = sm?.initialChild;
               }
             }
           } else {
             for (const inst of mInsts.values()) {
               for (let i = inst.stack.length - 1; i >= 0; i--) {
-                if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+                if (
+                  mspec.states[inst.stack[i].path]?.transitions.some(
+                    (t) => t.events.includes(name) && isGuardAllowed(t.guard),
+                  )
+                ) {
                   return true;
                 }
               }
@@ -2343,7 +3006,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
           const inst = mInsts.get('__singleton__');
           if (!inst) continue;
           for (let i = inst.stack.length - 1; i >= 0; i--) {
-            if (mspec.states[inst.stack[i].path]?.transitions.some((t) => t.events.includes(name))) {
+            if (
+              mspec.states[inst.stack[i].path]?.transitions.some(
+                (t) => t.events.includes(name) && isGuardAllowed(t.guard),
+              )
+            ) {
               return true;
             }
           }
@@ -2352,6 +3019,14 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       return false;
     },
     getStateEpoch: () => stateEpoch,
+    getCommitRevision: () => commitRevision,
+    getLastStep: () => lastStep,
+    get instanceKey() {
+      return boundInstanceKey;
+    },
+    get mountGeneration() {
+      return mountGeneration;
+    },
     evalView,
     inspect(): ContextInspection {
       if (cachedInspection !== null) return cachedInspection;
@@ -2394,6 +3069,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
       cachedInspection = Object.freeze({
         context: spec.name,
+        instanceKey: boundInstanceKey,
+        mountGeneration,
         disposed,
         snapshot: cachedSnapshot,
         activeTimers: timers,
@@ -2430,6 +3107,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       }
       if (pruned > 0) {
         stateEpoch += 1;
+        commitRevision += 1;
         for (const mname of dirtyMachines) {
           const mspec = machineMap.get(mname);
           if (mspec) refreshMachineSnap(mspec);
@@ -2460,6 +3138,8 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       unregisterFromGroup = null;
       groupRegUnsub?.();
       groupRegUnsub = null;
+      groupUnregUnsub?.();
+      groupUnregUnsub = null;
       for (const { unsubs } of attachedCrossContexts.values()) {
         for (const u of unsubs) u();
       }
@@ -2493,8 +3173,18 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     },
   };
 
+  runtimeIdentityBinders.set(rtInstance, (key, gen) => {
+    boundInstanceKey = key;
+    mountGeneration = gen;
+    cachedInspection = null;
+  });
+
   if (opts.group) {
-    unregisterFromGroup = opts.group.register(spec.name, rtInstance);
+    unregisterFromGroup = opts.group.register(
+      spec.name,
+      rtInstance,
+      opts.instanceKey !== undefined ? { instanceKey: opts.instanceKey } : undefined,
+    );
     if (crossDepToViews.size > 0) {
       for (const targetCtxName of crossDepToViews.keys()) {
         const existing = opts.group.getContext(targetCtxName);
@@ -2503,6 +3193,11 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
       groupRegUnsub = opts.group.onRegister((regName, regRt) => {
         if (crossDepToViews.has(regName)) {
           attachCrossContext(regName, regRt);
+        }
+      });
+      groupUnregUnsub = opts.group.onUnregister((unregName, unregRt) => {
+        if (crossDepToViews.has(unregName)) {
+          detachCrossContext(unregName, unregRt);
         }
       });
     }

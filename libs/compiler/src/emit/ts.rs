@@ -423,7 +423,7 @@ pub fn emit_ts_context(
         ", type ResourceCleanup"
     };
     out.push_str(&format!(
-        "import {{ createContextRuntime, type ClockPort, type ContextInspection, type MachineGroup{res_cleanup_imp}, type RuntimeSpec }} from '{runtime_import}';\n"
+        "import {{ createContextRuntime, type ClockPort, type ContextInspection, type MachineGroup{res_cleanup_imp}, type RuntimeSpec, type StepMeta }} from '{runtime_import}';\n"
     ));
 
     // Import shared types from `./types.gen.ts` (when workspace defines `types.machine`)
@@ -1313,6 +1313,10 @@ pub fn emit_ts_context(
     out.push_str(&format!("  readonly in: {pascal}InApi;\n"));
     out.push_str("  readonly canAccept: (event: string, key?: string | number) => boolean;\n");
     out.push_str("  readonly getStateEpoch: () => number;\n");
+    out.push_str("  readonly getCommitRevision: () => number;\n");
+    out.push_str("  readonly getLastStep: () => StepMeta | null;\n");
+    out.push_str("  readonly instanceKey: string;\n");
+    out.push_str("  readonly mountGeneration: number;\n");
     out.push_str(&format!("  readonly views: {pascal}Views;\n"));
     out.push_str("  readonly inspect: () => ContextInspection;\n");
     if has_keyed {
@@ -1392,25 +1396,25 @@ pub fn emit_ts_context(
             format!("{pascal}ViewsContract")
         };
         out.push_str(&format!(
-            "export function create{pascal}Context{generics}(opts: (\n  | {{ readonly views: {views_ty}; readonly pure?: never }}\n  | {{ readonly pure: {pure_ty}; readonly views?: never }}\n) & {{\n{kernels_field}{commands_fields}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+            "export function create{pascal}Context{generics}(opts: (\n  | {{ readonly views: {views_ty}; readonly pure?: never }}\n  | {{ readonly pure: {pure_ty}; readonly views?: never }}\n) & {{\n{kernels_field}{commands_fields}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly instanceKey?: string;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot, meta: StepMeta) => void;\n}}): {pascal}ContextHandle {{\n"
         ));
         out.push_str("  const pureImpl = opts.pure ? opts.pure : { views: opts.views };\n");
         out.push_str(&format!(
-            "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: pureImpl,\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+            "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: pureImpl,\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    instanceKey: opts.instanceKey,\n    onEvent: opts.onEvent ? (ev, st, meta) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot, meta) : undefined,\n  }});\n"
         ));
     } else if is_stateless {
         out.push_str(&format!(
-            "export function create{pascal}Context{generics}(opts: {{\n{kernels_field}{commands_fields}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+            "export function create{pascal}Context{generics}(opts: {{\n{kernels_field}{commands_fields}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly instanceKey?: string;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot, meta: StepMeta) => void;\n}}): {pascal}ContextHandle {{\n"
         ));
         out.push_str(&format!(
-            "  const rt = createContextRuntime({pascal}Spec, {{\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+            "  const rt = createContextRuntime({pascal}Spec, {{\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    instanceKey: opts.instanceKey,\n    onEvent: opts.onEvent ? (ev, st, meta) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot, meta) : undefined,\n  }});\n"
         ));
     } else {
         out.push_str(&format!(
-            "export function create{pascal}Context{generics}(opts: {{\n  readonly pure: {pure_ty};\n{commands_fields}{kernels_field}{io_and_ports}{initial_data_field}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+            "export function create{pascal}Context{generics}(opts: {{\n  readonly pure: {pure_ty};\n{commands_fields}{kernels_field}{io_and_ports}{initial_data_field}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly instanceKey?: string;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot, meta: StepMeta) => void;\n}}): {pascal}ContextHandle {{\n"
         ));
         out.push_str(&format!(
-            "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: opts.pure,\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    enforceProperties: opts.enforceProperties,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+            "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: opts.pure,\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    instanceKey: opts.instanceKey,\n    enforceProperties: opts.enforceProperties,\n    onEvent: opts.onEvent ? (ev, st, meta) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot, meta) : undefined,\n  }});\n"
         ));
     }
 
@@ -1455,7 +1459,7 @@ pub fn emit_ts_context(
         ""
     };
     out.push_str(&format!(
-        "  return {{\n    getSnapshot: () => rt.getSnapshot() as unknown as {pascal}Snapshot,\n    subscribe: (listener) => rt.subscribe(listener),\n    subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),\n    in: inApi,\n    canAccept: (event, key) => rt.canAccept(event, key),\n    getStateEpoch: () => rt.getStateEpoch(),\n    views: viewsApi,\n    inspect: () => rt.inspect(),\n{prune_line}    dispose: () => rt.dispose(),\n  }};\n}}\n"
+        "  return {{\n    getSnapshot: () => rt.getSnapshot() as unknown as {pascal}Snapshot,\n    subscribe: (listener) => rt.subscribe(listener),\n    subscribeView: (viewName, listener) => rt.subscribeView(viewName, listener),\n    in: inApi,\n    canAccept: (event, key) => rt.canAccept(event, key),\n    getStateEpoch: () => rt.getStateEpoch(),\n    getCommitRevision: () => rt.getCommitRevision(),\n    getLastStep: () => rt.getLastStep(),\n    get instanceKey() {{ return rt.instanceKey; }},\n    get mountGeneration() {{ return rt.mountGeneration; }},\n    views: viewsApi,\n    inspect: () => rt.inspect(),\n{prune_line}    dispose: () => rt.dispose(),\n  }};\n}}\n"
     ));
 
     out
@@ -2205,8 +2209,15 @@ fn emit_transition_meta(
     } else {
         emit_ts_set_field_for_targets(&t.targets, current_state, m, flat, idx_map, decl_map)
     };
+    let guard_str = match &t.when {
+        None => String::new(),
+        Some(CommandGuard { view, field: None, .. }) => format!(", guard: {{ view: '{view}' }}"),
+        Some(CommandGuard { view, field: Some(f), .. }) => {
+            format!(", guard: {{ view: '{view}', field: '{f}' }}")
+        }
+    };
     out.push_str(&format!(
-        "{indent}{{ events: [{}], targets: [{}], emitPubs: [{}]{auto_str}{set_str} }},\n",
+        "{indent}{{ events: [{}], targets: [{}], emitPubs: [{}]{auto_str}{set_str}{guard_str} }},\n",
         evs.join(", "),
         tgts.join(", "),
         emit_pubs.join(", ")

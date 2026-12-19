@@ -721,6 +721,8 @@ export interface VerifyContextOptions {
   readonly ports?: Readonly<Record<string, unknown>>;
   readonly kernels?: Readonly<Record<string, unknown>>;
   readonly commands?: object;
+  readonly group?: MachineGroup;
+  readonly crossViews?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
   readonly valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
   readonly step: (
     rng: () => number,
@@ -751,8 +753,23 @@ export async function verifyContext(
   const checkVacuity = opts.checkVacuity ?? true;
   const rng = mulberry32(seed);
   const mutRng = mulberry32(seed ^ 0x517cc1b7);
-  const clock = createFakeClock(1_000_000);
-  const group = createMachineGroup({ clock });
+  const ownsGroup = !opts.group;
+  const fakeClock = createFakeClock(1_000_000);
+  const group = opts.group ?? createMachineGroup({ clock: fakeClock });
+  const clock: ClockPort & { advance(ms: number): void } = ownsGroup
+    ? fakeClock
+    : typeof (group.clock as { advance?: unknown }).advance === 'function'
+      ? (group.clock as ClockPort & { advance(ms: number): void })
+      : {
+          now: () => group.clock.now(),
+          setTimeout: (fn, ms) => group.clock.setTimeout(fn, ms),
+          advance() {},
+        };
+  const stubs = opts.crossViews ? registerCrossViewStubs(group, opts.crossViews, rng) : [];
+  const cleanup = () => {
+    for (const s of stubs) s.dispose();
+    if (ownsGroup) group.dispose();
+  };
   const visitedStates = new Set<string>();
   const propertyChecks: Record<string, number> = {};
   const propertyMutationCatches: Record<string, number> = {};
@@ -931,6 +948,9 @@ export async function verifyContext(
 
   try {
     for (let i = 0; i < steps; i++) {
+      if (stubs.length > 0 && rng() < 0.14) {
+        stubs[Math.floor(rng() * stubs.length)].advance();
+      }
       opts.step(rng, rt, group.bus, clock);
       if (opts.kernels && i % 50 === 0) {
         verifyKernelViewDeterminism();
@@ -942,14 +962,16 @@ export async function verifyContext(
     if (opts.kernels) verifyKernelViewDeterminism();
     await Promise.resolve();
   } catch (err) {
-    group.dispose();
+    rt.dispose();
+    cleanup();
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(
       `[machine verify] FAILED '${spec.name}' (seed=${seed}, recent=[${history.join(' -> ')}]): ${msg}`,
     );
   }
 
-  group.dispose();
+  rt.dispose();
+  cleanup();
 
   if (opts.requiredStates) {
     for (const req of opts.requiredStates) {
@@ -1097,6 +1119,7 @@ function deepStructEqual(a: unknown, b: unknown, depth = 0): boolean {
 interface CrossStubController {
   readonly contextName: string;
   readonly advance: () => readonly string[];
+  readonly dispose: () => void;
 }
 
 function registerCrossViewStubs(
@@ -1126,6 +1149,8 @@ function registerCrossViewStubs(
     const snap: Record<string, unknown> = Object.freeze({});
     const inspectObj: ContextInspection = Object.freeze({
       context: ctxName,
+      instanceKey: ctxName,
+      mountGeneration: 1,
       disposed: false,
       snapshot: snap,
       activeTimers: [],
@@ -1167,6 +1192,10 @@ function registerCrossViewStubs(
       dispatch() {},
       canAccept: () => false,
       getStateEpoch: () => 0,
+      getCommitRevision: () => 1,
+      getLastStep: () => null,
+      instanceKey: ctxName,
+      mountGeneration: 1,
       evalView: (viewName) => {
         if (!currentValues.has(viewName)) {
           throw new Error(
@@ -1184,10 +1213,14 @@ function registerCrossViewStubs(
         eagerSubs.clear();
       },
     };
-    group.register(ctxName, stubRt);
+    const unreg = group.register(ctxName, stubRt);
 
     controllers.push({
       contextName: ctxName,
+      dispose() {
+        unreg();
+        stubRt.dispose();
+      },
       advance() {
         const advancedViews: string[] = [];
         group.batch(() => {
@@ -1394,6 +1427,7 @@ function verifyStatelessContext(
   } finally {
     for (const u of unsubs) u();
     rt.dispose();
+    for (const s of stubs) s.dispose();
     if (ownsGroup) group.dispose();
   }
 
@@ -1564,6 +1598,8 @@ export async function autoVerifyContext(
     requiredStates: opts.requiredStates,
     kernels: opts.kernels,
     commands: opts.commands,
+    group: opts.group,
+    crossViews: opts.crossViews,
     valueSamples: opts.valueSamples,
     io: { effects: autoEffects, resources: autoResources },
     step(rng, rt, bus, clock) {

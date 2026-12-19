@@ -7,7 +7,7 @@
 //!
 //! Safe additions (new states, transitions, timers, views, new properties, narrowed `reaches`) pass with exit 0.
 
-use crate::ast::{Context, EffectDecl, Machine, ResourceDecl, StateDecl};
+use crate::ast::{CommandGuard, Context, EffectDecl, Machine, ResourceDecl, StateDecl};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
@@ -244,7 +244,78 @@ pub fn semantic_diff(base: &Context, head: &Context) -> Vec<MachineDiffFinding> 
         }
     }
 
+    // 8. `on <ev> when <guard>` widening ratchet (removing a transition precondition guard -> WIDENING)
+    let head_machines_by_name: BTreeMap<&str, &Machine> =
+        head.machines.iter().map(|m| (m.name.as_str(), m)).collect();
+    for bm in &base.machines {
+        let Some(hm) = head_machines_by_name.get(bm.name.as_str()) else {
+            continue;
+        };
+        let mut base_guards: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut head_guards: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+        collect_transition_guards(bm, &mut base_guards);
+        collect_head_transition_guards(hm, &mut head_guards);
+        for ((scope, ev), bg) in base_guards {
+            if let Some(None) = head_guards.get(&(scope.clone(), ev.clone())) {
+                findings.push(MachineDiffFinding {
+                    severity: "WIDENING",
+                    category: "transition_guard",
+                    message: format!(
+                        "context '{}' machine '{}' removed `when {bg}` guard from transition '{ev}' in '{scope}'",
+                        head.name, bm.name
+                    ),
+                });
+            }
+        }
+    }
+
     findings
+}
+
+fn collect_transition_guards(m: &Machine, out: &mut BTreeMap<(String, String), String>) {
+    for t in &m.root_transitions {
+        if let Some(g) = &t.when {
+            for ev in &t.events {
+                out.insert(("root".into(), ev.display()), g.display());
+            }
+        }
+    }
+    fn walk(prefix: &str, states: &[StateDecl], out: &mut BTreeMap<(String, String), String>) {
+        for st in states {
+            let full = if prefix.is_empty() { st.name.clone() } else { format!("{prefix}.{}", st.name) };
+            for t in &st.transitions {
+                if let Some(g) = &t.when {
+                    for ev in &t.events {
+                        out.insert((full.clone(), ev.display()), g.display());
+                    }
+                }
+            }
+            walk(&full, &st.children, out);
+        }
+    }
+    walk("", &m.states, out);
+}
+
+fn collect_head_transition_guards(m: &Machine, out: &mut BTreeMap<(String, String), Option<String>>) {
+    for t in &m.root_transitions {
+        let g = t.when.as_ref().map(CommandGuard::display);
+        for ev in &t.events {
+            out.insert(("root".into(), ev.display()), g.clone());
+        }
+    }
+    fn walk(prefix: &str, states: &[StateDecl], out: &mut BTreeMap<(String, String), Option<String>>) {
+        for st in states {
+            let full = if prefix.is_empty() { st.name.clone() } else { format!("{prefix}.{}", st.name) };
+            for t in &st.transitions {
+                let g = t.when.as_ref().map(CommandGuard::display);
+                for ev in &t.events {
+                    out.insert((full.clone(), ev.display()), g.clone());
+                }
+            }
+            walk(&full, &st.children, out);
+        }
+    }
+    walk("", &m.states, out);
 }
 
 struct MachineMetrics {

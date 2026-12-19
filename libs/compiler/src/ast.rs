@@ -231,6 +231,7 @@ pub struct SetAssign {
 #[derive(Debug, Clone)]
 pub struct Transition {
     pub events: Vec<EventRef>,
+    pub when: Option<CommandGuard>,
     pub targets: Vec<TargetBranch>, // empty = passive in-state listener
     pub set: Vec<SetAssign>,        // passive `on ev set { ... }`
     pub span: Span,

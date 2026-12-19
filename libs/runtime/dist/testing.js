@@ -629,8 +629,25 @@ export async function verifyContext(spec, pure, opts) {
     const checkVacuity = opts.checkVacuity ?? true;
     const rng = mulberry32(seed);
     const mutRng = mulberry32(seed ^ 0x517cc1b7);
-    const clock = createFakeClock(1_000_000);
-    const group = createMachineGroup({ clock });
+    const ownsGroup = !opts.group;
+    const fakeClock = createFakeClock(1_000_000);
+    const group = opts.group ?? createMachineGroup({ clock: fakeClock });
+    const clock = ownsGroup
+        ? fakeClock
+        : typeof group.clock.advance === 'function'
+            ? group.clock
+            : {
+                now: () => group.clock.now(),
+                setTimeout: (fn, ms) => group.clock.setTimeout(fn, ms),
+                advance() { },
+            };
+    const stubs = opts.crossViews ? registerCrossViewStubs(group, opts.crossViews, rng) : [];
+    const cleanup = () => {
+        for (const s of stubs)
+            s.dispose();
+        if (ownsGroup)
+            group.dispose();
+    };
     const visitedStates = new Set();
     const propertyChecks = {};
     const propertyMutationCatches = {};
@@ -809,6 +826,9 @@ export async function verifyContext(spec, pure, opts) {
     };
     try {
         for (let i = 0; i < steps; i++) {
+            if (stubs.length > 0 && rng() < 0.14) {
+                stubs[Math.floor(rng() * stubs.length)].advance();
+            }
             opts.step(rng, rt, group.bus, clock);
             if (opts.kernels && i % 50 === 0) {
                 verifyKernelViewDeterminism();
@@ -822,11 +842,13 @@ export async function verifyContext(spec, pure, opts) {
         await Promise.resolve();
     }
     catch (err) {
-        group.dispose();
+        rt.dispose();
+        cleanup();
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(`[machine verify] FAILED '${spec.name}' (seed=${seed}, recent=[${history.join(' -> ')}]): ${msg}`);
     }
-    group.dispose();
+    rt.dispose();
+    cleanup();
     if (opts.requiredStates) {
         for (const req of opts.requiredStates) {
             if (!visitedStates.has(req)) {
@@ -985,6 +1007,8 @@ function registerCrossViewStubs(group, crossViews, rng) {
         const snap = Object.freeze({});
         const inspectObj = Object.freeze({
             context: ctxName,
+            instanceKey: ctxName,
+            mountGeneration: 1,
             disposed: false,
             snapshot: snap,
             activeTimers: [],
@@ -1026,6 +1050,10 @@ function registerCrossViewStubs(group, crossViews, rng) {
             dispatch() { },
             canAccept: () => false,
             getStateEpoch: () => 0,
+            getCommitRevision: () => 1,
+            getLastStep: () => null,
+            instanceKey: ctxName,
+            mountGeneration: 1,
             evalView: (viewName) => {
                 if (!currentValues.has(viewName)) {
                     throw new Error(`[machine verify] View '${ctxName}/${viewName}' is missing from crossViews`);
@@ -1041,9 +1069,13 @@ function registerCrossViewStubs(group, crossViews, rng) {
                 eagerSubs.clear();
             },
         };
-        group.register(ctxName, stubRt);
+        const unreg = group.register(ctxName, stubRt);
         controllers.push({
             contextName: ctxName,
+            dispose() {
+                unreg();
+                stubRt.dispose();
+            },
             advance() {
                 const advancedViews = [];
                 group.batch(() => {
@@ -1223,6 +1255,8 @@ function verifyStatelessContext(spec, pure, opts) {
         for (const u of unsubs)
             u();
         rt.dispose();
+        for (const s of stubs)
+            s.dispose();
         if (ownsGroup)
             group.dispose();
     }
@@ -1353,6 +1387,8 @@ export async function autoVerifyContext(spec, pure, opts = {}) {
         requiredStates: opts.requiredStates,
         kernels: opts.kernels,
         commands: opts.commands,
+        group: opts.group,
+        crossViews: opts.crossViews,
         valueSamples: opts.valueSamples,
         io: { effects: autoEffects, resources: autoResources },
         step(rng, rt, bus, clock) {

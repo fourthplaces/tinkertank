@@ -159,11 +159,15 @@ fn fmt_set(assigns: &[SetAssign]) -> String {
 
 fn fmt_transition(t: &Transition) -> String {
     let evs: Vec<String> = t.events.iter().map(EventRef::display).collect();
+    let when_str = match &t.when {
+        Some(g) => format!(" when {}", g.display()),
+        None => String::new(),
+    };
     if t.targets.is_empty() {
-        format!("on {} (in-state){}", evs.join(" | "), fmt_set(&t.set))
+        format!("on {}{when_str} (in-state){}", evs.join(" | "), fmt_set(&t.set))
     } else {
         let tgts: Vec<String> = t.targets.iter().map(fmt_target).collect();
-        format!("on {} ──► {}", evs.join(" | "), tgts.join(" | "))
+        format!("on {}{when_str} ──► {}", evs.join(" | "), tgts.join(" | "))
     }
 }
 

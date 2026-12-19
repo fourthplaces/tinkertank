@@ -651,36 +651,31 @@ fn check_context(
         }
     }
 
-    // Check declarative `command ... when <view>[.<boolField>]` guards
-    for cmd in &c.commands {
-        let Some(guard) = &cmd.when else {
-            continue;
-        };
+    // Check declarative `when <view>[.<boolField>]` guards on commands and machine transitions
+    let check_view_guard = |owner: &str, guard: &CommandGuard, diags: &mut Vec<Diagnostic>| {
         let Some(vdecl) = view_map.get(guard.view.as_str()) else {
             diags.push(err(
                 c,
                 guard.span,
                 format!(
-                    "command '{}' guard `when {}` references unknown view '{}'",
-                    cmd.name,
+                    "{owner} guard `when {}` references unknown view '{}'",
                     guard.display(),
                     guard.view
                 ),
             ));
-            continue;
+            return;
         };
         if !vdecl.params.is_empty() {
             diags.push(err(
                 c,
                 guard.span,
                 format!(
-                    "command '{}' guard `when {}` cannot reference parameterized view '{}'",
-                    cmd.name,
+                    "{owner} guard `when {}` cannot reference parameterized view '{}'",
                     guard.display(),
                     guard.view
                 ),
             ));
-            continue;
+            return;
         }
         match &guard.field {
             None => {
@@ -689,8 +684,7 @@ fn check_context(
                         c,
                         guard.span,
                         format!(
-                            "command '{}' guard `when {}` requires view '{}' to return `bool`",
-                            cmd.name,
+                            "{owner} guard `when {}` requires view '{}' to return `bool`",
                             guard.display(),
                             guard.view
                         ),
@@ -704,8 +698,7 @@ fn check_context(
                             c,
                             guard.span,
                             format!(
-                                "command '{}' guard `when {}` references unknown field '{field_name}' on struct '{struct_name}'",
-                                cmd.name,
+                                "{owner} guard `when {}` references unknown field '{field_name}' on struct '{struct_name}'",
                                 guard.display()
                             ),
                         )),
@@ -714,8 +707,7 @@ fn check_context(
                                 c,
                                 guard.span,
                                 format!(
-                                    "command '{}' guard `when {}` requires field '{struct_name}.{field_name}' to have type `bool`",
-                                    cmd.name,
+                                    "{owner} guard `when {}` requires field '{struct_name}.{field_name}' to have type `bool`",
                                     guard.display()
                                 ),
                             ));
@@ -726,8 +718,7 @@ fn check_context(
                         c,
                         guard.span,
                         format!(
-                            "command '{}' guard `when {}` requires view '{}' to return a declared struct (or use a private `view canX: bool`)",
-                            cmd.name,
+                            "{owner} guard `when {}` requires view '{}' to return a declared struct (or use a private `view canX: bool`)",
                             guard.display(),
                             guard.view
                         ),
@@ -737,13 +728,53 @@ fn check_context(
                     c,
                     guard.span,
                     format!(
-                        "command '{}' guard `when {}` requires view '{}' to return a declared struct (or use a private `view canX: bool`)",
-                        cmd.name,
+                        "{owner} guard `when {}` requires view '{}' to return a declared struct (or use a private `view canX: bool`)",
                         guard.display(),
                         guard.view
                     ),
                 )),
             },
+        }
+    };
+
+    for cmd in &c.commands {
+        if let Some(guard) = &cmd.when {
+            check_view_guard(&format!("command '{}'", cmd.name), guard, diags);
+        }
+    }
+
+    fn walk_transition_guards<'a>(
+        machine_name: &str,
+        prefix: &str,
+        states: &'a [StateDecl],
+        out: &mut Vec<(String, &'a CommandGuard)>,
+    ) {
+        for st in states {
+            let full = if prefix.is_empty() { st.name.clone() } else { format!("{prefix}.{}", st.name) };
+            for t in &st.transitions {
+                if let Some(g) = &t.when {
+                    let evs: Vec<String> = t.events.iter().map(EventRef::display).collect();
+                    out.push((
+                        format!("transition 'on {}' in '{machine_name}.{full}'", evs.join(" | ")),
+                        g,
+                    ));
+                }
+            }
+            walk_transition_guards(machine_name, &full, &st.children, out);
+        }
+    }
+
+    for m in &c.machines {
+        let mut tguards: Vec<(String, &CommandGuard)> = Vec::new();
+        for t in &m.root_transitions {
+            if let Some(g) = &t.when {
+                let evs: Vec<String> = t.events.iter().map(EventRef::display).collect();
+                tguards.push((format!("transition 'on {}' in '{}.root'", evs.join(" | "), m.name), g));
+            }
+        }
+        walk_transition_guards(&m.name, "", &m.states, &mut tguards);
+        for (owner, guard) in tguards {
+            check_view_guard(&owner, guard, diags);
         }
     }
 

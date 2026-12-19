@@ -3091,3 +3091,790 @@ ${fieldLines.join('\n')}
   }
 });
 
+test('Phase 1A conformance: multi-instance identity, trace replay isolation, pre-commit property rollback, and bus cycle guard', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-phase1a-'));
+
+  try {
+    const src = `
+context panelNav (layer: ui) {
+  in select(path: string)
+  in startRename(path: string)
+  in setCount(count: u64)
+  in cancelRename
+
+  pub fact selected(emitPath: string)
+
+  machine flow {
+    data {
+      emitPath: string = ""
+      count: u64 = 0
+    }
+
+    states initial browsing {
+      browsing {
+        on select -> stay emit pub selected(emitPath)
+        on startRename -> renaming
+        on setCount -> stay emit pub selected(emitPath)
+      }
+      renaming(path: string = "") {
+        on cancelRename -> browsing
+      }
+    }
+
+    property "count stays at most 10"
+  }
+
+  pub view ui: string reads flow
+}
+`;
+    const mfile = join(tmp, 'panelNav.machine');
+    writeFileSync(mfile, src, 'utf8');
+    execFileSync(bin, ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, mfile], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+    const mod = await import(pathToFileURL(join(tmp, 'panelNav.gen.ts')).href);
+
+    const makePure = () => ({
+      flow: {
+        browsing: {
+          select(_s: unknown, ev: { path: string }, next: { stay: () => unknown }, data: { emitPath: string }) {
+            data.emitPath = ev.path;
+            return next.stay();
+          },
+          startRename(_s: unknown, ev: { path: string }, next: { renaming: (f: { path: string }) => unknown }) {
+            return next.renaming({ path: ev.path });
+          },
+          setCount(
+            _s: unknown,
+            ev: { count: number },
+            next: { stay: () => unknown },
+            data: { emitPath: string; count: number },
+          ) {
+            data.count = ev.count;
+            data.emitPath = `count:${ev.count}`;
+            return next.stay();
+          },
+        },
+        renaming: {
+          cancelRename(_s: unknown, _ev: unknown, next: { browsing: () => unknown }) {
+            return next.browsing();
+          },
+        },
+        properties: {
+          'count stays at most 10'(
+            _before: unknown,
+            after: { flowData: { count: number } },
+          ) {
+            return after.flowData.count <= 10;
+          },
+        },
+      },
+      views: {
+        ui: (st: { state: string }, data: { emitPath: string; count: number }) =>
+          `${st.state}:${data.emitPath}:${data.count}`,
+      },
+    });
+
+    // 1. Two concurrent instances in one MachineGroup get distinct instanceKey, mountGeneration, bus meta, and trace identity
+    const group = createMachineGroup({ maxTraceEvents: 50 });
+    const seenPubs: Array<{ fact: string; payload: Record<string, unknown>; meta: unknown }> = [];
+    const unsubBus = group.bus.subscribe((fact, payload, meta) => {
+      seenPubs.push({ fact, payload, meta });
+    });
+
+    const a = mod.createPanelNavContext({ pure: makePure(), group, enforceProperties: true });
+    const b = mod.createPanelNavContext({ pure: makePure(), group, enforceProperties: true });
+    assert.equal(a.instanceKey, 'panelNav');
+    assert.equal(b.instanceKey, 'panelNav#2');
+    assert.ok(b.mountGeneration > a.mountGeneration, 'mountGeneration must strictly increase');
+    assert.equal(a.inspect().instanceKey, 'panelNav');
+    assert.equal(b.inspect().instanceKey, 'panelNav#2');
+
+    const revA0 = a.getCommitRevision();
+    const epochA0 = a.getStateEpoch();
+    a.in.select({ path: 'left.pc' });
+    b.in.select({ path: 'right.pc' });
+    assert.equal(a.getCommitRevision(), revA0 + 1, 'accepted stay bumps commitRevision');
+    assert.equal(a.getStateEpoch(), epochA0, 'accepted stay does NOT bump stateEpoch');
+
+    assert.equal(seenPubs.length, 2);
+    assert.equal((seenPubs[0].meta as { sourceInstance: string }).sourceInstance, 'panelNav');
+    assert.equal((seenPubs[1].meta as { sourceInstance: string }).sourceInstance, 'panelNav#2');
+    assert.equal(
+      (seenPubs[0].meta as { mountGeneration: number }).mountGeneration,
+      a.mountGeneration,
+    );
+    assert.equal(
+      (seenPubs[1].meta as { mountGeneration: number }).mountGeneration,
+      b.mountGeneration,
+    );
+
+    // Unmatched/illegal event leaves commitRevision & stateEpoch untouched
+    const revB1 = b.getCommitRevision();
+    b.in.cancelRename();
+    assert.equal(b.getCommitRevision(), revB1, 'illegal event must not bump commitRevision');
+
+    // Trace replay isolates instances accurately!
+    const trace = group.exportTrace();
+    assert.ok(trace.some((e) => e.context === 'panelNav' && e.type === 'select'));
+    assert.ok(trace.some((e) => e.context === 'panelNav#2' && e.type === 'select'));
+
+    const replayGroup = createMachineGroup();
+    const ra = mod.createPanelNavContext({ pure: makePure(), group: replayGroup });
+    const rb = mod.createPanelNavContext({ pure: makePure(), group: replayGroup });
+    replayGroup.replayTrace(trace);
+    assert.equal(ra.views.ui(), 'browsing:left.pc:0');
+    assert.equal(rb.views.ui(), 'browsing:right.pc:0');
+    replayGroup.dispose();
+
+    // 2. Pre-commit property violation rolls back state/data/revision AND emits ZERO publications!
+    const pubsBeforeVeto = seenPubs.length;
+    const revBeforeVeto = a.getCommitRevision();
+    assert.throws(
+      () => a.in.setCount({ count: 99 }),
+      /Property violated: "count stays at most 10"/,
+    );
+    assert.equal(a.getCommitRevision(), revBeforeVeto, 'commitRevision must roll back on violation');
+    assert.equal(a.views.ui(), 'browsing:left.pc:0', 'data/view must roll back on violation');
+    assert.equal(seenPubs.length, pubsBeforeVeto, 'zero publications may leak on property violation');
+
+    // 3. Disposing A and remounting assigns a strictly higher mountGeneration
+    const genA = a.mountGeneration;
+    a.dispose();
+    const a2 = mod.createPanelNavContext({ pure: makePure(), group, instanceKey: 'panelNav' });
+    assert.equal(a2.instanceKey, 'panelNav');
+    assert.ok(a2.mountGeneration > genA, 'remounted instance must receive a fresh mountGeneration');
+
+    unsubBus();
+    group.dispose();
+
+    // 4. Bus cycle guard fails loudly instead of hanging infinitely
+    const cyclicGroup = createMachineGroup();
+    cyclicGroup.bus.subscribe((fact) => {
+      if (fact === 'ping') cyclicGroup.bus.publish('pong', {});
+      else if (fact === 'pong') cyclicGroup.bus.publish('ping', {});
+    });
+    assert.throws(() => cyclicGroup.bus.publish('ping', {}), /Cycle limit exceeded/);
+    cyclicGroup.dispose();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('MachineGroup.createScope: lexical reads, shadowing, unregister fallback, scoped bus, shared batch, multi-window trace/replay, cascade dispose', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-scope-'));
+
+  try {
+    writeFileSync(
+      join(tmp, 'workspace.machine'),
+      `workspace scoped_app {\n  layers [core, ui]\n}\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'hub.machine'),
+      `
+context hub (layer: core) {
+  in setTitle(title: string)
+  in broadcast(tag: string)
+  pub fact pinged(tag: string)
+
+  machine state {
+    data {
+      title: string = "init"
+    }
+    states initial ready {
+      ready {
+        on setTitle set { title: ev.title }
+        on broadcast -> stay emit pub pinged(tag)
+      }
+    }
+  }
+
+  pub view ui: string reads state
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'shell.machine'),
+      `
+context shell (layer: ui, allow: [hub]) {
+  in setFocus(label: string)
+  in interact(tag: string)
+  pub fact interacted(tag: string)
+
+  machine state {
+    data {
+      focus: string = "none"
+      lastHubPing: string = ""
+    }
+    states initial ready {
+      ready {
+        on setFocus set { focus: ev.label }
+        on interact -> stay emit pub interacted(tag)
+        on hub/pinged set { lastHubPing: ev.tag }
+      }
+    }
+  }
+
+  pub view ui: string reads state
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'diffPanel.machine'),
+      `
+context diffPanel (layer: ui, allow: [hub, shell]) {
+  in setDraft(text: string)
+
+  machine state {
+    data {
+      draft: string = ""
+      interactions: u64 = 0
+      hubPings: u64 = 0
+    }
+    states initial ready {
+      ready {
+        on setDraft set { draft: ev.text }
+        on shell/interacted
+        on hub/pinged
+      }
+    }
+  }
+
+  pub view ui: string reads state, hub/ui, shell/ui
+}
+`,
+      'utf8',
+    );
+
+    execFileSync(
+      bin,
+      [
+        'build',
+        '--emit',
+        'ts',
+        '--runtime',
+        runtimeEntry,
+        '--out',
+        tmp,
+        join(tmp, 'workspace.machine'),
+        join(tmp, 'hub.machine'),
+        join(tmp, 'shell.machine'),
+        join(tmp, 'diffPanel.machine'),
+      ],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const hubMod = await import(pathToFileURL(join(tmp, 'hub.gen.ts')).href);
+    const shellMod = await import(pathToFileURL(join(tmp, 'shell.gen.ts')).href);
+    const diffMod = await import(pathToFileURL(join(tmp, 'diffPanel.gen.ts')).href);
+
+    const hubPure = {
+      state: { ready: { broadcast: (_s: unknown, _ev: unknown, next: { stay: () => unknown }) => next.stay() } },
+      views: { ui: (_s: unknown, d: { title: string }) => d.title },
+    };
+    const shellPure = {
+      state: { ready: { interact: (_s: unknown, _ev: unknown, next: { stay: () => unknown }) => next.stay() } },
+      views: { ui: (_s: unknown, d: { focus: string; lastHubPing: string }) => `${d.focus}[${d.lastHubPing}]` },
+    };
+    const diffPure = {
+      state: {
+        ready: {
+          'shell/interacted': (_s: unknown, _ev: unknown, d: { interactions: number }) => {
+            d.interactions += 1;
+          },
+          'hub/pinged': (_s: unknown, _ev: unknown, d: { hubPings: number }) => {
+            d.hubPings += 1;
+          },
+        },
+      },
+      views: {
+        ui: (reads: {
+          state: { data: { draft: string; interactions: number; hubPings: number } };
+          'hub/ui': string;
+          'shell/ui': string;
+        }) =>
+          `${reads['hub/ui']}|${reads['shell/ui']}|${reads.state.data.draft}|i=${reads.state.data.interactions}|p=${reads.state.data.hubPings}`,
+      },
+    };
+
+    const root = createMachineGroup({ maxTraceEvents: 100 });
+    assert.equal(root.scopeId, '');
+    assert.equal(root.parent, null);
+
+    // Invalid scope IDs & active duplicates throw loudly
+    assert.throws(() => root.createScope({ id: '' }), /Invalid scope id/);
+    assert.throws(() => root.createScope({ id: 'a/b' }), /Invalid scope id/);
+
+    const hub = hubMod.createHubContext({ pure: hubPure, group: root });
+    const win1 = root.createScope({ id: 'win-1' });
+    const win2 = root.createScope({ id: 'win-2' });
+    assert.equal(win1.scopeId, 'win-1');
+    assert.equal(win1.parent, root);
+    assert.throws(() => root.createScope({ id: 'win-1' }), /Active child scope 'win-1' already exists/);
+
+    // Window 1 registers shell THEN diffPanel; Window 2 registers diffPanel BEFORE shell (order-independent!)
+    const s1 = shellMod.createShellContext({ pure: shellPure, group: win1 });
+    const d1 = diffMod.createDiffPanelContext({ pure: diffPure, group: win1 });
+    const d2 = diffMod.createDiffPanelContext({ pure: diffPure, group: win2 });
+    const s2 = shellMod.createShellContext({ pure: shellPure, group: win2 });
+
+    assert.equal(hub.instanceKey, 'hub');
+    assert.equal(s1.instanceKey, 'win-1/shell');
+    assert.equal(d1.instanceKey, 'win-1/diffPanel');
+    assert.equal(s2.instanceKey, 'win-2/shell');
+    assert.equal(d2.instanceKey, 'win-2/diffPanel');
+    assert.equal(win1.getContext('shell')?.instanceKey, 'win-1/shell');
+    assert.equal(win2.getContext('shell')?.instanceKey, 'win-2/shell');
+    assert.equal(win1.getContext('hub')?.instanceKey, 'hub');
+    assert.equal(root.getContext('shell'), undefined);
+
+    // 1. Lexical reads isolation: Window 1 edits NEVER affect Window 2, and vice versa
+    let d1Invalidations = 0;
+    let d2Invalidations = 0;
+    d1.subscribeView('ui', () => { d1Invalidations += 1; });
+    d2.subscribeView('ui', () => { d2Invalidations += 1; });
+
+    s1.in.setFocus({ label: 'fileA.ts' });
+    s2.in.setFocus({ label: 'fileB.ts' });
+    assert.equal(d1.views.ui(), 'init|fileA.ts[]||i=0|p=0');
+    assert.equal(d2.views.ui(), 'init|fileB.ts[]||i=0|p=0');
+    assert.equal(d1Invalidations, 1);
+    assert.equal(d2Invalidations, 1);
+
+    // 2. Scoped bus isolation:
+    //    - win-1 shell/interacted reaches ONLY win-1/diffPanel (never win-2, never root)
+    //    - root hub/pinged reaches BOTH win-1 AND win-2
+    let rootSawShellInteract = false;
+    const unsubRootBus = root.bus.subscribe((fact) => {
+      if (fact === 'shell/interacted') rootSawShellInteract = true;
+    });
+    s1.in.interact({ tag: 'click-1' });
+    assert.equal(rootSawShellInteract, false, 'child scope bus facts must NOT leak upward to parent');
+    assert.equal(d1.views.ui(), 'init|fileA.ts[]||i=1|p=0');
+    assert.equal(d2.views.ui(), 'init|fileB.ts[]||i=0|p=0', 'win-1 facts must NOT leak into win-2');
+
+    hub.in.broadcast({ tag: 'sync-9' });
+    assert.equal(d1.views.ui(), 'init|fileA.ts[sync-9]||i=1|p=1');
+    assert.equal(d2.views.ui(), 'init|fileB.ts[sync-9]||i=0|p=1');
+    unsubRootBus();
+
+    // 3. Shared root atomic batch() across parent + child scope flushes ONCE per listener
+    let rootSubCalls = 0;
+    let win1SubCalls = 0;
+    let d1BatchViewCalls = 0;
+    root.subscribe(() => { rootSubCalls += 1; });
+    win1.subscribe(() => { win1SubCalls += 1; });
+    d1.subscribeView('ui', () => { d1BatchViewCalls += 1; });
+
+    root.batch(() => {
+      hub.in.setTitle({ title: 'v2' });
+      s1.in.setFocus({ label: 'fileA2.ts' });
+      d1.in.setDraft({ text: 'fix bug' });
+    });
+    assert.equal(rootSubCalls, 1, 'root inspector must flush ONCE across batched parent+child commits');
+    assert.equal(win1SubCalls, 1, 'child scope must flush ONCE across batched commits');
+    assert.equal(d1BatchViewCalls, 1, 'diamond view dependency must flush ONCE per batch');
+    assert.equal(d1.views.ui(), 'v2|fileA2.ts[sync-9]|fix bug|i=1|p=1');
+    assert.equal(d2.views.ui(), 'v2|fileB.ts[sync-9]||i=0|p=1');
+
+    // 4. Unified root inspect() & multi-window trace export + deterministic replay
+    const rootSnap = root.inspect();
+    assert.deepEqual(
+      Object.keys(rootSnap).sort(),
+      ['hub', 'win-1/diffPanel', 'win-1/shell', 'win-2/diffPanel', 'win-2/shell'],
+    );
+    assert.deepEqual(Object.keys(win1.inspect()).sort(), ['diffPanel', 'shell']);
+
+    const fullTrace = root.exportTrace();
+    const win1Trace = win1.exportTrace();
+    assert.ok(win1Trace.some((e) => e.context === 'hub'));
+    assert.ok(win1Trace.some((e) => e.context === 'win-1/shell' && e.scope === 'win-1'));
+    assert.ok(!win1Trace.some((e) => e.scope === 'win-2'), 'win-1 trace must exclude sibling win-2 events');
+
+    const replayRoot = createMachineGroup();
+    const rHub = hubMod.createHubContext({ pure: hubPure, group: replayRoot });
+    const rWin1 = replayRoot.createScope({ id: 'win-1' });
+    const rWin2 = replayRoot.createScope({ id: 'win-2' });
+    const rS1 = shellMod.createShellContext({ pure: shellPure, group: rWin1 });
+    const rD1 = diffMod.createDiffPanelContext({ pure: diffPure, group: rWin1 });
+    const rS2 = shellMod.createShellContext({ pure: shellPure, group: rWin2 });
+    const rD2 = diffMod.createDiffPanelContext({ pure: diffPure, group: rWin2 });
+    replayRoot.replayTrace(fullTrace);
+    assert.equal(rHub.views.ui(), 'v2');
+    assert.equal(rS1.views.ui(), 'fileA2.ts[sync-9]');
+    assert.equal(rD1.views.ui(), 'v2|fileA2.ts[sync-9]|fix bug|i=1|p=1');
+    assert.equal(rS2.views.ui(), 'fileB.ts[sync-9]');
+    assert.equal(rD2.views.ui(), 'v2|fileB.ts[sync-9]||i=0|p=1');
+    replayRoot.dispose();
+
+    // 5. Shadowing & unregister fallback (child shadows parent hub, then disposes and falls back cleanly!)
+    const shadowHub = hubMod.createHubContext({ pure: hubPure, group: win2 });
+    shadowHub.in.setTitle({ title: 'local-shadow' });
+    assert.equal(d2.views.ui(), 'local-shadow|fileB.ts[sync-9]||i=0|p=1', 'child hub must shadow parent hub');
+    assert.equal(d1.views.ui(), 'v2|fileA2.ts[sync-9]|fix bug|i=1|p=1', 'sibling win-1 must remain bound to parent hub');
+    shadowHub.dispose();
+    assert.equal(d2.views.ui(), 'v2|fileB.ts[sync-9]||i=0|p=1', 'disposing shadow must fall back to parent hub');
+
+    // 6. Disposing Window 1 leaves Window 2 + root intact; post-dispose register/createScope fail loudly; scope id reusable with higher mountGeneration
+    const prevGen = s1.mountGeneration;
+    win1.dispose();
+    assert.throws(() => win1.createScope({ id: 'sub' }), /disposed scope/);
+    assert.throws(() => shellMod.createShellContext({ pure: shellPure, group: win1 }), /disposed scope/);
+    assert.equal(d2.views.ui(), 'v2|fileB.ts[sync-9]||i=0|p=1', 'closing Window 1 must NEVER orphan Window 2');
+    assert.deepEqual(Object.keys(root.inspect()).sort(), ['hub', 'win-2/diffPanel', 'win-2/shell']);
+
+    const win1Reopened = root.createScope({ id: 'win-1' });
+    const s1Reopened = shellMod.createShellContext({ pure: shellPure, group: win1Reopened });
+    assert.equal(s1Reopened.instanceKey, 'win-1/shell');
+    assert.ok(s1Reopened.mountGeneration > prevGen, 'reopened scope context must get strictly higher mountGeneration');
+
+    // 7. Nested scope causal exportTrace, scoped clearTrace isolation, instanceKey '/' rejection, and unified root cycle guard
+    const tabA = win1Reopened.createScope({ id: 'tab-a' });
+    assert.equal(tabA.scopeId, 'win-1/tab-a');
+    assert.throws(
+      () => shellMod.createShellContext({ pure: shellPure, group: root, instanceKey: 'win-1/shell' }),
+      /Invalid instanceKey/,
+    );
+    const tabDiff = diffMod.createDiffPanelContext({ pure: diffPure, group: tabA });
+    s1Reopened.in.setFocus({ label: 'parent-focus' });
+    tabDiff.in.setDraft({ text: 'tab-draft' });
+    const tabTrace = tabA.exportTrace();
+    assert.ok(tabTrace.some((e) => e.context === 'hub'), 'nested scope trace must include root events');
+    assert.ok(tabTrace.some((e) => e.context === 'win-1/shell'), 'nested scope trace must include ancestor scope events');
+    assert.ok(tabTrace.some((e) => e.context === 'win-1/tab-a/diffPanel'), 'nested scope trace must include own events');
+    assert.ok(!tabTrace.some((e) => e.scope === 'win-2'), 'nested scope trace must exclude sibling window events');
+    tabA.clearTrace();
+    assert.ok(!root.exportTrace().some((e) => e.scope === 'win-1/tab-a'), 'scoped clearTrace removes own scope events');
+    assert.ok(root.exportTrace().some((e) => e.context === 'hub'), 'scoped clearTrace must NOT wipe root trace');
+    assert.ok(root.exportTrace().some((e) => e.scope === 'win-2'), 'scoped clearTrace must NOT wipe sibling window trace');
+    const nestedCycleRoot = createMachineGroup();
+    const nestedChild = nestedCycleRoot.createScope({ id: 'w' });
+    nestedChild.bus.subscribe((fact) => {
+      if (fact === 'a') nestedChild.bus.publish('b', {});
+      else if (fact === 'b') nestedChild.bus.publish('a', {});
+    });
+    assert.throws(() => nestedCycleRoot.bus.publish('a', {}), /Cycle limit exceeded/);
+    nestedCycleRoot.dispose();
+
+    // 8. Atomic child dispose (all child runtimes disposed BEFORE parent listener fires) + parent cascade dispose without spurious parent listener fire
+    const orderRoot = createMachineGroup();
+    const parentCtx = hubMod.createHubContext({ pure: hubPure, group: orderRoot });
+    const orderChild = orderRoot.createScope({ id: 'child' });
+    const childCtx = shellMod.createShellContext({ pure: shellPure, group: orderChild });
+    let childDisposedWhenParentNotified = false;
+    let parentNotifyCalls = 0;
+    orderRoot.subscribe(() => {
+      parentNotifyCalls += 1;
+      childDisposedWhenParentNotified = childCtx.inspect().disposed;
+    });
+    orderChild.dispose();
+    assert.equal(parentNotifyCalls, 1);
+    assert.equal(childDisposedWhenParentNotified, true, 'child runtime must be disposed BEFORE parent listener fires');
+    const orderChild2 = orderRoot.createScope({ id: 'child2' });
+    const childCtx2 = shellMod.createShellContext({ pure: shellPure, group: orderChild2 });
+    const callsBeforeRootDispose = parentNotifyCalls;
+    orderRoot.dispose();
+    assert.equal(childCtx2.inspect().disposed, true);
+    assert.equal(parentCtx.inspect().disposed, true);
+    assert.equal(orderRoot.size(), 0);
+    assert.equal(parentNotifyCalls, callsBeforeRootDispose, 'root.dispose() must not spuriously fire root listeners mid-teardown');
+
+    root.dispose();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('StepOutcome TS parity, transition when guards, dynamic canAccept, guarded keyed ghost suppression, and autoVerifyContext with crossViews', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-when-'));
+
+  try {
+    writeFileSync(
+      join(tmp, 'workspace.machine'),
+      `workspace guarded_app {\n  layers [core, ui]\n}\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'diffs.machine'),
+      `
+context diffs (layer: core) {
+  struct DiffsView {
+    ready: bool,
+    nodeId: string,
+  }
+
+  in setReady(ready: bool, nodeId: string)
+
+  machine state {
+    data {
+      ready: bool = false
+      nodeId: string = "n1"
+    }
+    states initial active {
+      active {
+        on setReady set { ready: ev.ready, nodeId: ev.nodeId }
+      }
+    }
+  }
+
+  pub view ui: DiffsView reads state
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'zenDiff.machine'),
+      `
+context zenDiff (layer: ui, allow: [diffs]) {
+  struct PanelUi {
+    phase: string,
+    message: string,
+    canRequest: bool,
+    canConfirm: bool,
+  }
+
+  in requestCommit
+  in setMessage(value: string)
+  in confirmCommit
+  in cancelCommit
+  in pingHost
+  in startItem(itemId: string)
+
+  machine flow {
+    data {
+      message: string = ""
+    }
+
+    states initial browsing {
+      browsing {
+        on requestCommit when ui.canRequest -> confirming
+        on notifyHost.ok | notifyHost.fail -> stay
+      }
+      confirming {
+        on setMessage set { message: ev.value }
+        on confirmCommit when ui.canConfirm -> browsing set { message: "" }
+        on cancelCommit -> browsing
+      }
+    }
+
+    property "confirming only accepts confirm when non-empty message"
+  }
+
+  machine items (each itemId: string) {
+    states initial idle {
+      idle {
+        on startItem when ui.canRequest -> active
+      }
+      active {}
+    }
+  }
+
+  effect notifyHost (in: flow.browsing, concurrency: latest) {
+    on pingHost
+    ok ()
+    fail ()
+  }
+
+  pub view ui: PanelUi reads flow, diffs/ui
+}
+`,
+      'utf8',
+    );
+
+    execFileSync(
+      bin,
+      [
+        'build',
+        '--emit',
+        'ts',
+        '--runtime',
+        runtimeEntry,
+        '--out',
+        tmp,
+        join(tmp, 'workspace.machine'),
+        join(tmp, 'diffs.machine'),
+        join(tmp, 'zenDiff.machine'),
+      ],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const diffsMod = await import(pathToFileURL(join(tmp, 'diffs.gen.ts')).href);
+    const zenDiffMod = await import(pathToFileURL(join(tmp, 'zenDiff.gen.ts')).href);
+
+    const diffsPure = {
+      state: {},
+      views: {
+        ui: (_s: unknown, d: { ready: boolean; nodeId: string }) => ({ ready: d.ready, nodeId: d.nodeId }),
+      },
+    };
+    const zenDiffPure = {
+      flow: {
+        browsing: {},
+        confirming: {},
+        properties: {
+          'confirming only accepts confirm when non-empty message'(
+            before: { flow: { state: string }; flowData: { message: string } },
+            after: { flow: { state: string }; flowData: { message: string } },
+            ev: { type: string },
+          ) {
+            if (ev.type === 'confirmCommit' && before.flow.state === 'confirming') {
+              if (before.flowData.message.trim().length === 0) {
+                return after.flow.state === 'confirming';
+              }
+              return after.flow.state === 'confirming' || after.flowData.message === '';
+            }
+            return true;
+          },
+        },
+      },
+      items: { idle: {}, active: {} },
+      views: {
+        ui: (reads: {
+          flow: { state: { state: string }; data: { message: string } };
+          'diffs/ui': { ready: boolean; nodeId: string };
+        }) => ({
+          phase: reads.flow.state.state,
+          message: reads.flow.data.message,
+          canRequest: reads['diffs/ui'].ready && reads.flow.state.state === 'browsing',
+          canConfirm:
+            reads['diffs/ui'].ready &&
+            reads.flow.state.state === 'confirming' &&
+            reads.flow.data.message.trim().length > 0,
+        }),
+      },
+    };
+
+    const root = createMachineGroup();
+    const diffs = diffsMod.createDiffsContext({ pure: diffsPure, group: root });
+    const win = root.createScope({ id: 'win-1' });
+    const seenOutcomes: Array<{ type: string; outcome: string; rev: number; epoch: number }> = [];
+    let hostPings = 0;
+    let resolveHostPing: (() => void) | null = null;
+
+    const panel = zenDiffMod.createZenDiffContext({
+      pure: zenDiffPure,
+      group: win,
+      enforceProperties: true,
+      io: {
+        effects: {
+          notifyHost: (_input: unknown, ctx: { ok: () => unknown }) => {
+            hostPings += 1;
+            return new Promise((resolve) => {
+              resolveHostPing = () => resolve(ctx.ok());
+            });
+          },
+        },
+      },
+      onEvent: (ev: { type: string }, _st: unknown, meta: { outcome: string; commitRevision: number; stateEpoch: number }) => {
+        seenOutcomes.push({ type: ev.type, outcome: meta.outcome, rev: meta.commitRevision, epoch: meta.stateEpoch });
+      },
+    });
+
+    // 1. Guard false: canAccept === false, dispatch -> rejected_illegal, commitRevision unchanged, keyed machine does NOT ghost-create!
+    assert.equal(panel.canAccept('requestCommit'), false);
+    assert.equal(panel.canAccept('startItem', 'item-1'), false);
+    const rev0 = panel.getCommitRevision();
+    panel.in.requestCommit();
+    assert.equal(panel.views.ui().phase, 'browsing');
+    assert.equal(panel.getCommitRevision(), rev0, 'guarded rejection must NOT bump commitRevision');
+    assert.equal(panel.getLastStep()?.outcome, 'rejected_illegal');
+
+    panel.in.startItem({ itemId: 'item-1' });
+    assert.deepEqual(Object.keys(panel.getSnapshot().items), [], 'blocked initial when guard must NOT create ghost keyed instance');
+    assert.equal(panel.getLastStep()?.outcome, 'rejected_illegal');
+
+    // 2. Effect-only event in browsing -> accepted_effect_only + commitRevision bumps (stateEpoch unchanged)
+    const revBeforeFx = panel.getCommitRevision();
+    const epochBeforeFx = panel.getStateEpoch();
+    panel.in.pingHost();
+    assert.equal(hostPings, 1);
+    assert.equal(panel.getLastStep()?.outcome, 'accepted_effect_only');
+    assert.equal(panel.getCommitRevision(), revBeforeFx + 1);
+    assert.equal(panel.getStateEpoch(), epochBeforeFx);
+
+    // 3. Upstream diffs/ui becomes ready -> canAccept flips to true dynamically -> accepted_transition!
+    diffs.in.setReady({ ready: true, nodeId: 'n1' });
+    assert.equal(panel.canAccept('requestCommit'), true);
+    assert.equal(panel.canAccept('startItem', 'item-1'), true);
+    panel.in.requestCommit();
+    assert.equal(panel.views.ui().phase, 'confirming');
+    assert.equal(panel.getLastStep()?.outcome, 'accepted_transition');
+
+    // Late settle of aborted browsing-scoped notifyHost does NOT disturb confirming state
+    resolveHostPing?.();
+    await Promise.resolve();
+    assert.equal(panel.views.ui().phase, 'confirming');
+
+    // 4. In confirming: confirmCommit blocked while message is empty -> rejected_illegal
+    assert.equal(panel.canAccept('confirmCommit'), false);
+    panel.in.confirmCommit();
+    assert.equal(panel.views.ui().phase, 'confirming');
+    assert.equal(panel.getLastStep()?.outcome, 'rejected_illegal');
+
+    // 5. Type message -> accepted_stay -> canAccept('confirmCommit') flips true -> accepted_transition back to browsing
+    panel.in.setMessage({ value: 'ship it' });
+    assert.equal(panel.getLastStep()?.outcome, 'accepted_stay');
+    assert.equal(panel.canAccept('confirmCommit'), true);
+    panel.in.confirmCommit();
+    assert.equal(panel.views.ui().phase, 'browsing');
+    assert.equal(panel.views.ui().message, '');
+    assert.equal(panel.getLastStep()?.outcome, 'accepted_transition');
+
+    // Verify onEvent received exact StepMeta outcomes
+    assert.ok(seenOutcomes.some((e) => e.type === 'requestCommit' && e.outcome === 'rejected_illegal'));
+    assert.ok(seenOutcomes.some((e) => e.type === 'pingHost' && e.outcome === 'accepted_effect_only'));
+    assert.ok(seenOutcomes.some((e) => e.type === 'requestCommit' && e.outcome === 'accepted_transition'));
+    assert.ok(seenOutcomes.some((e) => e.type === 'setMessage' && e.outcome === 'accepted_stay'));
+
+    root.dispose();
+
+    // 6. autoVerifyContext with crossViews stubs exercises transition `when` guards & visits guarded states!
+    const report = await autoVerifyContext(zenDiffMod.ZenDiffSpec, zenDiffPure, {
+      steps: 400,
+      seed: 42,
+      crossViews: {
+        'diffs/ui': [
+          { ready: false, nodeId: 'n1' },
+          { ready: true, nodeId: 'n1' },
+        ],
+      },
+      requiredStates: ['flow.browsing', 'flow.confirming', 'items.active'],
+    });
+    assert.ok(report.visitedStates.includes('flow.confirming'));
+    assert.ok(report.visitedStates.includes('items.active'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

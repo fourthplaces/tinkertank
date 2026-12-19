@@ -3,9 +3,15 @@ export interface ClockPort {
     setTimeout(fn: () => void, ms: number): () => void;
 }
 export declare const realClock: ClockPort;
+export interface BusPublicationMeta {
+    readonly sourceContext: string;
+    readonly sourceInstance: string;
+    readonly mountGeneration: number;
+    readonly seq: number;
+}
 export interface ContextBus {
-    publish(fact: string, payload: Record<string, unknown>): void;
-    subscribe(listener: (fact: string, payload: Record<string, unknown>) => void): () => void;
+    publish(fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta): void;
+    subscribe(listener: (fact: string, payload: Record<string, unknown>, meta?: BusPublicationMeta) => void): () => void;
 }
 export type ResourceCleanup = () => void | Promise<void>;
 export interface EffectResult {
@@ -47,6 +53,7 @@ export interface SpecTransition {
     readonly emitPubs: readonly SpecTransitionEmitPub[];
     readonly autoBind?: SpecAutoBind;
     readonly set?: readonly SpecSetAssign[];
+    readonly guard?: SpecCommandGuard;
 }
 export type SpecTimerDelay = {
     readonly kind: 'fixed';
@@ -208,6 +215,8 @@ export interface InspectionEventEntry {
 }
 export interface ContextInspection {
     readonly context: string;
+    readonly instanceKey: string;
+    readonly mountGeneration: number;
     readonly disposed: boolean;
     readonly snapshot: Record<string, unknown>;
     readonly activeTimers: ReadonlyArray<{
@@ -234,21 +243,47 @@ export interface FlightTraceEntry {
     readonly seq: number;
     readonly at: number;
     readonly context: string;
+    readonly sourceContext?: string;
+    readonly scope?: string;
+    readonly mountGeneration?: number;
     readonly type: string;
     readonly payload: Readonly<Record<string, unknown>>;
+}
+export type StepOutcome = 'accepted_transition' | 'accepted_stay' | 'accepted_effect_only' | 'rejected_illegal' | 'ignored_stale';
+export interface StepMeta {
+    readonly outcome: StepOutcome;
+    readonly commitRevision: number;
+    readonly stateEpoch: number;
+    readonly dirtyViews: readonly string[];
 }
 export interface MachineGroup {
     readonly clock: ClockPort;
     readonly bus: ContextBus;
+    /** Stable scope path (`""` on root group; e.g. `"win-1"` or `"win-1/tab-2"` on child scopes). */
+    readonly scopeId: string;
+    /** Parent `MachineGroup` if this is a child scope created via `createScope()`, else `null`. */
+    readonly parent: MachineGroup | null;
+    /** Create a lexical child scope sharing this group's clock, atomic `batch()`, and root FIFO bus cycle guard. */
+    readonly createScope: (opts?: {
+        readonly id?: string;
+    }) => MachineGroup;
     /** Internal registration hook called by `createContextRuntime` when `group` is passed. */
-    readonly register: (name: string, rt: RuntimeInstance) => () => void;
+    readonly register: (name: string, rt: RuntimeInstance, opts?: {
+        readonly instanceKey?: string;
+    }) => () => void;
     /** Internal flight-recorder hook called on every committed event across contexts in this group. */
-    readonly recordEvent: (context: string, at: number, type: string, payload: Record<string, unknown>) => void;
-    /** Look up a registered context runtime by its declared name (for acyclic cross-context `reads`). */
+    readonly recordEvent: (context: string, at: number, type: string, payload: Record<string, unknown>, meta?: {
+        readonly sourceContext?: string;
+        readonly mountGeneration?: number;
+        readonly scope?: string;
+    }) => void;
+    /** Look up a registered context runtime by its declared name (lexical child-shadows-parent resolution for acyclic cross-context `reads`). */
     readonly getContext: (name: string) => RuntimeInstance | undefined;
-    /** Subscribe to future context registrations in this group (supports order-independent cross-context `reads`). */
+    /** Subscribe to future context registrations visible in this scope (supports order-independent cross-context `reads`). */
     readonly onRegister: (listener: (name: string, rt: RuntimeInstance) => void) => () => void;
-    /** Memoized snapshot inspection across every live machine registered in this group (React 19 `useSyncExternalStore`-safe). */
+    /** Subscribe to context unregistrations visible in this scope (detaches disposed cross-context `reads` cleanly). */
+    readonly onUnregister: (listener: (name: string, rt: RuntimeInstance) => void) => () => void;
+    /** Memoized snapshot inspection across every live machine registered in this group/scope (React 19 `useSyncExternalStore`-safe). */
     readonly inspect: () => Record<string, ContextInspection>;
     /** Export the bounded causal flight-recorder ring buffer (default 200 events) for 1-click deterministic repro. */
     readonly exportTrace: () => readonly FlightTraceEntry[];
@@ -266,9 +301,9 @@ export interface MachineGroup {
     readonly batch: <T>(fn: () => T) => T;
     /** Internal subscriber deferral hook used by context runtimes participating in a batch. */
     readonly deferNotify: (fn: () => void) => void;
-    /** Subscribe to any committed transition across any machine in this group (DevTools / Inspector). */
+    /** Subscribe to any committed transition across any machine in this group/scope (DevTools / Inspector). */
     readonly subscribe: (listener: () => void) => () => void;
-    /** Dispose every registered machine cleanly in reverse registration order. */
+    /** Dispose every child scope and registered machine cleanly in reverse registration order. */
     readonly dispose: () => void;
 }
 export declare function createMachineGroup(opts?: {
@@ -284,8 +319,9 @@ export interface RuntimeOptions {
     readonly initialData?: Readonly<Record<string, unknown>>;
     readonly group?: MachineGroup;
     readonly clock?: ClockPort;
+    readonly instanceKey?: string;
     readonly enforceProperties?: boolean;
-    readonly onEvent?: (ev: Record<string, unknown>, state: Record<string, unknown>) => void;
+    readonly onEvent?: (ev: Record<string, unknown>, state: Record<string, unknown>, meta: StepMeta) => void;
 }
 export interface RuntimeInstance {
     /** Referentially-stable snapshot for React 19 `useSyncExternalStore`. */
@@ -301,6 +337,14 @@ export interface RuntimeInstance {
     canAccept(name: string, key?: string | number): boolean;
     /** Monotonic counter incremented ONLY when a machine's discrete state path changes or a keyed instance is added/removed (NOT on in-state data updates). */
     getStateEpoch(): number;
+    /** Monotonic commit revision incremented on every committed machine transition, accepted stay, command execution, effect launch, or auto-prune. */
+    getCommitRevision(): number;
+    /** Outcome metadata from the most recent processed event on this runtime (mirrors Rust `StepResult`). */
+    getLastStep(): StepMeta | null;
+    /** Stable registered instance key (distinct across multiple instances of the same context in one `MachineGroup`). */
+    readonly instanceKey: string;
+    /** Monotonic mount generation assigned on group registration (never reused across remounts). */
+    readonly mountGeneration: number;
     evalView(name: string, params?: unknown): unknown;
     inspect(): ContextInspection;
     propertyStats(): Record<string, number>;
