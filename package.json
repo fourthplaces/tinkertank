@@ -1,6 +1,6 @@
 {
   "name": "@fourthplaces/machine-runtime",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Zero-dependency runtime, React 19 hooks, and deterministic chaos-fuzzer for compiled .machine contexts",
   "type": "module",
   "license": "MIT",
