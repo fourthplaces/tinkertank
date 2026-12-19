@@ -200,6 +200,7 @@ impl Parser {
             kernels,
             types: Vec::new(),
             in_facts: Vec::new(),
+            commands: Vec::new(),
             pub_facts: Vec::new(),
             machines: Vec::new(),
             views: Vec::new(),
@@ -220,8 +221,25 @@ impl Parser {
                     "{}:{}: 'extern type' is forbidden in v0 (no opaque escape hatches); declare an explicit 'struct' or 'enum'",
                     t.span.line, t.span.col
                 ));
+            } else if self.is_kw("privileged") {
+                let pspan = self.expect_kw("privileged")?;
+                if self.is_kw("command") {
+                    ctx.commands.push(self.parse_command(true, pspan)?);
+                } else if self.is_kw("in") {
+                    ctx.in_facts.push(self.parse_in_fact(true, pspan)?);
+                } else {
+                    let t = self.peek();
+                    return Err(format!(
+                        "{}:{}: expected 'command' or 'in' after 'privileged', found {:?}",
+                        t.span.line, t.span.col, t.kind
+                    ));
+                }
+            } else if self.is_kw("command") {
+                let cspan = self.peek().span;
+                ctx.commands.push(self.parse_command(false, cspan)?);
             } else if self.is_kw("in") {
-                ctx.in_facts.push(self.parse_in_fact()?);
+                let ispan = self.peek().span;
+                ctx.in_facts.push(self.parse_in_fact(false, ispan)?);
             } else if self.is_kw("pub") {
                 let pspan = self.expect_kw("pub")?;
                 if self.eat_kw("fact") {
@@ -231,7 +249,7 @@ impl Parser {
                     } else {
                         Vec::new()
                     };
-                    ctx.pub_facts.push(FactDecl { name: fname, fields, span: fspan });
+                    ctx.pub_facts.push(FactDecl { name: fname, fields, privileged: false, span: fspan });
                 } else if self.is_kw("view") {
                     ctx.views.push(self.parse_view(true, pspan)?);
                 } else {
@@ -292,15 +310,37 @@ impl Parser {
         Ok(TypeDecl::Enum { name, variants, span })
     }
 
-    fn parse_in_fact(&mut self) -> Result<FactDecl, String> {
-        let span = self.expect_kw("in")?;
+    fn parse_in_fact(&mut self, privileged: bool, span: Span) -> Result<FactDecl, String> {
+        self.expect_kw("in")?;
         let (name, _) = self.expect_ident()?;
         let fields = if self.eat_kind(TokenKind::LParen) {
             self.parse_field_list(TokenKind::RParen)?
         } else {
             Vec::new()
         };
-        Ok(FactDecl { name, fields, span })
+        Ok(FactDecl { name, fields, privileged, span })
+    }
+
+    fn parse_command(&mut self, privileged: bool, span: Span) -> Result<CommandDecl, String> {
+        self.expect_kw("command")?;
+        let (name, _) = self.expect_ident()?;
+        let fields = if self.eat_kind(TokenKind::LParen) {
+            self.parse_field_list(TokenKind::RParen)?
+        } else {
+            Vec::new()
+        };
+        let when = if self.eat_kw("when") {
+            let (view, vspan) = self.expect_ident()?;
+            let field = if self.eat_kind(TokenKind::Dot) {
+                Some(self.expect_ident()?.0)
+            } else {
+                None
+            };
+            Some(CommandGuard { view, field, span: vspan })
+        } else {
+            None
+        };
+        Ok(CommandDecl { name, fields, privileged, when, span })
     }
 
     fn parse_machine(&mut self) -> Result<Machine, String> {

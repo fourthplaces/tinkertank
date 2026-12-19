@@ -128,6 +128,12 @@ pub fn emit_rust_context(
     all_contexts: &[Context],
     shared_types: &[TypesFile],
 ) -> Result<String, String> {
+    if ctx.is_stateless() || !ctx.commands.is_empty() {
+        return Err(format!(
+            "[emit-rust] context '{}' uses stateless projection / `command` declarations; `--emit rust` does not lower stateless command contexts yet",
+            ctx.name
+        ));
+    }
     if ctx.machines.len() > 1 {
         return Err(format!(
             "[emit-rust] context '{}' declares {} machines; `--emit rust` currently supports single-machine contexts only",

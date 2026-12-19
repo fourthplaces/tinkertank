@@ -262,7 +262,7 @@ fn ts_schema_for_type<'a>(
                     .map(|f| format!("{}: {}", f.name, ts_schema_for_type(&f.ty, type_decls, depth + 1, visiting)))
                     .collect();
                 visiting.remove(key_name);
-                format!("{{ kind: 'struct', fields: {{ {} }} }}", fs.join(", "))
+                format!("{{ kind: 'struct', name: {:?}, fields: {{ {} }} }}", key_name, fs.join(", "))
             }
             Some((&key_name, TypeDecl::Enum { variants, .. })) => {
                 if !visiting.insert(key_name) {
@@ -369,8 +369,19 @@ pub fn emit_ts_context(
 ) -> String {
     let pascal = to_pascal(&ctx.name);
     let ctx_map: BTreeMap<&str, &Context> = all_contexts.iter().map(|c| (c.name.as_str(), c)).collect();
+    let is_stateless = ctx.is_stateless();
     let has_io = !ctx.effects.is_empty() || !ctx.resources.is_empty();
     let has_keyed = ctx.machines.iter().any(|m| m.each_key.is_some());
+
+    // Unified inputs (`in` facts + `command`s) for InApi & Event union.
+    // `in` facts always route to machines; `command`s always route directly to `commands`.
+    let all_inputs: Vec<(&str, &[Field])> = ctx
+        .in_facts
+        .iter()
+        .map(|f| (f.name.as_str(), f.fields.as_slice()))
+        .chain(ctx.commands.iter().map(|c| (c.name.as_str(), c.fields.as_slice())))
+        .collect();
+    let has_commands = !ctx.commands.is_empty();
 
     // Pre-flatten every machine in this context
     let mut machine_flats: BTreeMap<&str, (Vec<FlatState<'_>>, BTreeMap<String, usize>, BTreeMap<String, &StateDecl>)> =
@@ -486,14 +497,13 @@ pub fn emit_ts_context(
 
     // 2. Public `in` API & `pub fact` payloads
     out.push_str(&format!("export interface {pascal}InApi {{\n"));
-    for f in &ctx.in_facts {
-        if f.fields.is_empty() {
-            out.push_str(&format!("  readonly {}: () => void;\n", f.name));
+    for (name, fields) in &all_inputs {
+        if fields.is_empty() {
+            out.push_str(&format!("  readonly {name}: () => void;\n"));
         } else {
             out.push_str(&format!(
-                "  readonly {}: (payload: {}) => void;\n",
-                f.name,
-                ts_payload_obj(&f.fields)
+                "  readonly {name}: (payload: {}) => void;\n",
+                ts_payload_obj(fields)
             ));
         }
     }
@@ -567,7 +577,9 @@ pub fn emit_ts_context(
         out.push_str("}\n\n");
     }
 
-    out.push_str(&format!("export interface {pascal}Stay {{\n  readonly __target: 'stay';\n}}\n\n"));
+    if !is_stateless {
+        out.push_str(&format!("export interface {pascal}Stay {{\n  readonly __target: 'stay';\n}}\n\n"));
+    }
 
     // Snapshot type (100% uniform across 1-machine and multi-machine contexts: `<machine>` + `<machine>Data`)
     out.push_str(&format!("export interface {pascal}Snapshot {{\n"));
@@ -590,8 +602,8 @@ pub fn emit_ts_context(
             event_union.push(ty);
         }
     };
-    for f in &ctx.in_facts {
-        push_ev(f.name.clone(), ts_stamped_event(&f.name, &f.fields, &[]));
+    for (name, fields) in &all_inputs {
+        push_ev((*name).to_string(), ts_stamped_event(name, fields, &[]));
     }
     for eff in &ctx.effects {
         let extra = effect_extra_keys(eff.name.as_str(), &effect_scopes, &machine_by_name);
@@ -711,10 +723,24 @@ pub fn emit_ts_context(
     // 7. RuntimeSpec metadata (full HSM tree + all orthogonal machines + keyed machines + dynamic timers)
     out.push_str(&format!("export const {pascal}Spec: RuntimeSpec = {{\n"));
     out.push_str(&format!("  name: '{}',\n", ctx.name));
-    out.push_str(&format!(
-        "  inFacts: {:?},\n",
-        ctx.in_facts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
-    ));
+    let machine_in_facts: Vec<&str> = ctx.in_facts.iter().map(|f| f.name.as_str()).collect();
+    out.push_str(&format!("  inFacts: {machine_in_facts:?},\n"));
+    if has_commands {
+        let cmd_entries: Vec<String> = ctx
+            .commands
+            .iter()
+            .map(|c| match &c.when {
+                None => format!("{{ name: '{}' }}", c.name),
+                Some(CommandGuard { view, field: None, .. }) => {
+                    format!("{{ name: '{}', guard: {{ view: '{view}' }} }}", c.name)
+                }
+                Some(CommandGuard { view, field: Some(f), .. }) => {
+                    format!("{{ name: '{}', guard: {{ view: '{view}', field: '{f}' }} }}", c.name)
+                }
+            })
+            .collect();
+        out.push_str(&format!("  commands: [{}],\n", cmd_entries.join(", ")));
+    }
     out.push_str("  machines: [\n");
     for m in &ctx.machines {
         let (flat, idx_map, decl_map) = &machine_flats[m.name.as_str()];
@@ -946,8 +972,13 @@ pub fn emit_ts_context(
                 read_specs.push(format!("{{ kind: 'local', machine: '{}', state: {st_lit} }}", r.machine));
             }
         }
+        let params_part = if v.params.is_empty() {
+            ""
+        } else {
+            ", hasParams: true"
+        };
         out.push_str(&format!(
-            "    {{ name: '{}', isPub: {}, reads: [{}] }},\n",
+            "    {{ name: '{}', isPub: {}, reads: [{}]{params_part} }},\n",
             v.name,
             v.is_pub,
             read_specs.join(", ")
@@ -978,8 +1009,10 @@ pub fn emit_ts_context(
 
     out.push_str("  schemas: {\n");
     out.push_str("    inFacts: {\n");
-    for f in &ctx.in_facts {
-        out.push_str(&format!("      '{}': {},\n", f.name, ts_fields_schema(&f.fields, &type_decls)));
+    if !is_stateless {
+        for f in &ctx.in_facts {
+            out.push_str(&format!("      '{}': {},\n", f.name, ts_fields_schema(&f.fields, &type_decls)));
+        }
     }
     out.push_str("    },\n");
     out.push_str("    crossFacts: {\n");
@@ -1054,38 +1087,21 @@ pub fn emit_ts_context(
     out.push_str("  },\n");
     out.push_str("};\n\n");
 
-    // 8. Strict zero-`any` PureContract (100% uniform: always namespaced by machine name!)
-    let kernel_param = if has_kernels { ", kernels: TKernels" } else { "" };
-    if has_kernels {
-        out.push_str(&format!(
-            "export interface {pascal}PureContract<TKernels extends {pascal}Kernels = {pascal}Kernels> {{\n"
-        ));
-    } else {
-        out.push_str(&format!("export interface {pascal}PureContract {{\n"));
-    }
-    for m in &ctx.machines {
-        let (flat, idx_map, decl_map) = &machine_flats[m.name.as_str()];
-        out.push_str(&format!("  readonly {}: {{\n", m.name));
-        emit_machine_pure_fields(
-            &pascal,
-            m,
-            flat,
-            idx_map,
-            decl_map,
-            ctx,
-            &ctx_map,
-            &effect_scopes,
-            &resource_scopes,
-            &machine_by_name,
-            kernel_param,
-            "    ",
-            &mut out,
-        );
-        out.push_str("  };\n");
+    // 8. Strict zero-`any` Commands, Views & PureContract
+    if has_commands {
+        out.push_str(&format!("export interface {pascal}CommandsContract {{\n"));
+        for cmd in &ctx.commands {
+            let ev_ty = ts_stamped_event(&cmd.name, &cmd.fields, &[]);
+            out.push_str(&format!(
+                "  readonly {}: (ev: {ev_ty}, views: {pascal}Views) => void;\n",
+                cmd.name
+            ));
+        }
+        out.push_str("}\n\n");
     }
 
-    if !ctx.views.is_empty() {
-        out.push_str("  readonly views: {\n");
+    let kernel_param = if has_kernels { ", kernels: TKernels" } else { "" };
+    let emit_views_contract_entries = |indent: &str, out: &mut String| {
         for v in &ctx.views {
             if !is_compound_view(v) {
                 let mname = v
@@ -1108,7 +1124,7 @@ pub fn emit_ts_context(
                     format!(", params: {{ {} }}", pfields.join("; "))
                 };
                 out.push_str(&format!(
-                    "    readonly {}: (state: {st_ty}, data: {pascal}{mp}Data{param_arg}{kernel_param}) => {};\n",
+                    "{indent}readonly {}: (state: {st_ty}, data: {pascal}{mp}Data{param_arg}{kernel_param}) => {};\n",
                     v.name,
                     ts_type(&v.ret_ty)
                 ));
@@ -1150,16 +1166,72 @@ pub fn emit_ts_context(
                     format!(", params: {{ {} }}", pfields.join("; "))
                 };
                 out.push_str(&format!(
-                    "    readonly {}: (reads: {{ {} }}{param_arg}{kernel_param}) => {};\n",
+                    "{indent}readonly {}: (reads: {{ {} }}{param_arg}{kernel_param}) => {};\n",
                     v.name,
                     fields.join("; "),
                     ts_type(&v.ret_ty)
                 ));
             }
         }
-        out.push_str("  };\n");
+    };
+
+    if is_stateless && !ctx.views.is_empty() {
+        if has_kernels {
+            out.push_str(&format!(
+                "export interface {pascal}ViewsContract<TKernels extends {pascal}Kernels = {pascal}Kernels> {{\n"
+            ));
+        } else {
+            out.push_str(&format!("export interface {pascal}ViewsContract {{\n"));
+        }
+        emit_views_contract_entries("  ", &mut out);
+        out.push_str("}\n\n");
     }
-    out.push_str("}\n\n");
+
+    if !is_stateless || !ctx.views.is_empty() {
+        if has_kernels {
+            out.push_str(&format!(
+                "export interface {pascal}PureContract<TKernels extends {pascal}Kernels = {pascal}Kernels> {{\n"
+            ));
+        } else {
+            out.push_str(&format!("export interface {pascal}PureContract {{\n"));
+        }
+        for m in &ctx.machines {
+            let (flat, idx_map, decl_map) = &machine_flats[m.name.as_str()];
+            out.push_str(&format!("  readonly {}: {{\n", m.name));
+            emit_machine_pure_fields(
+                &pascal,
+                m,
+                flat,
+                idx_map,
+                decl_map,
+                ctx,
+                &ctx_map,
+                &effect_scopes,
+                &resource_scopes,
+                &machine_by_name,
+                kernel_param,
+                "    ",
+                &mut out,
+            );
+            out.push_str("  };\n");
+        }
+
+        if !ctx.views.is_empty() {
+            if is_stateless {
+                let vc_ty = if has_kernels {
+                    format!("{pascal}ViewsContract<TKernels>")
+                } else {
+                    format!("{pascal}ViewsContract")
+                };
+                out.push_str(&format!("  readonly views: {vc_ty};\n"));
+            } else {
+                out.push_str("  readonly views: {\n");
+                emit_views_contract_entries("    ", &mut out);
+                out.push_str("  };\n");
+            }
+        }
+        out.push_str("}\n\n");
+    }
 
     // 9. Strict zero-`any` IoContract (omitted completely on pure contexts with zero effects/resources!)
     if has_io {
@@ -1209,13 +1281,20 @@ pub fn emit_ts_context(
     }
 
     // 10. Factories
-    if has_kernels {
+    if !is_stateless || !ctx.views.is_empty() {
+        if has_kernels {
+            out.push_str(&format!(
+                "export function define{pascal}Pure<TKernels extends {pascal}Kernels = {pascal}Kernels>(impl: {pascal}PureContract<TKernels>): {pascal}PureContract<TKernels> {{ return impl; }}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "export function define{pascal}Pure(impl: {pascal}PureContract): {pascal}PureContract {{ return impl; }}\n"
+            ));
+        }
+    }
+    if has_commands {
         out.push_str(&format!(
-            "export function define{pascal}Pure<TKernels extends {pascal}Kernels = {pascal}Kernels>(impl: {pascal}PureContract<TKernels>): {pascal}PureContract<TKernels> {{ return impl; }}\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "export function define{pascal}Pure(impl: {pascal}PureContract): {pascal}PureContract {{ return impl; }}\n"
+            "export function define{pascal}Commands(impl: {pascal}CommandsContract): {pascal}CommandsContract {{ return impl; }}\n"
         ));
     }
     if has_io {
@@ -1280,9 +1359,16 @@ pub fn emit_ts_context(
     } else {
         String::new()
     };
-    out.push_str(&format!(
-        "export function create{pascal}Context{generics}(opts: {{\n  readonly pure: {pure_ty};\n{kernels_field}{io_and_ports}{initial_data_field}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
-    ));
+    let commands_fields = if has_commands {
+        format!("  readonly commands: {pascal}CommandsContract;\n")
+    } else {
+        String::new()
+    };
+    let commands_pass = if has_commands {
+        "    commands: opts.commands,\n"
+    } else {
+        ""
+    };
     let kernels_pass = if has_kernels {
         "    kernels: opts.kernels as Readonly<Record<string, unknown>>,\n"
     } else {
@@ -1298,20 +1384,44 @@ pub fn emit_ts_context(
     } else {
         "    initialData: opts.initialData as Readonly<Record<string, unknown>> | undefined,\n".into()
     };
-    out.push_str(&format!(
-        "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: opts.pure,\n{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    enforceProperties: opts.enforceProperties,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
-    ));
+
+    if is_stateless && !ctx.views.is_empty() {
+        let views_ty = if has_kernels {
+            format!("{pascal}ViewsContract<TKernels>")
+        } else {
+            format!("{pascal}ViewsContract")
+        };
+        out.push_str(&format!(
+            "export function create{pascal}Context{generics}(opts: (\n  | {{ readonly views: {views_ty}; readonly pure?: never }}\n  | {{ readonly pure: {pure_ty}; readonly views?: never }}\n) & {{\n{kernels_field}{commands_fields}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+        ));
+        out.push_str("  const pureImpl = opts.pure ? opts.pure : { views: opts.views };\n");
+        out.push_str(&format!(
+            "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: pureImpl,\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+        ));
+    } else if is_stateless {
+        out.push_str(&format!(
+            "export function create{pascal}Context{generics}(opts: {{\n{kernels_field}{commands_fields}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+        ));
+        out.push_str(&format!(
+            "  const rt = createContextRuntime({pascal}Spec, {{\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "export function create{pascal}Context{generics}(opts: {{\n  readonly pure: {pure_ty};\n{commands_fields}{kernels_field}{io_and_ports}{initial_data_field}  readonly group?: MachineGroup;\n  readonly clock?: ClockPort;\n  readonly enforceProperties?: boolean;\n  readonly onEvent?: (ev: {pascal}Event, state: {pascal}Snapshot) => void;\n}}): {pascal}ContextHandle {{\n"
+        ));
+        out.push_str(&format!(
+            "  const rt = createContextRuntime({pascal}Spec, {{\n    pure: opts.pure,\n{commands_pass}{kernels_pass}{io_pass}{init_data_pass}    group: opts.group,\n    clock: opts.clock,\n    enforceProperties: opts.enforceProperties,\n    onEvent: opts.onEvent ? (ev, st) => opts.onEvent!(ev as unknown as {pascal}Event, st as unknown as {pascal}Snapshot) : undefined,\n  }});\n"
+        ));
+    }
 
     out.push_str(&format!("  const inApi: {pascal}InApi = Object.freeze({{\n"));
-    for f in &ctx.in_facts {
-        if f.fields.is_empty() {
-            out.push_str(&format!("    {}: () => rt.dispatch('{}'),\n", f.name, f.name));
+    for (name, fields) in &all_inputs {
+        if fields.is_empty() {
+            out.push_str(&format!("    {name}: () => rt.dispatch('{name}'),\n"));
         } else {
             out.push_str(&format!(
-                "    {}: (payload: {}) => rt.dispatch('{}', {{ ...payload }}),\n",
-                f.name,
-                ts_payload_obj(&f.fields),
-                f.name
+                "    {name}: (payload: {}) => rt.dispatch('{name}', {{ ...payload }}),\n",
+                ts_payload_obj(fields)
             ));
         }
     }

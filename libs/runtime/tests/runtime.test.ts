@@ -2407,3 +2407,687 @@ context reqopaque (layer: domain) {
   }
 });
 
+test('stateless projection & command contexts: direct sync dispatch, guards, cross-view memoization, and zero-chaos autoVerifyContext', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-stateless-'));
+
+  try {
+    const wsFile = join(tmp, 'workspace.machine');
+    const hubFile = join(tmp, 'hub.machine');
+    const composerFile = join(tmp, 'composer.machine');
+    const rolesFile = join(tmp, 'roles.machine');
+    const projFile = join(tmp, 'chatProjection.machine');
+    const routerFile = join(tmp, 'actionRouter.machine');
+
+    writeFileSync(wsFile, `workspace demo { layers [infra, domain] }\n`, 'utf8');
+    writeFileSync(
+      hubFile,
+      `
+context hub (layer: infra) {
+  struct HubUi { messages: string[], pendingMessageId: string? }
+  in sent(text: string)
+  in cancelled(expectedMessageId: string)
+  machine store {
+    data { messages: string[] = [], pendingMessageId: string? = null }
+    states initial ready {
+      ready {
+        on sent
+        on cancelled
+      }
+    }
+  }
+  pub view ui: HubUi reads store
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      composerFile,
+      `
+context composer (layer: infra) {
+  struct ComposerUi { draft: string }
+  in setDraft(text: string)
+  machine box {
+    data { draft: string = "" }
+    states initial ready {
+      ready { on setDraft set { draft: ev.text } }
+    }
+  }
+  pub view ui: ComposerUi reads box
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      rolesFile,
+      `
+context roles (layer: infra) {
+  struct RolesUi { profileId: string }
+  in setProfile(profileId: string)
+  machine picker {
+    data { profileId: string = "claude" }
+    states initial ready {
+      ready { on setProfile set { profileId: ev.profileId } }
+    }
+  }
+  pub view ui: RolesUi reads picker
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      projFile,
+      `
+context chatProjection (layer: domain, allow: [hub, composer, roles]) {
+  struct ChatPanelView {
+    messages: string[],
+    draft: string,
+    profileId: string,
+    pendingMessageId: string?,
+    canCancel: bool,
+  }
+
+  command sendMessage(text: string)
+  privileged command cancelPendingTurn(nodeId: string, threadId: string, expectedMessageId: string) when ui.canCancel
+  command selectProfile(profileId: string)
+  privileged command clearAll when canClear
+
+  view canClear: bool reads hub/ui
+  pub view ui: ChatPanelView reads hub/ui, composer/ui, roles/ui
+}
+`,
+      'utf8',
+    );
+    writeFileSync(
+      routerFile,
+      `
+context actionRouter (layer: domain) {
+  command openUrl(url: string)
+  privileged command resetAll
+}
+`,
+      'utf8',
+    );
+
+    execFileSync(
+      bin,
+      [
+        'build',
+        '--emit',
+        'ts',
+        '--runtime',
+        runtimeEntry,
+        '--out',
+        tmp,
+        wsFile,
+        hubFile,
+        composerFile,
+        rolesFile,
+        projFile,
+        routerFile,
+      ],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const hubMod = await import(pathToFileURL(join(tmp, 'hub.gen.ts')).href);
+    const composerMod = await import(pathToFileURL(join(tmp, 'composer.gen.ts')).href);
+    const rolesMod = await import(pathToFileURL(join(tmp, 'roles.gen.ts')).href);
+    const projMod = await import(pathToFileURL(join(tmp, 'chatProjection.gen.ts')).href);
+    const routerMod = await import(pathToFileURL(join(tmp, 'actionRouter.gen.ts')).href);
+
+    const clock = createFakeClock(5_000);
+    const group = createMachineGroup({ clock });
+
+    const hub = hubMod.createHubContext({
+      group,
+      pure: {
+        store: {
+          ready: {
+            sent(_s: unknown, ev: { text: string }, data: { messages: string[]; pendingMessageId: string | null }) {
+              data.messages = [...data.messages, ev.text];
+              data.pendingMessageId = `msg-${data.messages.length}`;
+            },
+            cancelled(_s: unknown, ev: { expectedMessageId: string }, data: { pendingMessageId: string | null }) {
+              if (data.pendingMessageId === ev.expectedMessageId) {
+                data.pendingMessageId = null;
+              }
+            },
+          },
+        },
+        views: {
+          ui: (_s: unknown, d: { messages: string[]; pendingMessageId: string | null }) => ({
+            messages: d.messages,
+            pendingMessageId: d.pendingMessageId,
+          }),
+        },
+      },
+    });
+    const composer = composerMod.createComposerContext({
+      group,
+      pure: {
+        box: {},
+        views: {
+          ui: (_s: unknown, d: { draft: string }) => ({ draft: d.draft }),
+        },
+      },
+    });
+    const roles = rolesMod.createRolesContext({
+      group,
+      pure: {
+        picker: {},
+        views: {
+          ui: (_s: unknown, d: { profileId: string }) => ({ profileId: d.profileId }),
+        },
+      },
+    });
+
+    const callLog: string[] = [];
+    const projViews = {
+      canClear(reads: { readonly 'hub/ui': { messages: readonly string[] } }) {
+        return reads['hub/ui'].messages.length > 0;
+      },
+      ui(reads: {
+        readonly 'hub/ui': { messages: readonly string[]; pendingMessageId: string | null };
+        readonly 'composer/ui': { draft: string };
+        readonly 'roles/ui': { profileId: string };
+      }) {
+        return {
+          messages: reads['hub/ui'].messages,
+          draft: reads['composer/ui'].draft,
+          profileId: reads['roles/ui'].profileId,
+          pendingMessageId: reads['hub/ui'].pendingMessageId,
+          canCancel: reads['hub/ui'].pendingMessageId !== null,
+        };
+      },
+    };
+
+    const proj = projMod.createChatProjectionContext({
+      group,
+      views: projViews,
+      commands: projMod.defineChatProjectionCommands({
+        sendMessage(ev: { text: string; $at: number }, views: { ui(): { profileId: string } }) {
+          callLog.push(`send:${views.ui().profileId}:${ev.text}@${ev.$at}`);
+          // Multi-context mutation inside command coalesces atomically in MachineGroup.batch!
+          hub.in.sent({ text: `[${views.ui().profileId}] ${ev.text}` });
+          composer.in.setDraft({ text: '' });
+        },
+        cancelPendingTurn(ev: { nodeId: string; threadId: string; expectedMessageId: string }) {
+          callLog.push(`cancel:${ev.nodeId}:${ev.threadId}:${ev.expectedMessageId}`);
+          hub.in.cancelled({ expectedMessageId: ev.expectedMessageId });
+        },
+        selectProfile(ev: { profileId: string }) {
+          callLog.push(`profile:${ev.profileId}`);
+          roles.in.setProfile({ profileId: ev.profileId });
+        },
+        clearAll() {
+          callLog.push('clearAll');
+        },
+      }),
+    });
+
+    // 1. Referential stability + initial declarative `when` guard contract
+    const ui0 = proj.views.ui();
+    assert.equal(proj.views.ui(), ui0, 'memoized stateless view must be referentially stable');
+    assert.equal(proj.canAccept('sendMessage'), true);
+    assert.equal(proj.canAccept('selectProfile'), true);
+    assert.equal(proj.canAccept('cancelPendingTurn'), false, '`when ui.canCancel` must disable command when false');
+    assert.equal(proj.canAccept('clearAll'), false, 'private `when canClear` view guard must disable command when false');
+
+    // Guarded command dispatch while disabled must be a safe no-op!
+    proj.in.cancelPendingTurn({ nodeId: 'n1', threadId: 't1', expectedMessageId: 'msg-1' });
+    proj.in.clearAll();
+    assert.deepEqual(callLog, [], 'declarative `when` guard returning false must not invoke handler');
+
+    // 2. Atomic batch coalescing on command -> multi-context mutation -> single view notification!
+    composer.in.setDraft({ text: 'hello world' });
+    let uiNotifications = 0;
+    const unsubUi = proj.subscribeView('ui', () => {
+      uiNotifications += 1;
+    });
+    proj.in.sendMessage({ text: 'hello world' });
+    assert.equal(uiNotifications, 1, 'multi-context updates inside command must coalesce into 1 view flush');
+    assert.deepEqual(callLog, ['send:claude:hello world@5000']);
+    const ui1 = proj.views.ui();
+    assert.deepEqual(ui1.messages, ['[claude] hello world']);
+    assert.equal(ui1.draft, '');
+    assert.equal(ui1.pendingMessageId, 'msg-1');
+    assert.equal(proj.canAccept('cancelPendingTurn'), true, '`when ui.canCancel` flips true automatically');
+    assert.equal(proj.canAccept('clearAll'), true, 'private `when canClear` flips true automatically');
+
+    // 3. Cancel & clearAll succeed now that their declarative guards are true
+    proj.in.cancelPendingTurn({ nodeId: 'n1', threadId: 't1', expectedMessageId: 'msg-1' });
+    proj.in.clearAll();
+    assert.equal(proj.views.ui().pendingMessageId, null);
+    assert.equal(proj.canAccept('cancelPendingTurn'), false);
+    assert.equal(callLog[callLog.length - 1], 'clearAll');
+
+    // 4. Command-only stateless context (zero views, plain command functions)
+    const routed: string[] = [];
+    const router = routerMod.createActionRouterContext({
+      group,
+      commands: {
+        openUrl(ev: { url: string }) {
+          routed.push(`open:${ev.url}`);
+        },
+        resetAll() {
+          routed.push('reset');
+        },
+      },
+    });
+    assert.equal(router.canAccept('openUrl'), true);
+    assert.equal(router.canAccept('resetAll'), true);
+    router.in.openUrl({ url: 'https://example.com' });
+    router.in.resetAll();
+    assert.deepEqual(routed, ['open:https://example.com', 'reset']);
+
+    // Missing command handler at runtime MUST fail fast (never silently drop user clicks!)
+    const brokenRouter = routerMod.createActionRouterContext({
+      group,
+      commands: {} as never,
+    });
+    assert.throws(
+      () => brokenRouter.in.openUrl({ url: 'https://dropped.example' }),
+      /Missing command handler 'openUrl'/,
+    );
+    brokenRouter.dispose();
+
+    // 5. Dispose disables canAccept and ignores subsequent commands
+    unsubUi();
+    proj.dispose();
+    assert.equal(proj.canAccept('sendMessage'), false);
+    proj.in.sendMessage({ text: 'after dispose' });
+    assert.equal(callLog.length, 3);
+
+    // 6. autoVerifyContext on stateless projection: fast determinism & referential stability check (zero fake-state chaos)
+    const t0 = performance.now();
+    const report = await autoVerifyContext(
+      projMod.ChatProjectionSpec,
+      projMod.defineChatProjectionPure({ views: projViews }),
+      {
+        crossViews: {
+          'hub/ui': [
+            { messages: [], pendingMessageId: null },
+            { messages: ['a'], pendingMessageId: 'msg-1' },
+          ],
+          'composer/ui': [{ draft: '' }, { draft: 'typing...' }],
+          'roles/ui': [{ profileId: 'claude' }, { profileId: 'codex' }],
+        },
+      },
+    );
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1000, `stateless autoVerifyContext took too long: ${elapsedMs.toFixed(1)}ms`);
+    assert.deepEqual(report.visitedStates, []);
+    assert.deepEqual(report.propertyMutationCatches, {});
+
+    // Missing crossView dependency when `crossViews` is supplied MUST fail closed (never silent false-green)!
+    await assert.rejects(
+      () =>
+        autoVerifyContext(
+          projMod.ChatProjectionSpec,
+          projMod.defineChatProjectionPure({ views: projViews }),
+          {
+            crossViews: {
+              'hub/ui': [{ messages: [], pendingMessageId: null }],
+              'composer/ui': [{ draft: '' }],
+              // intentionally omitted 'roles/ui'
+            },
+          },
+        ),
+      /reads 'roles\/ui', which is missing from crossViews\/group/,
+    );
+
+    // Non-deterministic view in stateless projection MUST be caught and rejected!
+    let impuritySeq = 0;
+    await assert.rejects(
+      () =>
+        autoVerifyContext(
+          projMod.ChatProjectionSpec,
+          {
+            views: {
+              canClear: () => false,
+              ui: () => ({
+                messages: [`nondet-${++impuritySeq}`],
+                draft: '',
+                profileId: 'claude',
+                pendingMessageId: null,
+                canCancel: false,
+              }),
+            },
+          },
+          {
+            crossViews: {
+              'hub/ui': [{ messages: [], pendingMessageId: null }],
+              'composer/ui': [{ draft: '' }],
+              'roles/ui': [{ profileId: 'claude' }],
+            },
+          },
+        ),
+      /Non-deterministic view 'ui'/,
+    );
+
+    // Missing view handler in stateless projection MUST throw loudly (never silently pass on null === null!)
+    await assert.rejects(
+      () =>
+        autoVerifyContext(projMod.ChatProjectionSpec, { views: { canClear: () => false } }, {
+          crossViews: {
+            'hub/ui': [{ messages: [], pendingMessageId: null }],
+            'composer/ui': [{ draft: '' }],
+            'roles/ui': [{ profileId: 'claude' }],
+          },
+        }),
+      /Missing view handler in 'chatProjection': expected `views\.ui`/,
+    );
+
+    // Guard view returning wrong runtime type (non-boolean field) MUST be caught by autoVerifyContext!
+    await assert.rejects(
+      () =>
+        autoVerifyContext(
+          projMod.ChatProjectionSpec,
+          {
+            views: {
+              canClear: () => false,
+              ui: () => ({
+                messages: [],
+                draft: '',
+                profileId: 'claude',
+                pendingMessageId: null,
+                canCancel: 'not-a-bool',
+              }),
+            },
+          },
+          {
+            crossViews: {
+              'hub/ui': [{ messages: [], pendingMessageId: null }],
+              'composer/ui': [{ draft: '' }],
+              'roles/ui': [{ profileId: 'claude' }],
+            },
+          },
+        ),
+      /expected boolean field 'canCancel' on view 'ui'/,
+    );
+
+    // Partial crossViews (missing second view on same stub context) MUST fail closed, while
+    // per-view invalidation MUST NOT false-fail when an unrelated sibling view on the same upstream advances!
+    const multiViewSpec = {
+      name: 'splitReads',
+      inFacts: [],
+      commands: [],
+      machines: [],
+      effects: [],
+      resources: [],
+      views: [
+        { name: 'onlyUi', isPub: true, reads: [{ kind: 'cross' as const, context: 'hub', view: 'ui' }] },
+      ],
+      schemas: { inFacts: {}, crossFacts: {}, effects: {}, resources: {}, data: {}, states: {} },
+    };
+    await autoVerifyContext(
+      multiViewSpec,
+      { views: { onlyUi: (reads: Record<string, unknown>) => reads['hub/ui'] } },
+      {
+        crossViews: {
+          'hub/ui': ['static-only'],
+          'hub/status': ['s1', 's2', 's3'], // sibling view advances while hub/ui stays static
+        },
+      },
+    );
+    await assert.rejects(
+      () =>
+        autoVerifyContext(
+          multiViewSpec,
+          { views: { onlyUi: (reads: Record<string, unknown>) => reads['hub/ui'] } },
+          {
+            crossViews: {
+              'hub/status': ['s1', 's2'], // hub registered, but hub/ui omitted!
+            },
+          },
+        ),
+      /View 'hub\/ui' is missing from crossViews/,
+    );
+
+    group.dispose();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mutateSnapshotVariants optimization: 300-field struct benchmark < 5s, late-field catch, tautology rejection, and named struct valueSamples', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const bin = join(repoRoot, 'target/release/machine');
+  const runtimeEntry = join(repoRoot, 'libs/runtime/index.ts');
+  const tmp = mkdtempSync(join(tmpdir(), 'machine-bigstruct-'));
+
+  try {
+    // Generate a 300-field struct `HugeView` with nested sub-structs and arrays
+    const fieldLines: string[] = [];
+    for (let i = 0; i < 296; i++) {
+      if (i % 5 === 0) fieldLines.push(`    f${i}: bool,`);
+      else if (i % 5 === 1) fieldLines.push(`    f${i}: u64,`);
+      else if (i % 5 === 2) fieldLines.push(`    f${i}: string,`);
+      else if (i % 5 === 3) fieldLines.push(`    f${i}: SubRow[],`);
+      else fieldLines.push(`    f${i}: string?,`);
+    }
+    fieldLines.push('    f296: u64,');
+    fieldLines.push('    f297: string,');
+    fieldLines.push('    f298: bool,');
+    fieldLines.push('    f299: u64,');
+
+    const src = `
+context bigViewCtx (layer: domain) {
+  struct SubRow {
+    id: string,
+    title: string,
+    detail: string,
+    active: bool,
+    score: u64,
+  }
+
+  struct HugeView {
+${fieldLines.join('\n')}
+  }
+
+  in setDraft(value: string)
+  in setCount(n: u64)
+  in setView(view: HugeView)
+  in clearView
+
+  machine shell {
+    data {
+      view: HugeView? = null,
+      draft: string = "",
+      count: u64 = 0,
+      acceptedEventId: string = "",
+    }
+    states initial ready {
+      ready {
+        on setDraft
+        on setCount
+        on setView
+        on clearView set { view: null }
+      }
+    }
+    property "setDraft always updates draft"
+    property "count is always non-negative"
+    property "view late field f286 is non-negative when view present"
+    property "view tail field f299 is non-negative when view present"
+  }
+}
+`;
+    const file = join(tmp, 'bigViewCtx.machine');
+    writeFileSync(file, src, 'utf8');
+    execFileSync(
+      bin,
+      ['build', '--emit', 'ts', '--runtime', runtimeEntry, '--out', tmp, file],
+      { cwd: repoRoot, stdio: 'pipe' },
+    );
+
+    const mod = await import(pathToFileURL(join(tmp, 'bigViewCtx.gen.ts')).href);
+    const makeSampleView = (seedNum: number): Record<string, unknown> => {
+      const obj: Record<string, unknown> = {};
+      for (let i = 0; i < 296; i++) {
+        if (i % 5 === 0) obj[`f${i}`] = seedNum % 2 === 0;
+        else if (i % 5 === 1) obj[`f${i}`] = seedNum + i;
+        else if (i % 5 === 2) obj[`f${i}`] = `s-${seedNum}-${i}`;
+        else if (i % 5 === 3) obj[`f${i}`] = [{ id: `r-${i}`, title: 't', detail: 'd', active: true, score: seedNum }];
+        else obj[`f${i}`] = null;
+      }
+      obj.f296 = seedNum;
+      obj.f297 = `tail-${seedNum}`;
+      obj.f298 = seedNum > 0;
+      obj.f299 = seedNum + 10;
+      return obj;
+    };
+
+    const pure = {
+      shell: {
+        ready: {
+          setDraft(_s: unknown, ev: { value: string; $id: string }, data: { draft: string; acceptedEventId: string }) {
+            data.draft = ev.value;
+            data.acceptedEventId = ev.$id;
+          },
+          setCount(_s: unknown, ev: { n: number }, data: { count: number }) {
+            data.count = Math.max(0, ev.n);
+          },
+          setView(_s: unknown, ev: { view: Record<string, unknown> }, data: { view: Record<string, unknown> | null }) {
+            data.view = {
+              ...ev.view,
+              f286: Math.max(0, Number(ev.view.f286 ?? 0)),
+              f299: Math.max(0, Number(ev.view.f299 ?? 0)),
+            };
+          },
+        },
+        properties: {
+          'setDraft always updates draft'(
+            _b: unknown,
+            after: { shellData: { draft: string } },
+            ev: { type: string; value?: string },
+          ) {
+            return ev.type !== 'setDraft' || after.shellData.draft === ev.value;
+          },
+          'count is always non-negative'(_b: unknown, after: { shellData: { count: number } }) {
+            return after.shellData.count >= 0;
+          },
+          'view late field f286 is non-negative when view present'(
+            _b: unknown,
+            after: { shellData: { view: Record<string, unknown> | null } },
+          ) {
+            return after.shellData.view === null || Number(after.shellData.view.f286) >= 0;
+          },
+          'view tail field f299 is non-negative when view present'(
+            _b: unknown,
+            after: { shellData: { view: Record<string, unknown> | null } },
+          ) {
+            return after.shellData.view === null || Number(after.shellData.view.f299) >= 0;
+          },
+        },
+      },
+    };
+
+    // 1. Unsampled 300-field struct (500 steps, 4 properties including late interior f286 & tail f299): must be < 5s!
+    const t0 = performance.now();
+    const report = await autoVerifyContext(mod.BigViewCtxSpec, pure, {
+      steps: 500,
+      seed: 42,
+      checkVacuity: true,
+    });
+    const elapsedUnsampled = performance.now() - t0;
+    assert.ok(
+      elapsedUnsampled < 5000,
+      `300-field unsampled autoVerifyContext exceeded 5s budget: ${elapsedUnsampled.toFixed(1)}ms`,
+    );
+    for (const [prop, catches] of Object.entries(report.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch for "${prop}", got ${catches}`);
+    }
+
+    // 2. Tautology `() => true` on 300-field struct MUST still be rejected fast (< 5s)!
+    const bogusPure = {
+      shell: {
+        ...pure.shell,
+        properties: {
+          ...pure.shell.properties,
+          'count is always non-negative': () => true,
+        },
+      },
+    };
+    const t1 = performance.now();
+    await assert.rejects(
+      () => autoVerifyContext(mod.BigViewCtxSpec, bogusPure, { steps: 200, seed: 42, checkVacuity: true }),
+      /Vacuous property detected.*count is always non-negative/,
+    );
+    const elapsedVacuous = performance.now() - t1;
+    assert.ok(
+      elapsedVacuous < 5000,
+      `300-field vacuity rejection exceeded 5s budget: ${elapsedVacuous.toFixed(1)}ms`,
+    );
+
+    // 3. Named struct `valueSamples: { HugeView: [goodSample, badSample] }` respected in BOTH synthesis and mutation!
+    const goodSample = Object.freeze(makeSampleView(5));
+    const badSample = Object.freeze({ ...makeSampleView(1), f286: -7, f299: -3 });
+    const observedSynthesizedViews = new Set<unknown>();
+    const sampledPure = {
+      shell: {
+        ready: {
+          ...pure.shell.ready,
+          setView(_s: unknown, ev: { view: Record<string, unknown> }, data: { view: Record<string, unknown> | null }) {
+            observedSynthesizedViews.add(ev.view);
+            data.view = goodSample;
+          },
+        },
+        properties: pure.shell.properties,
+      },
+    };
+    const t2 = performance.now();
+    const sampledReport = await autoVerifyContext(mod.BigViewCtxSpec, sampledPure, {
+      steps: 400,
+      seed: 99,
+      checkVacuity: true,
+      valueSamples: {
+        HugeView: [goodSample, badSample],
+      },
+    });
+    const elapsedSampled = performance.now() - t2;
+    assert.ok(
+      elapsedSampled < 2000,
+      `300-field named-struct valueSamples autoVerifyContext exceeded 2s budget: ${elapsedSampled.toFixed(1)}ms`,
+    );
+    assert.ok(observedSynthesizedViews.size > 0, 'expected setView to receive synthesized HugeView samples');
+    for (const v of observedSynthesizedViews) {
+      assert.ok(
+        v === goodSample || v === badSample,
+        'named struct valueSamples must supply exact caller samples during synthesis',
+      );
+    }
+    for (const [prop, catches] of Object.entries(sampledReport.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch with named struct valueSamples for "${prop}", got ${catches}`);
+    }
+
+    // 4. 1-element valueSamples: [goodSample] falls back cleanly to lazy bounded struct field mutation when v === goodSample!
+    const singleSampleReport = await autoVerifyContext(mod.BigViewCtxSpec, sampledPure, {
+      steps: 400,
+      seed: 101,
+      checkVacuity: true,
+      valueSamples: {
+        HugeView: [goodSample],
+      },
+    });
+    for (const [prop, catches] of Object.entries(singleSampleReport.propertyMutationCatches)) {
+      assert.ok(catches >= 1, `expected >= 1 catch with 1-element valueSamples fallback for "${prop}", got ${catches}`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

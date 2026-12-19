@@ -175,6 +175,7 @@ export interface SpecView {
   readonly name: string;
   readonly isPub: boolean;
   readonly reads: readonly SpecViewRead[];
+  readonly hasParams?: boolean;
 }
 
 export type SpecTypeSchema =
@@ -189,7 +190,7 @@ export type SpecTypeSchema =
   | { readonly kind: 'list'; readonly inner: SpecTypeSchema }
   | { readonly kind: 'map'; readonly key?: SpecTypeSchema; readonly value: SpecTypeSchema }
   | { readonly kind: 'union'; readonly parts: readonly SpecTypeSchema[] }
-  | { readonly kind: 'struct'; readonly fields: Readonly<Record<string, SpecTypeSchema>> };
+  | { readonly kind: 'struct'; readonly name?: string; readonly fields: Readonly<Record<string, SpecTypeSchema>> };
 
 export type SpecFieldSchemas = Readonly<Record<string, SpecTypeSchema>>;
 
@@ -218,9 +219,20 @@ export interface SpecSchemas {
   readonly states?: Readonly<Record<string, Readonly<Record<string, SpecFieldSchemas>>>>;
 }
 
+export interface SpecCommandGuard {
+  readonly view: string;
+  readonly field?: string;
+}
+
+export interface SpecCommand {
+  readonly name: string;
+  readonly guard?: SpecCommandGuard;
+}
+
 export interface RuntimeSpec {
   readonly name: string;
   readonly inFacts: readonly string[];
+  readonly commands?: readonly SpecCommand[];
   readonly machines: readonly SpecMachine[];
   readonly effects: readonly SpecEffect[];
   readonly resources: readonly SpecResource[];
@@ -627,7 +639,8 @@ export function createMachineGroup(opts?: {
 }
 
 export interface RuntimeOptions {
-  readonly pure: object;
+  readonly pure?: object;
+  readonly commands?: object;
   readonly kernels?: Readonly<Record<string, unknown>>;
   readonly io?: object;
   readonly ports?: Readonly<Record<string, unknown>>;
@@ -669,6 +682,21 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
   const kernels: Readonly<Record<string, unknown>> = opts.kernels ?? {};
   const bus = opts.group?.bus ?? createContextBus();
   const pure = asRecord(opts.pure);
+  // Pre-index stateless command runners and declarative `when <view>[.<field>]` guards once at init.
+  const commandSet = new Set<string>();
+  const commandRunners = new Map<string, UnknownFn>();
+  const commandGuards = new Map<string, SpecCommandGuard>();
+  const commandsTable = asRecord(opts.commands);
+  for (const cmd of spec.commands ?? []) {
+    commandSet.add(cmd.name);
+    const fn = commandsTable[cmd.name];
+    if (typeof fn === 'function') {
+      commandRunners.set(cmd.name, fn as UnknownFn);
+    }
+    if (cmd.guard) {
+      commandGuards.set(cmd.name, cmd.guard);
+    }
+  }
   const scheduleNotify = (fn: () => void) => {
     if (opts.group) {
       opts.group.deferNotify(fn);
@@ -1090,6 +1118,20 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     const val = evalViewRaw(viewName);
     viewCache.set(viewName, val);
     return val;
+  }
+
+  const viewsAccessorObj: Record<string, (params?: unknown) => unknown> = {};
+  for (const v of spec.views) {
+    viewsAccessorObj[v.name] = (params?: unknown) => evalView(v.name, params);
+  }
+  const viewsAccessor = Object.freeze(viewsAccessorObj);
+
+  function isCommandAllowed(name: string): boolean {
+    const g = commandGuards.get(name);
+    if (!g) return true;
+    const val = evalView(g.view);
+    if (g.field === undefined) return Boolean(val);
+    return isPlainObject(val) ? Boolean(val[g.field]) : false;
   }
 
   function reconcileResources(changedMachine?: string) {
@@ -2005,6 +2047,16 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     const getDirtyKeys = (mname: string): ReadonlySet<string> | undefined => dirtyKeyedKeys?.get(mname);
 
     const isTimer = type.startsWith('after:');
+    if (!isTimer && commandSet.has(type)) {
+      if (isCommandAllowed(type)) {
+        const run = commandRunners.get(type);
+        if (!run) {
+          throw new Error(`[${spec.name}] Missing command handler '${type}'`);
+        }
+        callFn(run, stamped, viewsAccessor);
+      }
+      if (disposed) return;
+    }
     const candidateMachines: readonly SpecMachine[] = isTimer
       ? fence?.machineName
         ? (() => {
@@ -2219,7 +2271,7 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     }
   }
 
-  const allowedIn = new Set(spec.inFacts);
+  const allowedIn = new Set<string>([...spec.inFacts, ...commandSet]);
 
   let unregisterFromGroup: (() => void) | null = null;
 
@@ -2252,6 +2304,9 @@ export function createContextRuntime(spec: RuntimeSpec, opts: RuntimeOptions): R
     },
     canAccept(name: string, key?: string | number): boolean {
       if (disposed || !allowedIn.has(name)) return false;
+      if (commandSet.has(name)) {
+        return isCommandAllowed(name);
+      }
       for (const mspec of spec.machines) {
         if (mspec.rootTransitions.some((t) => t.events.includes(name))) {
           return true;

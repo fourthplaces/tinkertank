@@ -190,11 +190,11 @@ export const AirailSpec: RuntimeSpec = {
     },
     effects: {
       'refreshStatus': { ok: { enabled: { kind: 'bool' }, sessionDeniedDomains: { kind: 'list', inner: { kind: 'string' } } }, fail: { message: { kind: 'string' } }, emits: {  } },
-      'decideHold': { ok: { holdId: { kind: 'string' }, holds: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } } }, fail: { holdId: { kind: 'string' }, holds: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } }, message: { kind: 'optional', inner: { kind: 'string' } } }, emits: {  } },
+      'decideHold': { ok: { holdId: { kind: 'string' }, holds: { kind: 'list', inner: { kind: 'struct', name: "PendingHold", fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } } }, fail: { holdId: { kind: 'string' }, holds: { kind: 'list', inner: { kind: 'struct', name: "PendingHold", fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } }, message: { kind: 'optional', inner: { kind: 'string' } } }, emits: {  } },
       'unblockDomain': { ok: { host: { kind: 'string' }, sessionDeniedDomains: { kind: 'list', inner: { kind: 'string' } } }, fail: { host: { kind: 'string' }, message: { kind: 'string' } }, emits: {  } },
     },
     resources: {
-      'holdsStream': { emits: { 'updated': { holds: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } } } } },
+      'holdsStream': { emits: { 'updated': { holds: { kind: 'list', inner: { kind: 'struct', name: "PendingHold", fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } } } } },
     },
     data: {
       'guard': {  },
@@ -202,7 +202,7 @@ export const AirailSpec: RuntimeSpec = {
     states: {
       'guard': {
         'detached': {  },
-        'attached': { enabled: { kind: 'bool' }, holds: { kind: 'list', inner: { kind: 'struct', fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } }, sessionDeniedDomains: { kind: 'list', inner: { kind: 'string' } }, busyHoldIds: { kind: 'list', inner: { kind: 'string' } }, unblockingHosts: { kind: 'list', inner: { kind: 'string' } }, error: { kind: 'optional', inner: { kind: 'string' } } },
+        'attached': { enabled: { kind: 'bool' }, holds: { kind: 'list', inner: { kind: 'struct', name: "PendingHold", fields: { id: { kind: 'string' }, host: { kind: 'string' }, reason: { kind: 'string' } } } }, sessionDeniedDomains: { kind: 'list', inner: { kind: 'string' } }, busyHoldIds: { kind: 'list', inner: { kind: 'string' } }, unblockingHosts: { kind: 'list', inner: { kind: 'string' } }, error: { kind: 'optional', inner: { kind: 'string' } } },
       },
     },
   },

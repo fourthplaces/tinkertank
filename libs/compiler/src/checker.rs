@@ -90,6 +90,7 @@ pub fn check_all(workspace: Option<&Workspace>, shared_types: &[TypesFile], cont
             kernels: Vec::new(),
             types: Vec::new(),
             in_facts: Vec::new(),
+            commands: Vec::new(),
             pub_facts: Vec::new(),
             machines: Vec::new(),
             views: Vec::new(),
@@ -374,6 +375,87 @@ fn check_context(
         }
     }
 
+    let mut command_names: BTreeSet<&str> = BTreeSet::new();
+    for cmd in &c.commands {
+        if in_facts.contains(cmd.name.as_str()) {
+            diags.push(err(
+                c,
+                cmd.span,
+                format!("command '{}' collides with in fact of the same name", cmd.name),
+            ));
+        }
+        if !command_names.insert(cmd.name.as_str()) {
+            diags.push(err(c, cmd.span, format!("duplicate command '{}'", cmd.name)));
+        }
+        for fld in &cmd.fields {
+            check_reserved_event_field(c, &cmd.name, fld, diags);
+            check_type_ref(c, &fld.ty, fld.span, &declared_types, diags);
+        }
+    }
+
+    if c.is_stateless() {
+        if c.views.is_empty() && c.commands.is_empty() && c.in_facts.is_empty() {
+            diags.push(err(
+                c,
+                c.span,
+                format!(
+                    "context '{}' declares no `machine` blocks and no `view` or `command` declarations",
+                    c.name
+                ),
+            ));
+        }
+        for f in &c.in_facts {
+            diags.push(err(
+                c,
+                f.span,
+                format!(
+                    "stateless context '{}' cannot declare `in {}` (use `command {}` for stateless command handlers, or add a `machine` block)",
+                    c.name, f.name, f.name
+                ),
+            ));
+        }
+        if !c.reaches.is_empty() {
+            diags.push(err(
+                c,
+                c.span,
+                format!(
+                    "stateless context '{}' cannot declare `reaches` (add a `machine` block for I/O effects or resources)",
+                    c.name
+                ),
+            ));
+        }
+        for eff in &c.effects {
+            diags.push(err(
+                c,
+                eff.span,
+                format!(
+                    "stateless context '{}' cannot declare effect '{}' (add a `machine` block for async effects/concurrency)",
+                    c.name, eff.name
+                ),
+            ));
+        }
+        for res in &c.resources {
+            diags.push(err(
+                c,
+                res.span,
+                format!(
+                    "stateless context '{}' cannot declare resource '{}' (add a `machine` block for stateful resources)",
+                    c.name, res.name
+                ),
+            ));
+        }
+        for pf in &c.pub_facts {
+            diags.push(err(
+                c,
+                pf.span,
+                format!(
+                    "stateless context '{}' cannot declare `pub fact {}` (add a `machine` block to emit pub facts)",
+                    c.name, pf.name
+                ),
+            ));
+        }
+    }
+
     let mut pub_facts: BTreeMap<&str, &FactDecl> = BTreeMap::new();
     for f in &c.pub_facts {
         if pub_facts.insert(f.name.as_str(), f).is_some() {
@@ -444,10 +526,13 @@ fn check_context(
     let mut resource_map: BTreeMap<&str, &ResourceDecl> = BTreeMap::new();
     let mut resource_scope: BTreeMap<&str, (String, String)> = BTreeMap::new(); // resName -> (machineName, statePath)
 
-    // Expected local events that must be handled somewhere (zero dead wires!)
+    // Expected local events that must be handled somewhere (zero dead wires!).
+    // Skip for stateless contexts so invalid `in`/`effect`/`resource` items don't cascade secondary orphan errors.
     let mut required_events: BTreeMap<EventRef, Span> = BTreeMap::new();
-    for f in &c.in_facts {
-        required_events.insert(EventRef::Local(f.name.clone()), f.span);
+    if !c.is_stateless() {
+        for f in &c.in_facts {
+            required_events.insert(EventRef::Local(f.name.clone()), f.span);
+        }
     }
 
     for eff in &c.effects {
@@ -489,13 +574,17 @@ fn check_context(
                 check_reserved_event_field(c, &format!("{}.{}", eff.name, em.name), f, diags);
                 check_type_ref(c, &f.ty, f.span, &declared_types, diags);
             }
-            required_events.insert(
-                EventRef::Member { owner: eff.name.clone(), variant: em.name.clone() },
-                em.span,
-            );
+            if !c.is_stateless() {
+                required_events.insert(
+                    EventRef::Member { owner: eff.name.clone(), variant: em.name.clone() },
+                    em.span,
+                );
+            }
         }
-        required_events.insert(EventRef::Member { owner: eff.name.clone(), variant: "ok".into() }, eff.span);
-        required_events.insert(EventRef::Member { owner: eff.name.clone(), variant: "fail".into() }, eff.span);
+        if !c.is_stateless() {
+            required_events.insert(EventRef::Member { owner: eff.name.clone(), variant: "ok".into() }, eff.span);
+            required_events.insert(EventRef::Member { owner: eff.name.clone(), variant: "fail".into() }, eff.span);
+        }
     }
 
     // Views
@@ -562,6 +651,102 @@ fn check_context(
         }
     }
 
+    // Check declarative `command ... when <view>[.<boolField>]` guards
+    for cmd in &c.commands {
+        let Some(guard) = &cmd.when else {
+            continue;
+        };
+        let Some(vdecl) = view_map.get(guard.view.as_str()) else {
+            diags.push(err(
+                c,
+                guard.span,
+                format!(
+                    "command '{}' guard `when {}` references unknown view '{}'",
+                    cmd.name,
+                    guard.display(),
+                    guard.view
+                ),
+            ));
+            continue;
+        };
+        if !vdecl.params.is_empty() {
+            diags.push(err(
+                c,
+                guard.span,
+                format!(
+                    "command '{}' guard `when {}` cannot reference parameterized view '{}'",
+                    cmd.name,
+                    guard.display(),
+                    guard.view
+                ),
+            ));
+            continue;
+        }
+        match &guard.field {
+            None => {
+                if !matches!(&vdecl.ret_ty, TypeRef::Primitive(p) if p == "bool") {
+                    diags.push(err(
+                        c,
+                        guard.span,
+                        format!(
+                            "command '{}' guard `when {}` requires view '{}' to return `bool`",
+                            cmd.name,
+                            guard.display(),
+                            guard.view
+                        ),
+                    ));
+                }
+            }
+            Some(field_name) => match &vdecl.ret_ty {
+                TypeRef::Named { qualifier: None, name: struct_name } => match structs.get(struct_name.as_str()) {
+                    Some(sfields) => match sfields.iter().find(|f| &f.name == field_name) {
+                        None => diags.push(err(
+                            c,
+                            guard.span,
+                            format!(
+                                "command '{}' guard `when {}` references unknown field '{field_name}' on struct '{struct_name}'",
+                                cmd.name,
+                                guard.display()
+                            ),
+                        )),
+                        Some(fld) if !matches!(&fld.ty, TypeRef::Primitive(p) if p == "bool") => {
+                            diags.push(err(
+                                c,
+                                guard.span,
+                                format!(
+                                    "command '{}' guard `when {}` requires field '{struct_name}.{field_name}' to have type `bool`",
+                                    cmd.name,
+                                    guard.display()
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    },
+                    None => diags.push(err(
+                        c,
+                        guard.span,
+                        format!(
+                            "command '{}' guard `when {}` requires view '{}' to return a declared struct (or use a private `view canX: bool`)",
+                            cmd.name,
+                            guard.display(),
+                            guard.view
+                        ),
+                    )),
+                },
+                _ => diags.push(err(
+                    c,
+                    guard.span,
+                    format!(
+                        "command '{}' guard `when {}` requires view '{}' to return a declared struct (or use a private `view canX: bool`)",
+                        cmd.name,
+                        guard.display(),
+                        guard.view
+                    ),
+                )),
+            },
+        }
+    }
+
     for res in &c.resources {
         if effect_map.contains_key(res.name.as_str()) {
             diags.push(err(
@@ -611,10 +796,12 @@ fn check_context(
                 check_reserved_event_field(c, &format!("{}.{}", res.name, em.name), f, diags);
                 check_type_ref(c, &f.ty, f.span, &declared_types, diags);
             }
-            required_events.insert(
-                EventRef::Member { owner: res.name.clone(), variant: em.name.clone() },
-                em.span,
-            );
+            if !c.is_stateless() {
+                required_events.insert(
+                    EventRef::Member { owner: res.name.clone(), variant: em.name.clone() },
+                    em.span,
+                );
+            }
         }
     }
 
@@ -672,7 +859,7 @@ fn check_context(
                     }
                 }
                 TriggerAtom::Event(ev) => {
-                    check_event_ref(c, ev, eff.span, &in_facts, &effect_map, &resource_map, &allow_set, ctx_map, diags);
+                    check_event_ref(c, ev, eff.span, &in_facts, &command_names, &effect_map, &resource_map, &allow_set, ctx_map, diags);
                     handled_events.insert(ev.clone());
                 }
             }
@@ -714,6 +901,7 @@ fn check_context(
                 &mut root_seen,
                 state_paths,
                 &in_facts,
+                &command_names,
                 &pub_facts,
                 &effect_map,
                 &effect_scope,
@@ -736,6 +924,7 @@ fn check_context(
                 &s.name,
                 state_paths,
                 &in_facts,
+                &command_names,
                 &pub_facts,
                 &effect_map,
                 &effect_scope,
@@ -769,13 +958,15 @@ fn check_context(
             diags.push(err(c, *span, format!("orphan/unhandled event '{}' (zero listeners in any state)", ev.display())));
         }
     }
-    for (pub_name, pub_decl) in &pub_facts {
-        if !emitted_pubs.contains(*pub_name) {
-            diags.push(err(
-                c,
-                pub_decl.span,
-                format!("dead pub fact '{pub_name}' (declared but never emitted via `emit pub {pub_name}`)"),
-            ));
+    if !c.is_stateless() {
+        for (pub_name, pub_decl) in &pub_facts {
+            if !emitted_pubs.contains(*pub_name) {
+                diags.push(err(
+                    c,
+                    pub_decl.span,
+                    format!("dead pub fact '{pub_name}' (declared but never emitted via `emit pub {pub_name}`)"),
+                ));
+            }
         }
     }
 }
@@ -846,6 +1037,7 @@ fn check_state(
     full_path: &str,
     state_paths: &BTreeMap<String, &StateDecl>,
     in_facts: &BTreeSet<&str>,
+    command_names: &BTreeSet<&str>,
     pub_facts: &BTreeMap<&str, &FactDecl>,
     effect_map: &BTreeMap<&str, &EffectDecl>,
     effect_scope: &BTreeMap<&str, (String, String)>,
@@ -888,6 +1080,7 @@ fn check_state(
             &mut seen_events,
             state_paths,
             in_facts,
+            command_names,
             pub_facts,
             effect_map,
             effect_scope,
@@ -910,6 +1103,7 @@ fn check_state(
             &ch_path,
             state_paths,
             in_facts,
+            command_names,
             pub_facts,
             effect_map,
             effect_scope,
@@ -933,6 +1127,7 @@ fn check_transition(
     seen_events: &mut BTreeSet<EventRef>,
     state_paths: &BTreeMap<String, &StateDecl>,
     in_facts: &BTreeSet<&str>,
+    command_names: &BTreeSet<&str>,
     pub_facts: &BTreeMap<&str, &FactDecl>,
     effect_map: &BTreeMap<&str, &EffectDecl>,
     effect_scope: &BTreeMap<&str, (String, String)>,
@@ -952,7 +1147,7 @@ fn check_transition(
                 format!("duplicate handler for '{}' in {}", ev.display(), current_state.unwrap_or("machine root")),
             ));
         }
-        check_event_ref(c, ev, t.span, in_facts, effect_map, resource_map, allow_set, ctx_map, diags);
+        check_event_ref(c, ev, t.span, in_facts, command_names, effect_map, resource_map, allow_set, ctx_map, diags);
         handled_events.insert(ev.clone());
 
         // Static rule 2: Effect & Resource scope confinement!
@@ -1095,6 +1290,7 @@ fn check_event_ref(
     ev: &EventRef,
     span: Span,
     in_facts: &BTreeSet<&str>,
+    command_names: &BTreeSet<&str>,
     effect_map: &BTreeMap<&str, &EffectDecl>,
     resource_map: &BTreeMap<&str, &ResourceDecl>,
     allow_set: &BTreeSet<&str>,
@@ -1104,7 +1300,17 @@ fn check_event_ref(
     match ev {
         EventRef::Local(name) => {
             if !in_facts.contains(name.as_str()) {
-                diags.push(err(c, span, format!("unknown local in fact '{name}'")));
+                if command_names.contains(name.as_str()) {
+                    diags.push(err(
+                        c,
+                        span,
+                        format!(
+                            "event '{name}' is declared as a stateless `command`, not an `in` fact (use `in {name}` to route it into a machine or effect)"
+                        ),
+                    ));
+                } else {
+                    diags.push(err(c, span, format!("unknown local in fact '{name}'")));
+                }
             }
         }
         EventRef::Member { owner, variant } => {

@@ -37,11 +37,19 @@ pub struct Context {
     pub kernels: Vec<String>,
     pub types: Vec<TypeDecl>,
     pub in_facts: Vec<FactDecl>,
+    pub commands: Vec<CommandDecl>,
     pub pub_facts: Vec<FactDecl>,
     pub machines: Vec<Machine>,
     pub views: Vec<ViewDecl>,
     pub effects: Vec<EffectDecl>,
     pub resources: Vec<ResourceDecl>,
+}
+
+impl Context {
+    /// True when this context declares zero stateful `machine` blocks (pure projection / command router).
+    pub fn is_stateless(&self) -> bool {
+        self.machines.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +122,32 @@ pub enum Literal {
 pub struct FactDecl {
     pub name: String,
     pub fields: Vec<Field>,
+    pub privileged: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandGuard {
+    pub view: String,
+    pub field: Option<String>,
+    pub span: Span,
+}
+
+impl CommandGuard {
+    pub fn display(&self) -> String {
+        match &self.field {
+            Some(f) => format!("{}.{f}", self.view),
+            None => self.view.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandDecl {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub privileged: bool,
+    pub when: Option<CommandGuard>,
     pub span: Span,
 }
 

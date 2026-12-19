@@ -29,7 +29,7 @@ ContextAttr   := "layer"   ":" Ident
                | "reaches" ":" "[" IdentList? "]"
                | "kernels" ":" "[" IdentList? "]" ;
 
-ContextItem   := TypeDecl | InFact | PubFact | MachineDecl | ViewDecl | EffectDecl | ResourceDecl ;
+ContextItem   := TypeDecl | InFact | CommandDecl | PubFact | MachineDecl | ViewDecl | EffectDecl | ResourceDecl ;
 
 TypeDecl      := StructDecl | EnumDecl | ValueImport ;
 StructDecl    := "struct" Ident "{" FieldList? "}" ;
@@ -37,7 +37,8 @@ EnumDecl      := "enum" Ident "{" EnumVariant ("," EnumVariant)* ","? "}" ;
 EnumVariant   := Ident ("(" FieldList? ")")? ;
 ValueImport   := "value" "type" Ident "from" StringLit ;
 
-InFact        := "in" Ident ("(" FieldList? ")")? ;
+InFact        := "privileged"? "in" Ident ("(" FieldList? ")")? ;
+CommandDecl   := "privileged"? "command" Ident ("(" FieldList? ")")? ("when" Ident ("." Ident)?)? ;
 PubFact       := "pub" "fact" Ident ("(" FieldList? ")")? ;
 
 MachineDecl   := "ephemeral"? "machine" Ident ("(" "each" Ident ":" TypeRef ")")? "{" MachineItem* "}" ;

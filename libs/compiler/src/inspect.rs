@@ -104,17 +104,40 @@ pub fn render_manifest_json_with_provenance(
     }
     out.push_str("},\n");
 
-    // in_facts
+    // in_facts (includes both `in` facts and stateless `command`s for 100% Air Rail / Paperclip compatibility)
     out.push_str("  \"in_facts\": [");
-    for (idx, f) in ctx.in_facts.iter().enumerate() {
-        if idx > 0 {
+    let mut in_idx = 0usize;
+    for f in &ctx.in_facts {
+        if in_idx > 0 {
             out.push(',');
         }
+        in_idx += 1;
+        let priv_part = if f.privileged { ", \"privileged\": true" } else { "" };
         out.push_str("\n    { ");
-        out.push_str(&format!("\"name\": {}, \"fields\": {}", json_str(&f.name), render_fields(&f.fields)));
+        out.push_str(&format!(
+            "\"name\": {}, \"fields\": {}{}",
+            json_str(&f.name),
+            render_fields(&f.fields),
+            priv_part
+        ));
         out.push_str(" }");
     }
-    if !ctx.in_facts.is_empty() {
+    for cmd in &ctx.commands {
+        if in_idx > 0 {
+            out.push(',');
+        }
+        in_idx += 1;
+        let priv_part = if cmd.privileged { ", \"privileged\": true" } else { "" };
+        out.push_str("\n    { ");
+        out.push_str(&format!(
+            "\"name\": {}, \"fields\": {}{}",
+            json_str(&cmd.name),
+            render_fields(&cmd.fields),
+            priv_part
+        ));
+        out.push_str(" }");
+    }
+    if in_idx > 0 {
         out.push_str("\n  ");
     }
     out.push_str("],\n");

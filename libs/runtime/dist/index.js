@@ -314,6 +314,21 @@ export function createContextRuntime(spec, opts) {
     const kernels = opts.kernels ?? {};
     const bus = opts.group?.bus ?? createContextBus();
     const pure = asRecord(opts.pure);
+    // Pre-index stateless command runners and declarative `when <view>[.<field>]` guards once at init.
+    const commandSet = new Set();
+    const commandRunners = new Map();
+    const commandGuards = new Map();
+    const commandsTable = asRecord(opts.commands);
+    for (const cmd of spec.commands ?? []) {
+        commandSet.add(cmd.name);
+        const fn = commandsTable[cmd.name];
+        if (typeof fn === 'function') {
+            commandRunners.set(cmd.name, fn);
+        }
+        if (cmd.guard) {
+            commandGuards.set(cmd.name, cmd.guard);
+        }
+    }
     const scheduleNotify = (fn) => {
         if (opts.group) {
             opts.group.deferNotify(fn);
@@ -740,6 +755,20 @@ export function createContextRuntime(spec, opts) {
         const val = evalViewRaw(viewName);
         viewCache.set(viewName, val);
         return val;
+    }
+    const viewsAccessorObj = {};
+    for (const v of spec.views) {
+        viewsAccessorObj[v.name] = (params) => evalView(v.name, params);
+    }
+    const viewsAccessor = Object.freeze(viewsAccessorObj);
+    function isCommandAllowed(name) {
+        const g = commandGuards.get(name);
+        if (!g)
+            return true;
+        const val = evalView(g.view);
+        if (g.field === undefined)
+            return Boolean(val);
+        return isPlainObject(val) ? Boolean(val[g.field]) : false;
     }
     function reconcileResources(changedMachine) {
         if (spec.resources.length === 0)
@@ -1582,6 +1611,17 @@ export function createContextRuntime(spec, opts) {
         };
         const getDirtyKeys = (mname) => dirtyKeyedKeys?.get(mname);
         const isTimer = type.startsWith('after:');
+        if (!isTimer && commandSet.has(type)) {
+            if (isCommandAllowed(type)) {
+                const run = commandRunners.get(type);
+                if (!run) {
+                    throw new Error(`[${spec.name}] Missing command handler '${type}'`);
+                }
+                callFn(run, stamped, viewsAccessor);
+            }
+            if (disposed)
+                return;
+        }
         const candidateMachines = isTimer
             ? fence?.machineName
                 ? (() => {
@@ -1809,7 +1849,7 @@ export function createContextRuntime(spec, opts) {
             draining = false;
         }
     }
-    const allowedIn = new Set(spec.inFacts);
+    const allowedIn = new Set([...spec.inFacts, ...commandSet]);
     let unregisterFromGroup = null;
     const rtInstance = {
         getSnapshot: () => cachedSnapshot,
@@ -1842,6 +1882,9 @@ export function createContextRuntime(spec, opts) {
         canAccept(name, key) {
             if (disposed || !allowedIn.has(name))
                 return false;
+            if (commandSet.has(name)) {
+                return isCommandAllowed(name);
+            }
             for (const mspec of spec.machines) {
                 if (mspec.rootTransitions.some((t) => t.events.includes(name))) {
                     return true;

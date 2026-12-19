@@ -188,6 +188,62 @@ pub fn semantic_diff(base: &Context, head: &Context) -> Vec<MachineDiffFinding> 
         }
     }
 
+    // 6. `privileged` annotation downgrade ratchet (removing `privileged` on an existing command/in fact -> REGRESSION)
+    let base_privileged: BTreeSet<&str> = base
+        .in_facts
+        .iter()
+        .filter(|f| f.privileged)
+        .map(|f| f.name.as_str())
+        .chain(base.commands.iter().filter(|c| c.privileged).map(|c| c.name.as_str()))
+        .collect();
+    let head_privileged: BTreeSet<&str> = head
+        .in_facts
+        .iter()
+        .filter(|f| f.privileged)
+        .map(|f| f.name.as_str())
+        .chain(head.commands.iter().filter(|c| c.privileged).map(|c| c.name.as_str()))
+        .collect();
+    let head_all_inputs: BTreeSet<&str> = head
+        .in_facts
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(head.commands.iter().map(|c| c.name.as_str()))
+        .collect();
+    for name in &base_privileged {
+        if head_all_inputs.contains(name) && !head_privileged.contains(name) {
+            findings.push(MachineDiffFinding {
+                severity: "REGRESSION",
+                category: "privileged",
+                message: format!(
+                    "context '{}' removed `privileged` annotation from input/command '{name}'",
+                    head.name
+                ),
+            });
+        }
+    }
+
+    // 7. `command ... when <guard>` widening ratchet (removing a declarative precondition guard -> WIDENING)
+    let head_cmds: BTreeMap<&str, &crate::ast::CommandDecl> =
+        head.commands.iter().map(|c| (c.name.as_str(), c)).collect();
+    for bc in &base.commands {
+        if let Some(bg) = &bc.when {
+            if let Some(hc) = head_cmds.get(bc.name.as_str()) {
+                if hc.when.is_none() {
+                    findings.push(MachineDiffFinding {
+                        severity: "WIDENING",
+                        category: "command_guard",
+                        message: format!(
+                            "context '{}' removed `when {}` guard from command '{}'",
+                            head.name,
+                            bg.display(),
+                            bc.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     findings
 }
 

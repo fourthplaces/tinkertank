@@ -7,6 +7,8 @@ import {
   createMachineGroup,
   type ClockPort,
   type ContextBus,
+  type ContextInspection,
+  type MachineGroup,
   type RuntimeInstance,
   type RuntimeSpec,
   type SpecFieldSchemas,
@@ -53,10 +55,7 @@ function copyWithPlainKey(
   key: string,
   value: unknown,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(src)) {
-    setPlainKey(out, k, v);
-  }
+  const out: Record<string, unknown> = { ...src };
   setPlainKey(out, key, value);
   return out;
 }
@@ -65,27 +64,9 @@ function copyWithoutPlainKey(
   src: Record<string, unknown>,
   dropKey: string,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (k !== dropKey) setPlainKey(out, k, v);
-  }
+  const out: Record<string, unknown> = { ...src };
+  delete out[dropKey];
   return out;
-}
-
-function cloneSnapshot<T>(v: T, depth = 0): T {
-  if (v === null || typeof v !== 'object' || depth > 12) return v;
-  if (v instanceof Uint8Array) return new Uint8Array(v) as unknown as T;
-  if (Array.isArray(v)) {
-    const out = new Array(v.length);
-    for (let i = 0; i < v.length; i++) out[i] = cloneSnapshot(v[i], depth + 1);
-    return out as unknown as T;
-  }
-  if (!isPlainObject(v)) return v;
-  const out: Record<string, unknown> = {};
-  for (const [k, val] of Object.entries(v)) {
-    setPlainKey(out, k, cloneSnapshot(val, depth + 1));
-  }
-  return out as T;
 }
 
 export function createFakeClock(startMs = 0): ClockPort & { advance(ms: number): void } {
@@ -149,7 +130,7 @@ function synthMutatedKey(
   return '__mutated_key__';
 }
 
-function hasOpaqueSample(
+function hasValueSample(
   name: string | undefined,
   valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
 ): boolean {
@@ -168,8 +149,9 @@ function isUnconstructibleSchema(
     case 'recursive':
       return true;
     case 'opaque':
-      return !hasOpaqueSample(schema.name, valueSamples);
+      return !hasValueSample(schema.name, valueSamples);
     case 'struct':
+      if (hasValueSample(schema.name, valueSamples)) return false;
       return Object.values(schema.fields).some((f) => isUnconstructibleSchema(f, valueSamples));
     case 'union':
       return schema.parts.length === 0 || schema.parts.every((p) => isUnconstructibleSchema(p, valueSamples));
@@ -252,8 +234,9 @@ function findMissingOpaqueSample(
 ): string | null {
   switch (schema.kind) {
     case 'opaque':
-      return hasOpaqueSample(schema.name, valueSamples) ? null : (schema.name ?? '<opaque>');
+      return hasValueSample(schema.name, valueSamples) ? null : (schema.name ?? '<opaque>');
     case 'struct': {
+      if (hasValueSample(schema.name, valueSamples)) return null;
       for (const f of Object.values(schema.fields)) {
         const missing = findMissingOpaqueSample(f, valueSamples);
         if (missing) return missing;
@@ -331,6 +314,11 @@ function synthMutatedValue(
         : synthMutatedValue(usable[0], evStrings, valueSamples, mutRng, depth + 1);
     }
     case 'struct': {
+      if (hasValueSample(schema.name, valueSamples)) {
+        const entry = valueSamples![schema.name!];
+        if (typeof entry === 'function') return entry(mutRng);
+        if (Array.isArray(entry) && entry.length > 0) return entry[0];
+      }
       const obj: Record<string, unknown> = {};
       for (const [fk, fs] of Object.entries(schema.fields)) {
         setPlainKey(obj, fk, synthMutatedValue(fs, evStrings, valueSamples, mutRng, depth + 1));
@@ -340,23 +328,100 @@ function synthMutatedValue(
   }
 }
 
-function mutateTypedValue(
+const structEntriesCache = new WeakMap<
+  Readonly<Record<string, SpecTypeSchema>>,
+  ReadonlyArray<readonly [string, SpecTypeSchema]>
+>();
+
+function getStructEntries(
+  fields: Readonly<Record<string, SpecTypeSchema>>,
+): ReadonlyArray<readonly [string, SpecTypeSchema]> {
+  let cached = structEntriesCache.get(fields);
+  if (!cached) {
+    cached = Object.entries(fields);
+    structEntriesCache.set(fields, cached);
+  }
+  return cached;
+}
+
+function selectStructEntries(
+  entries: ReadonlyArray<readonly [string, SpecTypeSchema]>,
+  cap: number,
+  mutRng: () => number,
+): ReadonlyArray<readonly [string, SpecTypeSchema]> {
+  if (entries.length <= cap) return entries;
+  const out: Array<readonly [string, SpecTypeSchema]> = [];
+  const boundaryCount = cap >= 6 ? 2 : cap >= 2 ? 1 : 0;
+  // Since entries.length > cap >= 2 * boundaryCount, the prefix, middle pool, and suffix are disjoint.
+  for (let i = 0; i < boundaryCount; i++) {
+    out.push(entries[i]);
+  }
+  for (let i = entries.length - boundaryCount; i < entries.length; i++) {
+    out.push(entries[i]);
+  }
+  const lo = boundaryCount;
+  const hi = entries.length - boundaryCount;
+  const poolSize = hi - lo;
+  const needed = Math.min(cap - out.length, poolSize);
+  // Sparse Fisher-Yates without replacement: O(needed) time & space, exact uniform sampling.
+  const swaps = new Map<number, number>();
+  for (let i = 0; i < needed; i++) {
+    const r = i + Math.floor(mutRng() * (poolSize - i));
+    const chosenOffset = swaps.get(r) ?? r;
+    const curOffset = swaps.get(i) ?? i;
+    swaps.set(r, curOffset);
+    out.push(entries[lo + chosenOffset]);
+  }
+  return out;
+}
+
+function* yieldSampleMutations(
+  v: unknown,
+  entry: ValueSampleGenerator | readonly unknown[],
+  mutRng: () => number,
+): Generator<unknown> {
+  if (Array.isArray(entry)) {
+    let yielded = 0;
+    for (const item of entry) {
+      if (!Object.is(item, v)) {
+        yield item;
+        if (++yielded >= 2) break;
+      }
+    }
+    return;
+  }
+  if (typeof entry === 'function') {
+    let yielded = 0;
+    for (let attempt = 0; attempt < 4 && yielded < 2; attempt++) {
+      const sample = entry(mutRng);
+      if (!Object.is(sample, v)) {
+        yield sample;
+        yielded += 1;
+      }
+    }
+  }
+}
+
+function* mutateTypedValue(
   v: unknown,
   schema: SpecTypeSchema | undefined,
   evStrings: readonly string[],
   valueSamples: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>> | undefined,
   mutRng: () => number,
   depth = 0,
-): unknown[] {
-  if (depth > 16) return [];
-  if (schema?.kind === 'recursive') return [];
+): Generator<unknown> {
+  if (depth > 16) return;
+  if (schema?.kind === 'recursive') return;
   if (schema?.kind === 'optional') {
     if (v === null) {
-      return isUnconstructibleSchema(schema.inner, valueSamples)
-        ? []
-        : [synthMutatedValue(schema.inner, evStrings, valueSamples, mutRng, depth + 1)];
+      if (!isUnconstructibleSchema(schema.inner, valueSamples)) {
+        yield synthMutatedValue(schema.inner, evStrings, valueSamples, mutRng, depth + 1);
+      }
+      return;
     }
-    return [null, ...mutateTypedValue(v, schema.inner, evStrings, valueSamples, mutRng, depth + 1)];
+    yield null;
+    yield* mutateTypedValue(v, schema.inner, evStrings, valueSamples, mutRng, depth + 1);
+    return;
   }
   if (schema?.kind === 'union') {
     const allowsNull = schema.parts.some((p) => p.kind === 'optional');
@@ -364,163 +429,182 @@ function mutateTypedValue(
     for (const p of schema.parts) {
       concreteParts.push(p.kind === 'optional' ? p.inner : p);
     }
-    const out: unknown[] = [];
+    let emitted = 0;
     if (v === null) {
       for (const alt of concreteParts) {
         if (!isUnconstructibleSchema(alt, valueSamples)) {
-          out.push(synthMutatedValue(alt, evStrings, valueSamples, mutRng, depth + 1));
-          if (out.length >= 3) break;
+          yield synthMutatedValue(alt, evStrings, valueSamples, mutRng, depth + 1);
+          if (++emitted >= 3) break;
         }
       }
-      return out;
+      return;
     }
     const matched = concreteParts.filter((p) => valueMatchesSchema(v, p));
     if (matched.length === 1) {
-      out.push(...mutateTypedValue(v, matched[0], evStrings, valueSamples, mutRng, depth + 1));
+      for (const mv of mutateTypedValue(v, matched[0], evStrings, valueSamples, mutRng, depth + 1)) {
+        yield mv;
+        emitted += 1;
+      }
     } else if (matched.length > 1) {
       // Ambiguous match (e.g. empty `[]` on `u64[] | string[]`): emit complete typed replacement candidates.
       for (const m of matched) {
         if (!isUnconstructibleSchema(m, valueSamples)) {
-          out.push(synthMutatedValue(m, evStrings, valueSamples, mutRng, depth + 1));
-          if (out.length >= 6) break;
+          yield synthMutatedValue(m, evStrings, valueSamples, mutRng, depth + 1);
+          if (++emitted >= 6) break;
         }
       }
     }
     if (allowsNull) {
-      out.push(null);
+      yield null;
+      emitted += 1;
     }
     for (const alt of concreteParts) {
+      if (emitted >= 10) break;
       if (matched.includes(alt) || isUnconstructibleSchema(alt, valueSamples)) continue;
-      out.push(synthMutatedValue(alt, evStrings, valueSamples, mutRng, depth + 1));
-      if (out.length >= 10) break;
+      yield synthMutatedValue(alt, evStrings, valueSamples, mutRng, depth + 1);
+      emitted += 1;
     }
-    return out;
+    return;
   }
   if (schema?.kind === 'opaque') {
-    if (
-      schema.name &&
-      valueSamples &&
-      Object.prototype.hasOwnProperty.call(valueSamples, schema.name)
-    ) {
-      const entry = valueSamples[schema.name];
-      if (Array.isArray(entry)) {
-        return entry.filter((item) => !Object.is(item, v)).slice(0, 2);
-      }
-      if (typeof entry === 'function') {
-        const out: unknown[] = [];
-        for (let attempt = 0; attempt < 4 && out.length < 2; attempt++) {
-          const sample = entry(mutRng);
-          if (!Object.is(sample, v)) out.push(sample);
-        }
-        return out;
-      }
+    if (hasValueSample(schema.name, valueSamples)) {
+      yield* yieldSampleMutations(v, valueSamples![schema.name!], mutRng);
     }
-    return [];
+    return;
+  }
+  if (schema?.kind === 'struct' && hasValueSample(schema.name, valueSamples)) {
+    let emitted = 0;
+    for (const sample of yieldSampleMutations(v, valueSamples![schema.name!], mutRng)) {
+      emitted += 1;
+      yield sample;
+    }
+    if (emitted > 0) return;
   }
   if (v instanceof Uint8Array || schema?.kind === 'bytes') {
     const isEmpty = v instanceof Uint8Array && v.length === 0;
-    return isEmpty ? [new Uint8Array([0xff])] : [new Uint8Array(0), new Uint8Array([0xff])];
+    if (isEmpty) {
+      yield new Uint8Array([0xff]);
+    } else {
+      yield new Uint8Array(0);
+      yield new Uint8Array([0xff]);
+    }
+    return;
   }
   if (Array.isArray(v)) {
-    const out: unknown[] = [];
     if (schema?.kind === 'list') {
       const canSynthElem = !isUnconstructibleSchema(schema.inner, valueSamples);
       if (v.length > 0) {
-        out.push(v.slice(1));
+        yield v.slice(1);
       } else if (canSynthElem) {
-        out.push([synthMutatedValue(schema.inner, evStrings, valueSamples, mutRng, depth + 1)]);
+        yield [synthMutatedValue(schema.inner, evStrings, valueSamples, mutRng, depth + 1)];
       }
       if (canSynthElem) {
-        out.push([...v, synthMutatedValue(schema.inner, evStrings, valueSamples, mutRng, depth + 1)]);
+        yield [...v, synthMutatedValue(schema.inner, evStrings, valueSamples, mutRng, depth + 1)];
       }
       if (v.length > 0) {
-        for (const mv of mutateTypedValue(v[0], schema.inner, evStrings, valueSamples, mutRng, depth + 1).slice(0, 4)) {
-          out.push([mv, ...v.slice(1)]);
+        let count = 0;
+        for (const mv of mutateTypedValue(v[0], schema.inner, evStrings, valueSamples, mutRng, depth + 1)) {
+          yield [mv, ...v.slice(1)];
+          if (++count >= 4) break;
         }
       }
     } else if (!schema) {
-      out.push(v.length > 0 ? v.slice(1) : ['__mutated_item__']);
-      out.push([...v, evStrings[0] ?? '__mutated_extra__']);
+      yield v.length > 0 ? v.slice(1) : ['__mutated_item__'];
+      yield [...v, evStrings[0] ?? '__mutated_extra__'];
       for (const s of evStrings.slice(1, 3)) {
-        out.push([...v, s]);
+        yield [...v, s];
       }
     }
-    return out;
+    return;
   }
   if (typeof v === 'boolean') {
-    return [!v];
+    yield !v;
+    return;
   }
   if (typeof v === 'string') {
     if (schema?.kind === 'literal') {
-      return [];
+      return;
     }
-    return v === '' ? ['__mutated__'] : ['', '__mutated__'];
+    if (v === '') {
+      yield '__mutated__';
+    } else {
+      yield '';
+      yield '__mutated__';
+    }
+    return;
   }
   if (v === null) {
-    return schema ? [] : ['__mutated__'];
+    if (!schema) yield '__mutated__';
+    return;
   }
   if (typeof v === 'number') {
     // In JS/TS, u64/i64/f64 all lower to `number`, so -1 intentionally tests non-negativity invariants.
-    return [v + 999, v < 0 ? 1 : -1];
+    yield v + 999;
+    yield v < 0 ? 1 : -1;
+    return;
   }
   if (isPlainObject(v)) {
     if (schema?.kind === 'struct') {
-      const out: unknown[] = [];
-      const entries = Object.entries(schema.fields);
-      // Interleave first mutation of every field before second mutations so early fields never starve later ones.
-      const perField: Array<[string, unknown[]]> = entries.map(([fk, fs]) => [
-        fk,
-        mutateTypedValue(v[fk], fs, evStrings, valueSamples, mutRng, depth + 1).slice(0, 2),
-      ]);
-      for (let round = 0; round < 2; round++) {
-        for (const [fk, mvs] of perField) {
-          if (round < mvs.length) {
-            out.push(copyWithPlainKey(v, fk, mvs[round]));
-          }
+      const entries = getStructEntries(schema.fields);
+      const fieldCap = depth === 0 ? 32 : depth === 1 ? 12 : 4;
+      const selected = selectStructEntries(entries, fieldCap, mutRng);
+      // Lazily interleave round 0 (1st mutation of each selected field) before round 1 (2nd mutation)
+      // so early fields never starve later ones and nested structs only pull <= 2 mutations on demand.
+      const secondRound: Array<[string, Generator<unknown>]> = [];
+      for (const [fk, fs] of selected) {
+        const it = mutateTypedValue(v[fk], fs, evStrings, valueSamples, mutRng, depth + 1);
+        const first = it.next();
+        if (!first.done) {
+          secondRound.push([fk, it]);
+          yield copyWithPlainKey(v, fk, first.value);
         }
       }
-      return out;
+      for (const [fk, it] of secondRound) {
+        const second = it.next();
+        if (!second.done) {
+          yield copyWithPlainKey(v, fk, second.value);
+        }
+      }
+      return;
     }
     if (schema?.kind === 'map') {
-      const out: unknown[] = [];
       const entries = Object.entries(v);
       const keys = entries.map(([ek]) => ek);
+      const innerCap = depth === 0 ? 24 : 8;
       for (const [ek, evVal] of entries.slice(0, 2)) {
-        out.push(copyWithoutPlainKey(v, ek));
-        for (const mv of mutateTypedValue(evVal, schema.value, evStrings, valueSamples, mutRng, depth + 1).slice(0, 24)) {
-          out.push(copyWithPlainKey(v, ek, mv));
+        yield copyWithoutPlainKey(v, ek);
+        let count = 0;
+        for (const mv of mutateTypedValue(evVal, schema.value, evStrings, valueSamples, mutRng, depth + 1)) {
+          yield copyWithPlainKey(v, ek, mv);
+          if (++count >= innerCap) break;
         }
       }
       if (!isUnconstructibleSchema(schema.value, valueSamples)) {
         const k1 = synthMutatedKey(schema.key, keys);
         const val1 = synthMutatedValue(schema.value, evStrings, valueSamples, mutRng, depth + 1);
-        out.push(copyWithPlainKey(v, k1, val1));
+        yield copyWithPlainKey(v, k1, val1);
         if ((!schema.key || schema.key.kind === 'string') && evStrings[0] && evStrings[0] !== k1) {
-          out.push(copyWithPlainKey(v, evStrings[0], val1));
+          yield copyWithPlainKey(v, evStrings[0], val1);
         }
       }
-      return out;
+      return;
     }
-    if (schema) return [];
-    const out: unknown[] = [];
+    if (schema) return;
     const entries = Object.entries(v);
     if (entries.length > 0) {
-      out.push(copyWithoutPlainKey(v, entries[0][0]));
+      yield copyWithoutPlainKey(v, entries[0][0]);
     }
-    out.push(copyWithPlainKey(v, '__mutated_key__', ['__mutated__']));
-    return out;
+    yield copyWithPlainKey(v, '__mutated_key__', ['__mutated__']);
   }
-  return [];
 }
 
-function mutateSnapshotVariants(
+function* mutateSnapshotVariants(
   snap: Record<string, unknown>,
   ev: Record<string, unknown>,
   spec?: RuntimeSpec,
   valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
   mutRng: () => number = mulberry32(0x517cc1b7),
-): Array<Record<string, unknown>> {
-  const variants: Array<Record<string, unknown>> = [];
+): Generator<Record<string, unknown>> {
   const evStrings = Object.entries(ev)
     .filter(([k, v]) => k !== 'type' && k !== '$id' && typeof v === 'string' && v.length > 0)
     .map(([, v]) => v as string);
@@ -529,27 +613,41 @@ function mutateSnapshotVariants(
   const dataSchemas = spec?.schemas?.data;
   const stateSchemas = spec?.schemas?.states;
 
-  const pushFieldMutations = (
+  function* yieldFieldMutations(
     recordObj: Record<string, unknown>,
-    getTarget: (cloned: Record<string, unknown>) => Record<string, unknown>,
+    wrapMutatedRecord: (mutatedRecord: Record<string, unknown>) => Record<string, unknown>,
     fieldSchemas: SpecFieldSchemas | undefined,
     isMachineState: boolean,
-  ) => {
+  ): Generator<Record<string, unknown>> {
+    // Round 0: emit state mutation + 1st mutation of every field before draining deeper rounds
+    // so large struct fields never starve sibling scalar fields.
+    const active: Array<[string, Generator<unknown>]> = [];
     for (const [k, v] of Object.entries(recordObj)) {
       if (isMachineState && k === 'state') {
-        const vs = cloneSnapshot(snap);
-        getTarget(vs).state = '__mutated_state__';
-        variants.push(vs);
+        yield wrapMutatedRecord(copyWithPlainKey(recordObj, 'state', '__mutated_state__'));
         continue;
       }
-      const mutatedVals = mutateTypedValue(v, fieldSchemas?.[k], evStrings, valueSamples, mutRng, 0);
-      for (const mv of mutatedVals) {
-        const cloned = cloneSnapshot(snap);
-        setPlainKey(getTarget(cloned), k, mv);
-        variants.push(cloned);
+      const it = mutateTypedValue(v, fieldSchemas?.[k], evStrings, valueSamples, mutRng, 0);
+      const first = it.next();
+      if (!first.done) {
+        active.push([k, it]);
+        yield wrapMutatedRecord(copyWithPlainKey(recordObj, k, first.value));
       }
     }
-  };
+    // Round 1+: round-robin drain remaining mutations lazily.
+    while (active.length > 0) {
+      for (let i = 0; i < active.length; ) {
+        const [k, it] = active[i];
+        const next = it.next();
+        if (next.done) {
+          active.splice(i, 1);
+        } else {
+          yield wrapMutatedRecord(copyWithPlainKey(recordObj, k, next.value));
+          i += 1;
+        }
+      }
+    }
+  }
 
   for (const [topKey, topVal] of Object.entries(snap)) {
     if (!isPlainObject(topVal)) continue;
@@ -557,9 +655,9 @@ function mutateSnapshotVariants(
     // 1. Authoritative machine data slot (`<machine>Data`) — never misclassify as keyed machine or state discriminant.
     const dataOwner = dataSlotToMachine.get(topKey);
     if (dataOwner !== undefined) {
-      pushFieldMutations(
+      yield* yieldFieldMutations(
         topVal,
-        (cloned) => cloned[topKey] as Record<string, unknown>,
+        (mutRec) => copyWithPlainKey(snap, topKey, mutRec),
         dataSchemas?.[dataOwner],
         false,
       );
@@ -579,29 +677,27 @@ function mutateSnapshotVariants(
         if (!isPlainObject(instVal)) continue;
         const instStateSchema =
           typeof instVal.state === 'string' ? stateSchemas?.[topKey]?.[instVal.state] : undefined;
-        pushFieldMutations(
+        yield* yieldFieldMutations(
           instVal,
-          (cloned) => (cloned[topKey] as Record<string, Record<string, unknown>>)[instKey],
+          (mutInst) => copyWithPlainKey(snap, topKey, copyWithPlainKey(topVal, instKey, mutInst)),
           instStateSchema,
           true,
         );
       }
       if (entries.length > 0) {
-        const vDrop = cloneSnapshot(snap);
-        vDrop[topKey] = copyWithoutPlainKey(vDrop[topKey] as Record<string, unknown>, entries[0][0]);
-        variants.push(vDrop);
+        yield copyWithPlainKey(snap, topKey, copyWithoutPlainKey(topVal, entries[0][0]));
       }
-      const vInject = cloneSnapshot(snap);
-      (vInject[topKey] as Record<string, unknown>).__mutated_instance__ = {
-        state: '__mutated_state__',
-      };
-      variants.push(vInject);
+      yield copyWithPlainKey(
+        snap,
+        topKey,
+        copyWithPlainKey(topVal, '__mutated_instance__', { state: '__mutated_state__' }),
+      );
       if (evStrings[0]) {
-        const vInjectEv = cloneSnapshot(snap);
-        setPlainKey(vInjectEv[topKey] as Record<string, unknown>, evStrings[0], {
-          state: '__mutated_state__',
-        });
-        variants.push(vInjectEv);
+        yield copyWithPlainKey(
+          snap,
+          topKey,
+          copyWithPlainKey(topVal, evStrings[0], { state: '__mutated_state__' }),
+        );
       }
       continue;
     }
@@ -609,14 +705,13 @@ function mutateSnapshotVariants(
     const stateSchema =
       typeof topVal.state === 'string' ? stateSchemas?.[topKey]?.[topVal.state] : undefined;
     const isMachineState = knownMachine !== undefined || typeof topVal.state === 'string';
-    pushFieldMutations(
+    yield* yieldFieldMutations(
       topVal,
-      (cloned) => cloned[topKey] as Record<string, unknown>,
+      (mutRec) => copyWithPlainKey(snap, topKey, mutRec),
       stateSchema,
       isMachineState,
     );
   }
-  return variants;
 }
 
 export interface VerifyContextOptions {
@@ -625,6 +720,7 @@ export interface VerifyContextOptions {
   readonly io?: object;
   readonly ports?: Readonly<Record<string, unknown>>;
   readonly kernels?: Readonly<Record<string, unknown>>;
+  readonly commands?: object;
   readonly valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
   readonly step: (
     rng: () => number,
@@ -662,10 +758,20 @@ export async function verifyContext(
   const propertyMutationCatches: Record<string, number> = {};
   const pureRec = asRecord(pure);
 
+  let remainingVacuityProps = 0;
   for (const m of spec.machines) {
+    const mpure = asRecord(pureRec[m.name]);
     for (const p of m.properties) {
-      propertyChecks[p] = 0;
-      propertyMutationCatches[p] = 0;
+      if (!(p in propertyChecks)) {
+        propertyChecks[p] = 0;
+        propertyMutationCatches[p] = 0;
+        remainingVacuityProps += 1;
+      }
+      if (checkVacuity && !getHandler(mpure.properties, p)) {
+        throw new Error(
+          `[machine verify] Missing property handler in '${spec.name}': expected \`${m.name}.properties[${JSON.stringify(p)}]\` in pure implementation`,
+        );
+      }
     }
   }
 
@@ -702,6 +808,7 @@ export async function verifyContext(
 
   const rt = createContextRuntime(spec, {
     pure,
+    commands: opts.commands,
     kernels: opts.kernels,
     io: opts.io,
     ports: opts.ports,
@@ -713,22 +820,52 @@ export async function verifyContext(
       recordStates(after);
       const before = prevSnap ?? after;
       if (checkVacuity) {
-        for (const m of spec.machines) {
-          const mpure = asRecord(pureRec[m.name]);
-          for (const propName of m.properties) {
-            propertyChecks[propName] = (propertyChecks[propName] ?? 0) + 1;
-            const fn = getHandler(mpure.properties, propName);
-            if (!fn) {
-              throw new Error(
-                `[machine verify] Missing property handler in '${spec.name}': expected \`${m.name}.properties[${JSON.stringify(propName)}]\` in pure implementation`,
-              );
+        if (remainingVacuityProps === 0) {
+          for (const m of spec.machines) {
+            for (const propName of m.properties) {
+              propertyChecks[propName] = (propertyChecks[propName] ?? 0) + 1;
             }
-            if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
-            for (const mutated of mutateSnapshotVariants(after, ev, spec, opts.valueSamples, mutRng)) {
-              const res = callFn(fn, before, mutated, ev, opts.kernels ?? {});
-              if (res === false) {
-                propertyMutationCatches[propName] = (propertyMutationCatches[propName] ?? 0) + 1;
-                break;
+          }
+        } else {
+          // Compute/cache mutated snapshot variants lazily ONCE per step and share across all properties still < 5 catches.
+          let stepVariantsIter: Generator<Record<string, unknown>> | null = null;
+          const stepVariantsCache: Array<Record<string, unknown>> = [];
+          let stepVariantsDone = false;
+          function* getStepVariants(): Generator<Record<string, unknown>> {
+            let idx = 0;
+            while (true) {
+              if (idx < stepVariantsCache.length) {
+                yield stepVariantsCache[idx++];
+                continue;
+              }
+              if (stepVariantsDone) return;
+              if (!stepVariantsIter) {
+                stepVariantsIter = mutateSnapshotVariants(after, ev, spec, opts.valueSamples, mutRng);
+              }
+              const next = stepVariantsIter.next();
+              if (next.done) {
+                stepVariantsDone = true;
+                return;
+              }
+              stepVariantsCache.push(next.value);
+              idx += 1;
+              yield next.value;
+            }
+          }
+          for (const m of spec.machines) {
+            const mpure = asRecord(pureRec[m.name]);
+            for (const propName of m.properties) {
+              propertyChecks[propName] = (propertyChecks[propName] ?? 0) + 1;
+              if ((propertyMutationCatches[propName] ?? 0) >= 5) continue;
+              const fn = getHandler(mpure.properties, propName)!;
+              for (const mutated of getStepVariants()) {
+                const res = callFn(fn, before, mutated, ev, opts.kernels ?? {});
+                if (res === false) {
+                  const nextCatches = (propertyMutationCatches[propName] ?? 0) + 1;
+                  propertyMutationCatches[propName] = nextCatches;
+                  if (nextCatches === 5) remainingVacuityProps -= 1;
+                  break;
+                }
               }
             }
           }
@@ -741,31 +878,12 @@ export async function verifyContext(
   prevSnap = rt.getSnapshot();
   recordStates(prevSnap);
 
-  const deepStructEqual = (a: unknown, b: unknown, depth = 0): boolean => {
-    if (Object.is(a, b)) return true;
-    if (depth > 8 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-    if (Array.isArray(a) || Array.isArray(b)) {
-      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        if (!deepStructEqual(a[i], b[i], depth + 1)) return false;
-      }
-      return true;
-    }
-    if (!isPlainObject(a) || !isPlainObject(b)) return false;
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    for (const k of ka) {
-      if (!(k in b) || !deepStructEqual(a[k], b[k], depth + 1)) return false;
-    }
-    return true;
-  };
-
   const verifyKernelViewDeterminism = () => {
     if (!opts.kernels) return;
     const snap = rt.getSnapshot();
     const viewsTable = asRecord(pureRec.views);
     for (const v of spec.views) {
+      if (v.hasParams) continue;
       if (v.reads.some((r) => r.kind === 'cross')) continue;
       const fn = getHandler(viewsTable, v.name);
       if (!fn) continue;
@@ -940,6 +1058,13 @@ function synthValue(
       return synthValue(usable[Math.floor(rng() * usable.length)], rng, valueSamples, depth + 1);
     }
     case 'struct': {
+      if (hasValueSample(schema.name, valueSamples)) {
+        const entry = valueSamples![schema.name!];
+        if (typeof entry === 'function') return entry(rng);
+        if (Array.isArray(entry) && entry.length > 0) {
+          return entry[Math.floor(rng() * entry.length)];
+        }
+      }
       const obj: Record<string, unknown> = {};
       for (const [k, s] of Object.entries(schema.fields)) {
         setPlainKey(obj, k, synthValue(s, rng, valueSamples, depth + 1));
@@ -947,6 +1072,339 @@ function synthValue(
       return obj;
     }
   }
+}
+
+function deepStructEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 8 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepStructEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!(k in b) || !deepStructEqual(a[k], b[k], depth + 1)) return false;
+  }
+  return true;
+}
+
+interface CrossStubController {
+  readonly contextName: string;
+  readonly advance: () => readonly string[];
+}
+
+function registerCrossViewStubs(
+  group: MachineGroup,
+  crossViews: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>,
+  rng: () => number,
+): CrossStubController[] {
+  const byCtx = new Map<string, Array<{ view: string; source: ValueSampleGenerator | readonly unknown[] }>>();
+  for (const [key, source] of Object.entries(crossViews)) {
+    const slash = key.indexOf('/');
+    if (slash <= 0 || slash >= key.length - 1) continue;
+    const ctxName = key.slice(0, slash);
+    const viewName = key.slice(slash + 1);
+    const list = byCtx.get(ctxName) ?? [];
+    list.push({ view: viewName, source });
+    byCtx.set(ctxName, list);
+  }
+
+  const controllers: CrossStubController[] = [];
+  for (const [ctxName, entries] of byCtx.entries()) {
+    if (group.getContext(ctxName)) continue;
+    const currentValues = new Map<string, unknown>();
+    const indices = new Map<string, number>();
+    const viewSubs = new Map<string, Set<() => void>>();
+    const eagerSubs = new Map<string, Set<() => void>>();
+    const subs = new Set<() => void>();
+    const snap: Record<string, unknown> = Object.freeze({});
+    const inspectObj: ContextInspection = Object.freeze({
+      context: ctxName,
+      disposed: false,
+      snapshot: snap,
+      activeTimers: [],
+      activeEffects: [],
+      activeResources: [],
+      recentEvents: [],
+    });
+
+    const evalSource = (view: string, source: ValueSampleGenerator | readonly unknown[], idx: number): unknown => {
+      if (typeof source === 'function') return source(rng);
+      if (Array.isArray(source) && source.length > 0) return source[idx % source.length];
+      return undefined;
+    };
+
+    for (const { view, source } of entries) {
+      indices.set(view, 0);
+      currentValues.set(view, evalSource(view, source, 0));
+    }
+
+    const stubRt: RuntimeInstance = {
+      getSnapshot: () => snap,
+      subscribe(fn) {
+        subs.add(fn);
+        return () => subs.delete(fn);
+      },
+      subscribeView(viewName, fn, subOpts) {
+        const map = subOpts?.eager ? eagerSubs : viewSubs;
+        let set = map.get(viewName);
+        if (!set) {
+          set = new Set();
+          map.set(viewName, set);
+        }
+        set.add(fn);
+        return () => {
+          set!.delete(fn);
+          if (set!.size === 0) map.delete(viewName);
+        };
+      },
+      dispatch() {},
+      canAccept: () => false,
+      getStateEpoch: () => 0,
+      evalView: (viewName) => {
+        if (!currentValues.has(viewName)) {
+          throw new Error(
+            `[machine verify] View '${ctxName}/${viewName}' is missing from crossViews`,
+          );
+        }
+        return currentValues.get(viewName);
+      },
+      inspect: () => inspectObj,
+      propertyStats: () => ({}),
+      pruneIdle: () => 0,
+      dispose() {
+        subs.clear();
+        viewSubs.clear();
+        eagerSubs.clear();
+      },
+    };
+    group.register(ctxName, stubRt);
+
+    controllers.push({
+      contextName: ctxName,
+      advance() {
+        const advancedViews: string[] = [];
+        group.batch(() => {
+          for (const { view, source } of entries) {
+            const nextIdx = (indices.get(view) ?? 0) + 1;
+            const canAdvance = typeof source === 'function' || (Array.isArray(source) && source.length > 1);
+            if (!canAdvance) continue;
+            indices.set(view, nextIdx);
+            currentValues.set(view, evalSource(view, source, nextIdx));
+            advancedViews.push(`${ctxName}/${view}`);
+            const es = eagerSubs.get(view);
+            if (es) for (const fn of es) fn();
+            const vs = viewSubs.get(view);
+            if (vs) for (const fn of vs) group.deferNotify(fn);
+          }
+          if (advancedViews.length > 0) {
+            for (const fn of subs) group.deferNotify(fn);
+          }
+        });
+        return advancedViews;
+      },
+    });
+  }
+  return controllers;
+}
+
+function verifyStatelessContext(
+  spec: RuntimeSpec,
+  pure: object,
+  opts: AutoVerifyOptions,
+): VerifyContextReport {
+  const seed = opts.seed ?? 1337;
+  const rng = mulberry32(seed);
+  const ownsGroup = !opts.group;
+  const clock = createFakeClock(1_000_000);
+  const group = opts.group ?? createMachineGroup({ clock });
+  const pureRec = asRecord(pure);
+  const viewsTable = asRecord(pureRec.views);
+  const stubs = opts.crossViews ? registerCrossViewStubs(group, opts.crossViews, rng) : [];
+
+  if (opts.requiredStates && opts.requiredStates.length > 0) {
+    if (ownsGroup) group.dispose();
+    throw new Error(
+      `[machine verify] '${spec.name}' is a stateless projection context and cannot visit required state '${opts.requiredStates[0]}'`,
+    );
+  }
+
+  for (const v of spec.views) {
+    if (!getHandler(viewsTable, v.name)) {
+      if (ownsGroup) group.dispose();
+      throw new Error(
+        `[machine verify] Missing view handler in '${spec.name}': expected \`views.${v.name}\` in pure implementation`,
+      );
+    }
+  }
+
+  const rt = createContextRuntime(spec, {
+    pure,
+    commands: opts.commands,
+    kernels: opts.kernels,
+    group,
+  });
+
+  const requireCrossDeps = Boolean(opts.crossViews || opts.group);
+  const rounds = stubs.length > 0 ? Math.min(Math.max(1, opts.steps ?? 16), 32) : 1;
+  const viewNotified = new Map<string, number>();
+  const unsubs: Array<() => void> = [];
+
+  try {
+    // 1. Snapshot referential stability
+    const snap1 = rt.getSnapshot();
+    const snap2 = rt.getSnapshot();
+    if (!Object.is(snap1, snap2)) {
+      throw new Error(
+        `[machine verify] Stateless context '${spec.name}' getSnapshot() is not referentially stable`,
+      );
+    }
+
+    // Track view subscription notifications across upstream updates
+    for (const v of spec.views) {
+      if (v.hasParams) continue;
+      viewNotified.set(v.name, 0);
+      unsubs.push(
+        rt.subscribeView(v.name, () => {
+          viewNotified.set(v.name, (viewNotified.get(v.name) ?? 0) + 1);
+        }),
+      );
+    }
+
+    const checkViews = () => {
+      for (const v of spec.views) {
+        if (v.hasParams) continue;
+        const missing = v.reads.find((r) => r.kind === 'cross' && !group.getContext(r.context));
+        if (missing && missing.kind === 'cross') {
+          if (requireCrossDeps) {
+            throw new Error(
+              `[machine verify] View '${v.name}' in stateless context '${spec.name}' reads '${missing.context}/${missing.view}', which is missing from crossViews/group`,
+            );
+          }
+          continue;
+        }
+
+        // Memoized referential stability (`useSyncExternalStore` contract)
+        const cached1 = rt.evalView(v.name);
+        const cached2 = rt.evalView(v.name);
+        if (!Object.is(cached1, cached2)) {
+          throw new Error(
+            `[machine verify] View '${v.name}' in stateless context '${spec.name}' broke referential stability between identical reads`,
+          );
+        }
+
+        // Pure determinism: direct raw invocation twice on the exact same readsObj must yield structurally equal output
+        const fn = getHandler(viewsTable, v.name);
+        if (fn) {
+          const readsObj: Record<string, unknown> = {};
+          for (const r of v.reads) {
+            if (r.kind === 'cross') {
+              readsObj[`${r.context}/${r.view}`] = group.getContext(r.context)!.evalView(r.view);
+            }
+          }
+          const raw1 = callFn(fn, readsObj, opts.kernels ?? {});
+          const raw2 = callFn(fn, readsObj, opts.kernels ?? {});
+          if (!deepStructEqual(raw1, raw2)) {
+            throw new Error(
+              `[machine verify] Non-deterministic view '${v.name}' in stateless context '${spec.name}' (returned different outputs on identical reads!)`,
+            );
+          }
+        }
+      }
+    };
+
+    const commandEntries = spec.commands ?? [];
+    const viewByName = new Map(spec.views.map((v) => [v.name, v]));
+    const checkCommands = () => {
+      for (const cmd of commandEntries) {
+        let expected = true;
+        if (cmd.guard) {
+          const gView = viewByName.get(cmd.guard.view);
+          const missingDep = gView?.reads.some((r) => r.kind === 'cross' && !group.getContext(r.context));
+          if (missingDep) continue;
+          const viewVal = rt.evalView(cmd.guard.view);
+          if (cmd.guard.field === undefined) {
+            if (typeof viewVal !== 'boolean') {
+              throw new Error(
+                `[machine verify] Command '${cmd.name}' guard 'when ${cmd.guard.view}' in '${spec.name}' expected boolean from view '${cmd.guard.view}', got ${typeof viewVal}`,
+              );
+            }
+            expected = viewVal;
+          } else {
+            if (!isPlainObject(viewVal) || typeof viewVal[cmd.guard.field] !== 'boolean') {
+              throw new Error(
+                `[machine verify] Command '${cmd.name}' guard 'when ${cmd.guard.view}.${cmd.guard.field}' in '${spec.name}' expected boolean field '${cmd.guard.field}' on view '${cmd.guard.view}'`,
+              );
+            }
+            expected = viewVal[cmd.guard.field] as boolean;
+          }
+        }
+        const res = rt.canAccept(cmd.name);
+        if (res !== expected) {
+          throw new Error(
+            `[machine verify] Command '${cmd.name}' in '${spec.name}' returned canAccept()=${String(res)}, expected ${String(expected)}`,
+          );
+        }
+      }
+    };
+
+    checkViews();
+    checkCommands();
+
+    for (let i = 1; i < rounds; i++) {
+      const advancedViews = new Set<string>();
+      const prevNotified = new Map(viewNotified);
+      for (const st of stubs) {
+        for (const key of st.advance()) advancedViews.add(key);
+      }
+      if (advancedViews.size === 0) break;
+      // Assert live cross-context invalidation fired for every view reading an advanced upstream view
+      for (const v of spec.views) {
+        if (v.hasParams) continue;
+        const readsAdvanced = v.reads.some(
+          (r) => r.kind === 'cross' && advancedViews.has(`${r.context}/${r.view}`),
+        );
+        if (readsAdvanced && (viewNotified.get(v.name) ?? 0) <= (prevNotified.get(v.name) ?? 0)) {
+          throw new Error(
+            `[machine verify] View '${v.name}' in stateless context '${spec.name}' did not receive invalidation notification when upstream dependency updated`,
+          );
+        }
+      }
+      checkViews();
+      checkCommands();
+    }
+
+    for (const u of unsubs) u();
+    rt.dispose();
+
+    // After dispose, every command must report canAccept === false
+    for (const cmd of commandEntries) {
+      if (rt.canAccept(cmd.name) !== false) {
+        throw new Error(
+          `[machine verify] Disposed stateless context '${spec.name}' still accepted command '${cmd.name}'`,
+        );
+      }
+    }
+  } finally {
+    for (const u of unsubs) u();
+    rt.dispose();
+    if (ownsGroup) group.dispose();
+  }
+
+  return {
+    context: spec.name,
+    steps: rounds,
+    seed,
+    visitedStates: [],
+    propertyChecks: {},
+    propertyMutationCatches: {},
+  };
 }
 
 function synthFields(
@@ -971,9 +1429,18 @@ export interface AutoVerifyOptions {
   readonly requiredStates?: readonly string[];
   readonly kernels?: Readonly<Record<string, unknown>>;
   /**
-   * Typed sample generators (or sample value arrays) keyed by `value type` name for
-   * `{ kind: 'opaque', name }` fields so `autoVerifyContext` fuzzes realistic organ payloads
-   * instead of empty `{}` objects.
+   * Optional command handlers for contexts declaring `command` entries.
+   */
+  readonly commands?: object;
+  /**
+   * Optional existing MachineGroup (with upstream contexts registered) or synthetic cross-context
+   * view samples (`{ 'hub/ui': [...] }` or `{ 'hub/ui': (rng) => ... }`) for stateless projection verification.
+   */
+  readonly group?: MachineGroup;
+  readonly crossViews?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
+  /**
+   * Typed sample generators (or sample value arrays) keyed by `value type` or named `struct` name
+   * so `autoVerifyContext` fuzzes realistic payloads without O(struct_fields^2) fanout.
    */
   readonly valueSamples?: Readonly<Record<string, ValueSampleGenerator | readonly unknown[]>>;
 }
@@ -982,12 +1449,17 @@ export interface AutoVerifyOptions {
  * Zero-boilerplate deterministic chaos fuzzer + mutation anti-vacuity verifier.
  * Synthesizes typed random `in` facts, cross-context `pub fact`s, chaotic delayed/failing/succeeding
  * effects, resource emits, and fake-clock timer jumps purely from `spec.schemas`.
+ * For stateless projection/command contexts (`spec.machines.length === 0`), verifies pure view
+ * determinism, memoized referential stability, and command `canAccept` contracts with zero fake-state chaos.
  */
 export async function autoVerifyContext(
   spec: RuntimeSpec,
   pure: object,
   opts: AutoVerifyOptions = {},
 ): Promise<VerifyContextReport> {
+  if (spec.machines.length === 0) {
+    return verifyStatelessContext(spec, pure, opts);
+  }
   const seed = opts.seed ?? 1337;
   const steps = opts.steps ?? 1000;
   const ioRng = mulberry32(seed ^ 0x9e3779b9);
@@ -1091,6 +1563,7 @@ export async function autoVerifyContext(
     checkVacuity: opts.checkVacuity ?? true,
     requiredStates: opts.requiredStates,
     kernels: opts.kernels,
+    commands: opts.commands,
     valueSamples: opts.valueSamples,
     io: { effects: autoEffects, resources: autoResources },
     step(rng, rt, bus, clock) {

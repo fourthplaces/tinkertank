@@ -30,6 +30,23 @@ pub fn render_linear_statechart(ctx: &Context) -> String {
             render_state(ctx, st, "", &st.name, m.initial_state.as_deref() == Some(st.name.as_str()), last, "    ", &mut out);
         }
     }
+    if !ctx.commands.is_empty() {
+        out.push_str("  commands\n");
+        for cmd in &ctx.commands {
+            let prefix = if cmd.privileged { "privileged command" } else { "command" };
+            let fields = if cmd.fields.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<&str> = cmd.fields.iter().map(|f| f.name.as_str()).collect();
+                format!("({})", names.join(", "))
+            };
+            let when_part = match &cmd.when {
+                Some(g) => format!(" when {}", g.display()),
+                None => String::new(),
+            };
+            out.push_str(&format!("    {prefix} {}{fields}{when_part}\n", cmd.name));
+        }
+    }
     if !ctx.views.is_empty() {
         out.push_str("  views\n");
         for v in &ctx.views {

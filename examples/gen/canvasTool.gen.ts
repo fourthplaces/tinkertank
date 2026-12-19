@@ -162,10 +162,10 @@ export const CanvasToolSpec: RuntimeSpec = {
   ],
   schemas: {
     inFacts: {
-      'dragStarted': { id: { kind: 'string' }, startBox: { kind: 'struct', fields: { x: { kind: 'number' }, y: { kind: 'number' }, w: { kind: 'number' }, h: { kind: 'number' } } } },
+      'dragStarted': { id: { kind: 'string' }, startBox: { kind: 'struct', name: "Box", fields: { x: { kind: 'number' }, y: { kind: 'number' }, w: { kind: 'number' }, h: { kind: 'number' } } } },
       'dragMoved': { dx: { kind: 'number' }, dy: { kind: 'number' } },
       'dragEnded': {  },
-      'panStarted': { start: { kind: 'struct', fields: { x: { kind: 'number' }, y: { kind: 'number' } } } },
+      'panStarted': { start: { kind: 'struct', name: "Point", fields: { x: { kind: 'number' }, y: { kind: 'number' } } } },
       'panEnded': {  },
       'gestureCancelled': {  },
     },
@@ -181,8 +181,8 @@ export const CanvasToolSpec: RuntimeSpec = {
     states: {
       'tool': {
         'idle': {  },
-        'dragging': { id: { kind: 'string' }, startBox: { kind: 'struct', fields: { x: { kind: 'number' }, y: { kind: 'number' }, w: { kind: 'number' }, h: { kind: 'number' } } }, dx: { kind: 'number' }, dy: { kind: 'number' } },
-        'panning': { start: { kind: 'struct', fields: { x: { kind: 'number' }, y: { kind: 'number' } } } },
+        'dragging': { id: { kind: 'string' }, startBox: { kind: 'struct', name: "Box", fields: { x: { kind: 'number' }, y: { kind: 'number' }, w: { kind: 'number' }, h: { kind: 'number' } } }, dx: { kind: 'number' }, dy: { kind: 'number' } },
+        'panning': { start: { kind: 'struct', name: "Point", fields: { x: { kind: 'number' }, y: { kind: 'number' } } } },
       },
     },
   },

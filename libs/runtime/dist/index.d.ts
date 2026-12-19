@@ -133,6 +133,7 @@ export interface SpecView {
     readonly name: string;
     readonly isPub: boolean;
     readonly reads: readonly SpecViewRead[];
+    readonly hasParams?: boolean;
 }
 export type SpecTypeSchema = {
     readonly kind: 'string';
@@ -165,6 +166,7 @@ export type SpecTypeSchema = {
     readonly parts: readonly SpecTypeSchema[];
 } | {
     readonly kind: 'struct';
+    readonly name?: string;
     readonly fields: Readonly<Record<string, SpecTypeSchema>>;
 };
 export type SpecFieldSchemas = Readonly<Record<string, SpecTypeSchema>>;
@@ -182,9 +184,18 @@ export interface SpecSchemas {
     readonly data?: Readonly<Record<string, SpecFieldSchemas>>;
     readonly states?: Readonly<Record<string, Readonly<Record<string, SpecFieldSchemas>>>>;
 }
+export interface SpecCommandGuard {
+    readonly view: string;
+    readonly field?: string;
+}
+export interface SpecCommand {
+    readonly name: string;
+    readonly guard?: SpecCommandGuard;
+}
 export interface RuntimeSpec {
     readonly name: string;
     readonly inFacts: readonly string[];
+    readonly commands?: readonly SpecCommand[];
     readonly machines: readonly SpecMachine[];
     readonly effects: readonly SpecEffect[];
     readonly resources: readonly SpecResource[];
@@ -265,7 +276,8 @@ export declare function createMachineGroup(opts?: {
     readonly maxTraceEvents?: number;
 }): MachineGroup;
 export interface RuntimeOptions {
-    readonly pure: object;
+    readonly pure?: object;
+    readonly commands?: object;
     readonly kernels?: Readonly<Record<string, unknown>>;
     readonly io?: object;
     readonly ports?: Readonly<Record<string, unknown>>;

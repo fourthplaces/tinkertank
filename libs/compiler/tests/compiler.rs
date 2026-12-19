@@ -1484,8 +1484,8 @@ fn typed_map_and_record_parse_check_emit_ts_rust_inspect_and_ts_guard() {
     assert!(ts.contains("tierLimits: Readonly<Partial<Record<'free' | 'pro', number>>>;"), "missing finite-key Partial Record:\n{ts}");
     assert!(ts.contains("bySlot: Readonly<Record<number, string>>;"), "missing numeric-key Record:\n{ts}");
     assert!(ts.contains("nested: Readonly<Record<string, Readonly<Record<string, string>>>>;"), "missing nested Record:\n{ts}");
-    assert!(ts.contains("data: {\n      'editor': { capDrafts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'struct', fields: { limit: { kind: 'number' }, label: { kind: 'string' } } } }"), "missing data schema:\n{ts}");
-    assert!(ts.contains("states: {\n      'editor': {\n        'ready': { snapshotDrafts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'struct'"), "missing state schema:\n{ts}");
+    assert!(ts.contains("data: {\n      'editor': { capDrafts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'struct', name: \"CapDraft\", fields: { limit: { kind: 'number' }, label: { kind: 'string' } } } }"), "missing data schema:\n{ts}");
+    assert!(ts.contains("states: {\n      'editor': {\n        'ready': { snapshotDrafts: { kind: 'map', key: { kind: 'string' }, value: { kind: 'struct', name: \"CapDraft\""), "missing state schema:\n{ts}");
     assert!(!ts.contains(": any"), "emitted TS must contain zero any:\n{ts}");
 
     // 2. Inspect manifest canonicalizes Record<K, V> and Map<K, V> identically as map<K, V>
@@ -1810,4 +1810,268 @@ fn main() {
         "mixedopaque Rust module must compile without Default on NoDefaultToken:\n{}",
         String::from_utf8_lossy(&mo_compile.stderr)
     );
+}
+
+#[test]
+fn stateless_projection_command_context_parse_check_emit_manifest_and_guard() {
+    let ws_src = r#"
+        workspace app {
+          layers [infra, domain]
+        }
+    "#;
+    let hub_src = r#"
+        context hub (layer: infra) {
+          struct HubUiView { connected: bool, pendingMessageId: string? }
+          in setConnected(connected: bool)
+          machine conn {
+            data { connected: bool = false, pendingMessageId: string? = null }
+            states initial ready { ready { on setConnected set { connected: ev.connected } } }
+          }
+          pub view ui: HubUiView reads conn
+        }
+    "#;
+    let composer_src = r#"
+        context composer (layer: infra) {
+          struct ComposerUiView { draft: string }
+          in draftChanged(value: string)
+          machine box {
+            data { draft: string = "" }
+            states initial ready { ready { on draftChanged set { draft: ev.value } } }
+          }
+          pub view ui: ComposerUiView reads box
+        }
+    "#;
+    let roles_src = r#"
+        context roles (layer: infra) {
+          struct RolesUiView { activeProfileId: string }
+          in profileSelected(profileId: string)
+          machine picker {
+            data { activeProfileId: string = "default" }
+            states initial ready { ready { on profileSelected set { activeProfileId: ev.profileId } } }
+          }
+          pub view ui: RolesUiView reads picker
+        }
+    "#;
+    let proj_src = r#"
+        context chatProjection (layer: domain, allow: [hub, composer, roles]) {
+          struct ChatPanelView {
+            canSend: bool,
+            canCancel: bool,
+            draft: string,
+            activeProfileId: string,
+            pendingMessageId: string?,
+          }
+
+          command sendMessage(text: string) when ui.canSend
+          privileged command cancelPendingTurn(nodeId: string, threadId: string, expectedMessageId: string) when ui.canCancel
+          command selectProfile(profileId: string)
+          privileged command resetAll when canReset
+          command refresh
+
+          view canReset: bool reads hub/ui
+          pub view ui: ChatPanelView reads hub/ui, composer/ui, roles/ui
+        }
+    "#;
+
+    let FileAst::Workspace(ws) = parser::parse_file(ws_src).unwrap() else { panic!() };
+    let FileAst::Context(hub) = parser::parse_file(hub_src).unwrap() else { panic!() };
+    let FileAst::Context(composer) = parser::parse_file(composer_src).unwrap() else { panic!() };
+    let FileAst::Context(roles) = parser::parse_file(roles_src).unwrap() else { panic!() };
+    let FileAst::Context(chat_proj) = parser::parse_file(proj_src).unwrap() else { panic!() };
+
+    let all = vec![hub, composer, roles, chat_proj.clone()];
+    let diags = checker::check_all(Some(&ws), &[], &all);
+    assert!(diags.is_empty(), "stateless projection context must check cleanly, got:\n{diags:?}");
+
+    // 1. 100% machine.manifest.v1 compatibility: commands -> in_facts (with privileged!), views -> views, machines -> {}
+    let manifest = machine::inspect::render_manifest_json(&chat_proj);
+    assert!(manifest.contains("\"schema\": \"machine.manifest.v1\""), "{manifest}");
+    assert!(manifest.contains("\"machines\": {},"), "stateless manifest must emit empty machines:\n{manifest}");
+    assert!(
+        manifest.contains("{ \"name\": \"sendMessage\", \"fields\": {\"text\": \"string\"} }"),
+        "missing sendMessage in_fact:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("{ \"name\": \"cancelPendingTurn\", \"fields\": {\"nodeId\": \"string\", \"threadId\": \"string\", \"expectedMessageId\": \"string\"}, \"privileged\": true }"),
+        "missing privileged cancelPendingTurn in_fact:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("{ \"name\": \"resetAll\", \"fields\": {}, \"privileged\": true }"),
+        "missing privileged resetAll in_fact:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("{ \"name\": \"refresh\", \"fields\": {} }"),
+        "missing zero-arg refresh in_fact:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("\"ui\": { \"pub\": true, \"type\": \"ChatPanelView\", \"fields\": {\"canSend\": \"bool\", \"canCancel\": \"bool\", \"draft\": \"string\", \"activeProfileId\": \"string\", \"pendingMessageId\": \"string?\"} }"),
+        "missing resolved pub view ui in manifest:\n{manifest}"
+    );
+
+    // 2. TypeScript codegen: plain function commands table, declarative `when` guards in Spec, { views, commands } OR { pure, commands }, zero `any`
+    let ts = emit_ts::emit_ts_context(&chat_proj, &all, &[], "@fourthplaces/machine-runtime");
+    assert!(ts.contains("inFacts: [],"), "stateless spec must keep inFacts empty:\n{ts}");
+    assert!(
+        ts.contains("commands: [{ name: 'sendMessage', guard: { view: 'ui', field: 'canSend' } }, { name: 'cancelPendingTurn', guard: { view: 'ui', field: 'canCancel' } }, { name: 'selectProfile' }, { name: 'resetAll', guard: { view: 'canReset' } }, { name: 'refresh' }],"),
+        "unexpected emitted commands spec:\n{ts}"
+    );
+    assert!(ts.contains("export interface ChatProjectionCommandsContract"), "{ts}");
+    assert!(ts.contains("readonly sendMessage: (ev: "), "commands must be plain functions (no wrapper union):\n{ts}");
+    assert!(ts.contains("export interface ChatProjectionViewsContract"), "{ts}");
+    assert!(ts.contains("export function defineChatProjectionCommands"), "{ts}");
+    assert!(ts.contains("readonly views: ChatProjectionViewsContract; readonly pure?: never"), "{ts}");
+    assert!(ts.contains("readonly pure: ChatProjectionPureContract; readonly views?: never"), "{ts}");
+    assert!(ts.contains("readonly commands: ChatProjectionCommandsContract;"), "{ts}");
+    assert!(!ts.contains("CommandGuards"), "redundant CommandGuards surface should not be emitted:\n{ts}");
+    assert!(!ts.contains("CommandHandler"), "wrapper CommandHandler union should not be emitted:\n{ts}");
+    assert!(!ts.contains(": any"), "stateless TS output must contain zero any:\n{ts}");
+
+    let gen_viols = ts_guard::check_ts_source("chatProjection.gen.ts", "chatProjection", ts_guard::FileRole::Gen, &ts);
+    assert!(gen_viols.is_empty(), "generated stateless TS failed ts_guard:\n{gen_viols:?}");
+
+    // 3. Rust emitter honesty: fail fast on stateless/command contexts rather than silently emitting an empty file
+    let rs_err = emit_rust::emit_rust_context(&chat_proj, &all, &[]).expect_err("emit-rust should fail fast on stateless context");
+    assert!(rs_err.contains("stateless"), "unexpected rust error: {rs_err}");
+
+    // 4. Linear statechart viewer renders commands (with `when` guards) and views cleanly
+    let chart = view::render_linear_statechart(&chat_proj);
+    assert!(chart.contains("privileged command cancelPendingTurn(nodeId, threadId, expectedMessageId) when ui.canCancel"), "{chart}");
+    assert!(chart.contains("privileged command resetAll when canReset"), "{chart}");
+    assert!(chart.contains("pub view ui reads hub/ui, composer/ui, roles/ui"), "{chart}");
+
+    // 5. Semantic diff ratchets removing `privileged` (REGRESSION) and removing `when` guard (WIDENING)
+    let downgraded_src = proj_src
+        .replace("privileged command cancelPendingTurn", "command cancelPendingTurn")
+        .replace("command sendMessage(text: string) when ui.canSend", "command sendMessage(text: string)");
+    let FileAst::Context(downgraded) = parser::parse_file(&downgraded_src).unwrap() else { panic!() };
+    let findings = machine::diff::semantic_diff(&chat_proj, &downgraded);
+    assert!(
+        findings.iter().any(|f| f.severity == "REGRESSION" && f.category == "privileged"),
+        "expected REGRESSION for removing privileged annotation, got: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.severity == "WIDENING" && f.category == "command_guard" && f.message.contains("ui.canSend")),
+        "expected WIDENING for removing `when ui.canSend` guard, got: {findings:?}"
+    );
+}
+
+#[test]
+fn stateless_context_rejects_effects_resources_reaches_pub_facts_and_empty() {
+    let bad_stateless = r#"
+        context badProj (layer: domain, reaches: [net]) {
+          pub fact leaked
+          command go
+          command go
+          in go
+          effect fetchStuff (uses: [net]) {
+            on go
+            ok ()
+            fail ()
+          }
+          resource stream (uses: [net]) {
+            emits tick
+          }
+        }
+    "#;
+    let FileAst::Context(bad) = parser::parse_file(bad_stateless).unwrap() else { panic!() };
+    let diags = checker::check_all(None, &[], &[bad]);
+    let joined = diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("cannot declare `reaches`"), "{joined}");
+    assert!(joined.contains("cannot declare `in go` (use `command go`"), "{joined}");
+    assert!(joined.contains("cannot declare effect 'fetchStuff'"), "{joined}");
+    assert!(joined.contains("cannot declare resource 'stream'"), "{joined}");
+    assert!(joined.contains("cannot declare `pub fact leaked`"), "{joined}");
+    assert!(joined.contains("duplicate command 'go'"), "{joined}");
+    assert!(joined.contains("collides with in fact"), "{joined}");
+
+    // Invalid `when` command guards must fail closed at compile time
+    let bad_guards_src = r#"
+        context badGuards (layer: domain, allow: [hub]) {
+          value type OpaqueUi from "./ui"
+          struct Panel { title: string, ok: bool }
+
+          command c1 when missingView
+          command c2 when paramView
+          command c3 when ui
+          command c4 when ui.missingField
+          command c5 when ui.title
+          command c6 when opaqueUi.ok
+
+          view paramView(id: string): bool reads hub/ui
+          view opaqueUi: OpaqueUi reads hub/ui
+          pub view ui: Panel reads hub/ui
+        }
+    "#;
+    let FileAst::Context(bad_guards) = parser::parse_file(bad_guards_src).unwrap() else { panic!() };
+    let bg_diags = checker::check_all(None, &[], &[bad_guards]);
+    let bg_joined = bg_diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(bg_joined.contains("references unknown view 'missingView'"), "{bg_joined}");
+    assert!(bg_joined.contains("cannot reference parameterized view 'paramView'"), "{bg_joined}");
+    assert!(bg_joined.contains("requires view 'ui' to return `bool`"), "{bg_joined}");
+    assert!(bg_joined.contains("references unknown field 'missingField' on struct 'Panel'"), "{bg_joined}");
+    assert!(bg_joined.contains("requires field 'Panel.title' to have type `bool`"), "{bg_joined}");
+    assert!(bg_joined.contains("requires view 'opaqueUi' to return a declared struct"), "{bg_joined}");
+
+    let empty_src = r#"
+        context emptyCtx (layer: domain) {
+        }
+    "#;
+    let FileAst::Context(empty) = parser::parse_file(empty_src).unwrap() else { panic!() };
+    let empty_diags = checker::check_all(None, &[], &[empty]);
+    let empty_joined = empty_diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(empty_joined.contains("declares no `machine` blocks and no `view` or `command`"), "{empty_joined}");
+
+    // Referencing a stateless `command` inside a machine transition produces a clear targeted diagnostic
+    let mixed_bad_src = r#"
+        context mixedBad (layer: domain) {
+          command directAction
+          machine m {
+            states initial ready {
+              ready { on directAction }
+            }
+          }
+        }
+    "#;
+    let FileAst::Context(mixed_bad) = parser::parse_file(mixed_bad_src).unwrap() else { panic!() };
+    let mixed_diags = checker::check_all(None, &[], &[mixed_bad]);
+    let mixed_joined = mixed_diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(
+        mixed_joined.contains("declared as a stateless `command`, not an `in` fact"),
+        "{mixed_joined}"
+    );
+
+    // Stateful context + stateless `command`: spec keeps inFacts & commands strictly separated
+    let mixed_ok_src = r#"
+        context mixedOk (layer: domain) {
+          in ping
+          command openExternal(url: string)
+          machine m {
+            states initial ready {
+              ready { on ping }
+            }
+          }
+        }
+    "#;
+    let FileAst::Context(mixed_ok) = parser::parse_file(mixed_ok_src).unwrap() else { panic!() };
+    let mixed_ok_diags = checker::check_all(None, &[], std::slice::from_ref(&mixed_ok));
+    assert!(mixed_ok_diags.is_empty(), "{mixed_ok_diags:?}");
+    let mixed_ts = emit_ts::emit_ts_context(&mixed_ok, std::slice::from_ref(&mixed_ok), &[], "@fourthplaces/machine-runtime");
+    assert!(mixed_ts.contains("inFacts: [\"ping\"],"), "{mixed_ts}");
+    assert!(mixed_ts.contains("commands: [{ name: 'openExternal' }],"), "{mixed_ts}");
+
+    // Command-only stateless context (0 machines, 0 views): omits dead PureContract & enforceProperties
+    let cmd_only_src = r#"
+        context quickActions (layer: domain) {
+          command openSettings
+          privileged command resetCache(force: bool)
+        }
+    "#;
+    let FileAst::Context(cmd_only) = parser::parse_file(cmd_only_src).unwrap() else { panic!() };
+    let cmd_only_diags = checker::check_all(None, &[], std::slice::from_ref(&cmd_only));
+    assert!(cmd_only_diags.is_empty(), "{cmd_only_diags:?}");
+    let cmd_only_ts = emit_ts::emit_ts_context(&cmd_only, std::slice::from_ref(&cmd_only), &[], "@fourthplaces/machine-runtime");
+    assert!(!cmd_only_ts.contains("QuickActionsPureContract"), "command-only stateless context should omit dead PureContract:\n{cmd_only_ts}");
+    assert!(!cmd_only_ts.contains("enforceProperties"), "stateless context should omit dead enforceProperties option:\n{cmd_only_ts}");
+    let cmd_only_viols = ts_guard::check_ts_source("quickActions.gen.ts", "quickActions", ts_guard::FileRole::Gen, &cmd_only_ts);
+    assert!(cmd_only_viols.is_empty(), "command-only TS failed ts_guard:\n{cmd_only_viols:?}");
 }
